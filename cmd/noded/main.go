@@ -65,6 +65,7 @@ func main() {
 			defer cancel()
 			fresh, err := uc.Fetch(ctx)
 			if err != nil {
+				log.Printf("local status: %v", err)
 				store.Fail(err)
 				if !ok {
 					return health.Status{}, false
@@ -84,6 +85,11 @@ func main() {
 	headroom := func(ctx context.Context) (float64, bool) {
 		s, ok := localStatus(ctx)
 		return s.Headroom, ok
+	}
+
+	// Warm the status once so /status has something to show immediately.
+	if _, ok := localStatus(context.Background()); !ok {
+		log.Printf("local status unavailable at startup")
 	}
 
 	mux := http.NewServeMux()
@@ -123,11 +129,13 @@ func peerStatus(tr *http.Transport) func(context.Context, string) (health.Status
 		}
 		resp, err := tr.RoundTrip(req)
 		if err != nil {
+			log.Printf("peer status %s: %v", id, err)
 			return health.Status{}, false
 		}
 		defer resp.Body.Close()
 
 		var v struct {
+			OK       bool    `json:"ok"`
 			Headroom float64 `json:"headroom"`
 			Windows  struct {
 				Monthly struct {
@@ -137,6 +145,10 @@ func peerStatus(tr *http.Transport) func(context.Context, string) (health.Status
 			} `json:"windows"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+			log.Printf("peer status %s: decode: %v", id, err)
+			return health.Status{}, false
+		}
+		if !v.OK {
 			return health.Status{}, false
 		}
 		return health.Status{
@@ -151,6 +163,11 @@ func runHub(cfg *config.Config, e *edge.Edge, headroom func(context.Context) (fl
 	cert, err := tlsutil.LoadOrCreate(cfg.TLSCert, cfg.TLSKey)
 	if err != nil {
 		log.Fatalf("tls: %v", err)
+	}
+
+	// Warm the hub's own status so peers can read it immediately.
+	if _, ok := headroom(context.Background()); !ok {
+		log.Printf("hub status unavailable at startup")
 	}
 
 	var compactor *compact.Manager

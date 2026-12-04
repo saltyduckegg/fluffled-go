@@ -81,10 +81,16 @@ func (r *NodeRouter) bestNode(ctx context.Context) string {
 	ids := append([]string{r.Local}, r.Peers...)
 	for _, id := range ids {
 		s, ok := r.statusOf(ctx, id)
-		if !ok || !health.Usable(s, 0.02) {
+		if !ok {
+			log.Printf("router: %s status unavailable", id)
 			continue
 		}
-		if p := health.Pace(s, r.TargetPct, now); p > bestPace {
+		p := health.Pace(s, r.TargetPct, now)
+		log.Printf("router: %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f", id, s.MonthlyPct*100, s.ResetAt.Format("2006-01-02"), p, s.Headroom)
+		if !health.Usable(s, 0.02) {
+			continue
+		}
+		if p > bestPace {
 			best, bestPace = id, p
 		}
 	}
@@ -129,7 +135,7 @@ func (r *NodeRouter) maybeMove(ctx context.Context, session, cur string) (string
 
 // Target is where a session should go now; "" means this node.
 func (r *NodeRouter) Target(session string, tokens int) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
 	r.mu.Lock()
