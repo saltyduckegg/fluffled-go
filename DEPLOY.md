@@ -1,5 +1,20 @@
 # Deployment
 
+> **Frozen 2026-12-04.** Both running instances — the laptop node (`bin\noded.exe`,
+> started by the `TrinityNode` scheduled task) and the cloud hub
+> (`~/trinity/noded-linux-amd64` on 101.200.36.237) — are in production and must
+> not be rebuilt, replaced or restarted. Iteration happens in source only.
+>
+> Do not run any of these without being asked explicitly:
+>
+> - `go build -o bin\noded.exe ./cmd/noded`
+> - `schtasks /Run /TN TrinityNode`
+> - `scp ... zhangyz@101.200.36.237:trinity/...`
+> - anything that restarts or replaces the remote binary
+>
+> The deployed binaries and the source tree may drift. That is expected until
+> the freeze is lifted.
+
 Three fixed nodes: one hub (the cloud server) and the clients that spill to it.
 
 ```
