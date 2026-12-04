@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+
+	"github.com/lizz/Trinitydeepseek1017/internal/session"
 )
 
 // Config is the on-disk configuration of a node.
@@ -16,10 +18,11 @@ type Config struct {
 	PathPrefix string `json:"path_prefix"`
 	// KeyFile holds the node's own Go credential, one line, nothing else.
 	KeyFile string `json:"key_file"`
-	// KeyID names the credential in logs and affinity records.
+	// KeyID names the credential in logs, affinity records and session derivation.
 	KeyID string `json:"key_id"`
-	// SessionNamespace is a UUID used to derive upstream session ids.
-	SessionNamespace string `json:"session_namespace"`
+	// SessionSalt is the hex key used to derive session ids for relayed traffic.
+	// It must stay the same across restarts, or relayed sessions lose their cache.
+	SessionSalt string `json:"session_salt"`
 }
 
 func Load(path string) (*Config, error) {
@@ -51,9 +54,6 @@ func (c *Config) applyDefaults() {
 	if c.KeyID == "" {
 		c.KeyID = "local"
 	}
-	if c.SessionNamespace == "" {
-		c.SessionNamespace = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
-	}
 }
 
 func (c *Config) validate() error {
@@ -62,6 +62,12 @@ func (c *Config) validate() error {
 	}
 	if _, err := os.Stat(c.KeyFile); err != nil {
 		return fmt.Errorf("key_file: %w", err)
+	}
+	if c.SessionSalt == "" {
+		return fmt.Errorf("session_salt is required: 32 random bytes as hex")
+	}
+	if _, err := session.ParseSalt(c.SessionSalt); err != nil {
+		return err
 	}
 	return nil
 }

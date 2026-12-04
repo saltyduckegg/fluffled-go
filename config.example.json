@@ -4,5 +4,5 @@
   "path_prefix": "/inference/go/openai",
   "key_file": "key.txt",
   "key_id": "node-1",
-  "session_namespace": "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+  "session_salt": "REPLACE_WITH_32_RANDOM_BYTES_AS_HEX"
 }

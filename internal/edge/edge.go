@@ -1,8 +1,10 @@
 // Package edge is the local endpoint OpenCode talks to.
 //
-// It forwards every request to the Go service with this node's own credential
-// and with the session id rewritten for that credential. It never buffers a
-// streaming response, and it reports each request's usage as it finishes.
+// It forwards every request to the Go service with this node's own credential.
+// A session that started on this node keeps the id OpenCode gave it; a session
+// relayed here from another node gets an id derived for this key, so two
+// accounts never share one. It never buffers a streaming response, and it
+// reports each request's usage as it finishes.
 package edge
 
 import (
@@ -20,24 +22,28 @@ import (
 
 const tailLimit = 256 * 1024
 
+// HeaderForwarded marks a request that arrived from another node. It is removed
+// before the request goes upstream.
+const HeaderForwarded = "X-Trinity-Forwarded"
+
 type Edge struct {
 	cfg    *config.Config
 	key    string
-	ns     [16]byte
+	salt   []byte
 	client *http.Client
 	// OnReport is called once per request that reported its usage.
 	OnReport func(meter.Report)
 }
 
 func New(cfg *config.Config, key string) (*Edge, error) {
-	ns, err := session.Parse(cfg.SessionNamespace)
+	salt, err := session.ParseSalt(cfg.SessionSalt)
 	if err != nil {
 		return nil, err
 	}
 	return &Edge{
-		cfg: cfg,
-		key: key,
-		ns:  ns,
+		cfg:  cfg,
+		key:  key,
+		salt: salt,
 		client: &http.Client{
 			Transport: &http.Transport{
 				Proxy:               http.ProxyFromEnvironment,
@@ -62,8 +68,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only traffic relayed from another node is re-identified. A session this
+	// node started keeps the id OpenCode sent.
+	forwarded := r.Header.Get(HeaderForwarded) == "1"
 	if sid := r.Header.Get("X-Opencode-Session"); sid != "" {
-		r.Header.Set("X-Opencode-Session", session.For(e.ns, sid, e.cfg.KeyID))
+		if next := e.upstreamSession(sid, forwarded); next != sid {
+			r.Header.Set("X-Opencode-Session", next)
+		}
 	}
 	r.Header.Set("Authorization", "Bearer "+e.key)
 
@@ -80,6 +91,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeader(req.Header, r.Header)
 	req.Header.Del("Host")
 	req.Header.Del("Content-Length")
+	stripInternal(req.Header)
 
 	resp, err := e.client.Do(req)
 	if err != nil {
@@ -89,7 +101,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	log.Printf("%s %s -> %d in %s", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond))
+	log.Printf("%s %s -> %d in %s (forwarded=%v)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded)
 
 	copyHeader(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
@@ -121,10 +133,28 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// upstreamSession returns the id this node sends upstream for a session.
+// Local sessions keep theirs; relayed ones get an id derived for this key.
+func (e *Edge) upstreamSession(sid string, forwarded bool) string {
+	if sid == "" || !forwarded {
+		return sid
+	}
+	return session.Derive(e.salt, sid, e.cfg.KeyID)
+}
+
 func copyHeader(dst, src http.Header) {
 	for k, vv := range src {
 		for _, v := range vv {
 			dst.Add(k, v)
+		}
+	}
+}
+
+// stripInternal removes headers that belong to this network, not to the request.
+func stripInternal(h http.Header) {
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-trinity-") {
+			delete(h, k)
 		}
 	}
 }

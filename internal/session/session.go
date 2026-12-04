@@ -1,51 +1,47 @@
-// Package session derives the upstream session id for a (session, key) pair.
+// Package session derives the upstream session id for forwarded traffic.
 //
-// OpenCode Go routes and caches per x-opencode-session, so the id has to be
-// stable for as long as a session stays on one key. Two different keys must get
-// two different ids, otherwise the upstream cache would be shared across
-// accounts.
+// The node that owns a session's cache keeps the session id OpenCode sent. A
+// session that is relayed to another node is given an id derived for that key,
+// so two accounts never see the same session id and cannot be linked by it.
+//
+// The derived id is an HMAC-SHA256 of (session, key) under a per-node salt,
+// rendered as a plain version-4 UUID. It is stable for a given salt, key and
+// session, and reveals nothing about the original.
 package session
 
 import (
-	"crypto/sha1"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"strings"
 )
 
-// Parse turns a canonical UUID string into its 16 bytes.
-func Parse(s string) ([16]byte, error) {
-	var out [16]byte
-	clean := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
-	if len(clean) != 32 {
-		return out, fmt.Errorf("not a uuid: %q", s)
-	}
-	b, err := hex.DecodeString(clean)
+// ParseSalt decodes the hex salt from configuration.
+func ParseSalt(s string) ([]byte, error) {
+	b, err := hex.DecodeString(strings.TrimSpace(s))
 	if err != nil {
-		return out, err
+		return nil, fmt.Errorf("session_salt is not hex: %w", err)
 	}
-	copy(out[:], b)
-	return out, nil
+	if len(b) < 16 {
+		return nil, fmt.Errorf("session_salt must be at least 16 bytes, got %d", len(b))
+	}
+	return b, nil
 }
 
-// V5 builds a name-based UUID (RFC 4122 version 5) from a namespace and a name.
-// It is deterministic: the same inputs always give the same id.
-func V5(ns [16]byte, name string) string {
-	h := sha1.New()
-	h.Write(ns[:])
-	h.Write([]byte(name))
-	sum := h.Sum(nil)
+// Derive returns the upstream id for a session relayed to this key.
+func Derive(salt []byte, sessionID, keyID string) string {
+	mac := hmac.New(sha256.New, salt)
+	mac.Write([]byte(sessionID))
+	mac.Write([]byte{0})
+	mac.Write([]byte(keyID))
+	sum := mac.Sum(nil)
 
 	var u [16]byte
 	copy(u[:], sum[:16])
-	u[6] = (u[6] & 0x0f) | 0x50 // version 5
+	u[6] = (u[6] & 0x0f) | 0x40 // version 4: indistinguishable from a random id
 	u[8] = (u[8] & 0x3f) | 0x80 // RFC 4122 variant
 	return format(u)
-}
-
-// For returns the upstream id of a session on a key.
-func For(ns [16]byte, sessionID, keyID string) string {
-	return V5(ns, sessionID+":"+keyID)
 }
 
 func format(u [16]byte) string {
