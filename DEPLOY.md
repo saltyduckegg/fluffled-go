@@ -15,6 +15,22 @@
 > The deployed binaries and the source tree may drift. That is expected until
 > the freeze is lifted.
 
+## Safe mode
+
+A session that moves to another account sends the conversation as it is. Set
+`"on_move": true` in the `compact` block to turn safe mode on: a move then
+reaches the next account as a summary plus the recent turns instead of the full
+prefix. The account a session started on keeps its prefix either way.
+
+```json
+"compact": {
+  "base": "https://api.minimaxi.com/v1",
+  "model": "MiniMax-M3",
+  "key_file": "minimax.txt",
+  "on_move": false
+}
+```
+
 Three fixed nodes: one hub (the cloud server) and the clients that spill to it.
 
 ```
