@@ -15,19 +15,23 @@
 > The deployed binaries and the source tree may drift. That is expected until
 > the freeze is lifted.
 
-## Safe mode
+## When a move is summarized
 
-A session that moves to another account sends the conversation as it is. Set
-`"on_move": true` in the `compact` block to turn safe mode on: a move then
-reaches the next account as a summary plus the recent turns instead of the full
-prefix. The account a session started on keeps its prefix either way.
+A session keeps its full prefix while it stays on the account serving it. When
+the router moves an existing session to another account because that account ran
+low, the next account gets a summary plus the recent turns instead.
+
+A model switched by hand in the client is not a move: the session arrives at the
+router for the first time and keeps its full conversation.
 
 ```json
 "compact": {
   "base": "https://api.minimaxi.com/v1",
   "model": "MiniMax-M3",
   "key_file": "minimax.txt",
-  "on_move": false
+  "quota_floor": 0.2,
+  "max_input_tokens": 500000,
+  "keep_recent": 8
 }
 ```
 

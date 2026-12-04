@@ -118,7 +118,7 @@ func TestQuotaParsing(t *testing.T) {
 	}
 }
 
-func TestManagerKeepsPrefixOnTheSameAccount(t *testing.T) {
+func TestManagerCompactsThePrefix(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -134,70 +134,39 @@ func TestManagerKeepsPrefixOnTheSameAccount(t *testing.T) {
 	defer srv.Close()
 
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
-	ctx := context.Background()
-	in := body("sys", "a", "b", "c", "d")
-
-	for i, name := range []string{"first sighting", "same account"} {
-		got, err := m.Prepare(ctx, "s1", "acct-a", in)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(got) != string(in) {
-			t.Fatalf("%s rewrote the body", name)
-		}
-		if i == 0 {
-			if owner, ok := m.Owner("s1"); !ok || owner != "acct-a" {
-				t.Fatalf("owner = %q, %v", owner, ok)
-			}
-		}
-	}
-	if got := atomic.LoadInt32(&calls); got != 0 {
-		t.Fatalf("summarize called %d times, want 0", got)
-	}
-}
-
-func TestManagerCompactsOnAccountMove(t *testing.T) {
-	var calls int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/token_plan/remains":
-			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
-		case "/chat/completions":
-			atomic.AddInt32(&calls, 1)
-			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
-		default:
-			t.Errorf("unexpected path %q", r.URL.Path)
-		}
-	}))
-	defer srv.Close()
-
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
-	ctx := context.Background()
-
-	if _, err := m.Prepare(ctx, "s1", "acct-a", body("sys", "a", "b", "c", "d")); err != nil {
-		t.Fatal(err)
-	}
-	moved, err := m.Prepare(ctx, "s1", "acct-b", body("sys", "a", "b", "c", "d", "e"))
+	out, err := m.Prepare(context.Background(), "s1", body("sys", "a", "b", "c", "d"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(moved), "THE SUMMARY") {
-		t.Fatalf("move missing summary: %s", moved)
-	}
-	if owner, _ := m.Owner("s1"); owner != "acct-b" {
-		t.Fatalf("owner = %q, want acct-b", owner)
+	if !strings.Contains(string(out), "THE SUMMARY") {
+		t.Fatalf("rewrite missing summary: %s", out)
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Fatalf("summarize called %d times, want 1", got)
 	}
+}
 
-	// Back on the new account, the prefix still stands.
-	same, err := m.Prepare(ctx, "s1", "acct-b", body("sys", "a", "b", "c", "d", "e", "f"))
+func TestManagerLeavesShortConversationAlone(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			atomic.AddInt32(&calls, 1)
+		}
+		fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 4}, NewClient(srv.URL, "k", "m"))
+	in := body("sys", "a", "b")
+	out, err := m.Prepare(context.Background(), "s1", in)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(same) == "" || atomic.LoadInt32(&calls) != 1 {
-		t.Fatalf("same-account turn summarized again")
+	if string(out) != string(in) {
+		t.Fatalf("short conversation rewritten")
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("summarize called %d times, want 0", got)
 	}
 }
 
@@ -208,11 +177,7 @@ func TestManagerRefusesWhenQuotaIsLow(t *testing.T) {
 	defer srv.Close()
 
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2}, NewClient(srv.URL, "k", "m"))
-	ctx := context.Background()
-	if _, err := m.Prepare(ctx, "s1", "acct-a", body("a", "b", "c", "d")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.Prepare(ctx, "s1", "acct-b", body("a", "b", "c", "d")); err != ErrQuota {
+	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d")); err != ErrQuota {
 		t.Fatalf("err = %v, want ErrQuota", err)
 	}
 }

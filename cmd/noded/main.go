@@ -171,7 +171,7 @@ func runHub(cfg *config.Config, e *edge.Edge, headroom func(context.Context) (fl
 	}
 
 	var compactor *compact.Manager
-	if cfg.Compact != nil && cfg.Compact.OnMove {
+	if cfg.Compact != nil {
 		key, err := os.ReadFile(cfg.Compact.KeyFile)
 		if err != nil {
 			log.Fatalf("compact key: %v", err)
@@ -182,9 +182,7 @@ func runHub(cfg *config.Config, e *edge.Edge, headroom func(context.Context) (fl
 			MaxInputTokens: cfg.Compact.MaxInput,
 			KeepRecent:     cfg.Compact.KeepRecent,
 		}, client)
-		log.Printf("safe mode: compaction via %s %s on an account move (floor %.0f%%)", cfg.Compact.Base, cfg.Compact.Model, cfg.Compact.QuotaFloor*100)
-	} else {
-		log.Printf("safe mode off: a session moving accounts keeps its full prefix")
+		log.Printf("compaction via %s %s on a move between accounts (floor %.0f%%)", cfg.Compact.Base, cfg.Compact.Model, cfg.Compact.QuotaFloor*100)
 	}
 
 	hub := relay.NewHub(e, cfg.Peers, cfg.SpillBelow, headroom, compactor)

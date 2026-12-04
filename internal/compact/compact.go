@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -162,53 +161,25 @@ func (c *Config) defaults() {
 	}
 }
 
-// Manager knows which account has been serving each session.
+// Manager keeps one summary per session move.
 type Manager struct {
 	cfg    Config
 	client *Client
-
-	mu     sync.Mutex
-	owners map[string]string // session id -> account that serves it
 }
 
 func NewManager(cfg Config, c *Client) *Manager {
 	cfg.defaults()
-	return &Manager{cfg: cfg, client: c, owners: map[string]string{}}
+	return &Manager{cfg: cfg, client: c}
 }
 
-// Owner reports the account last seen serving a session, if any.
-func (m *Manager) Owner(session string) (string, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	account, ok := m.owners[session]
-	return account, ok
-}
-
-func (m *Manager) setOwner(session, account string) {
-	m.mu.Lock()
-	m.owners[session] = account
-	m.mu.Unlock()
-}
-
-// Prepare returns the body to send to the given account. A session keeps its
-// full prefix on the account that has been serving it; only a session moving to
-// a different account is summarized, and only then does MiniMax get called.
-func (m *Manager) Prepare(ctx context.Context, session, account string, body []byte) ([]byte, error) {
+// Prepare returns the body to send to another account. The caller decides when
+// a request is a move; this builds the summary that stands in for the prefix.
+func (m *Manager) Prepare(ctx context.Context, session string, body []byte) ([]byte, error) {
 	p, err := Parse(body)
 	if err != nil {
 		return nil, err
 	}
-
-	owner, seen := m.Owner(session)
-	if !seen {
-		m.setOwner(session, account)
-		return body, nil
-	}
-	if owner == account {
-		return body, nil
-	}
 	if len(p.Messages) <= m.cfg.KeepRecent {
-		m.setOwner(session, account)
 		return body, nil
 	}
 
@@ -222,7 +193,6 @@ func (m *Manager) Prepare(ctx context.Context, session, account string, body []b
 
 	cut := p.PlanCut(m.cfg.KeepRecent)
 	if cut <= 0 {
-		m.setOwner(session, account)
 		return body, nil
 	}
 
@@ -230,8 +200,6 @@ func (m *Manager) Prepare(ctx context.Context, session, account string, body []b
 	if err != nil {
 		return nil, err
 	}
-
-	m.setOwner(session, account)
 	return p.Rewrite(summary, cut)
 }
 

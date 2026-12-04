@@ -33,9 +33,6 @@ type Hub struct {
 	links     map[string]*link  // node id -> session
 	priority  []string
 	compactor *compact.Manager
-	// Self is the account id of the hub's own key, used to tell a same-account
-	// turn from a move to another account.
-	Self string
 	// Status answers a node's request for this hub's headroom.
 	Status http.Handler
 }
@@ -58,18 +55,17 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, headroom func
 		h.tokens[p.Token] = p.ID
 		h.priority = append(h.priority, p.ID)
 	}
-	h.Self = "hub"
 	return h
 }
 
-// prepare returns the body to send to account. It summarizes only when the
-// session moves to a different account than the one that has been serving it,
-// so a session that stays put keeps its full prefix.
-func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session, account string, body []byte) ([]byte, bool) {
-	if h.compactor == nil {
+// prepare returns the body to send to the account that will serve the request.
+// A move off another account is summarized first; any other arrival, such as a
+// model switched by hand, keeps its full prefix.
+func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session string, body []byte, moved bool) ([]byte, bool) {
+	if h.compactor == nil || !moved {
 		return body, true
 	}
-	next, err := h.compactor.Prepare(r.Context(), session, account, body)
+	next, err := h.compactor.Prepare(r.Context(), session, body)
 	switch {
 	case errors.Is(err, compact.ErrQuota):
 		log.Printf("hub: compaction skipped, token plan is low")
@@ -148,7 +144,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 
 	// The hub itself first: it is the lowest-latency egress for a cloud node.
 	if hr, ok := h.headroom(r.Context()); ok && hr > h.spillBelow {
-		next, ok := h.prepare(w, r, session, h.Self, body)
+		moved := r.Header.Get(edge.HeaderMoved) == "1"
+		next, ok := h.prepare(w, r, session, body, moved)
 		if !ok {
 			return
 		}
@@ -172,7 +169,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		next, ok := h.prepare(w, r, session, id, body)
+		// Handing the session to a peer is a move: the peer gets a summary.
+		next, ok := h.prepare(w, r, session, body, true)
 		if !ok {
 			return
 		}

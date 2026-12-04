@@ -22,16 +22,12 @@ type Hub struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
-// Compact configures summarising a spilled conversation before another key
-// sees it. Only the hub needs it, and only in safer mode.
+// Compact configures summarising a conversation that moves to another key.
+// Only the hub needs it.
 type Compact struct {
-	Base    string `json:"base"`
-	Model   string `json:"model"`
-	KeyFile string `json:"key_file"`
-	// OnMove turns safe mode on: a session moving to another account reaches it
-	// as a summary instead of its full prefix. Off by default, so a move sends
-	// the conversation untouched.
-	OnMove     bool    `json:"on_move"`
+	Base       string  `json:"base"`
+	Model      string  `json:"model"`
+	KeyFile    string  `json:"key_file"`
 	QuotaFloor float64 `json:"quota_floor"`
 	MaxInput   int     `json:"max_input_tokens"`
 	KeepRecent int     `json:"keep_recent"`
@@ -141,9 +137,9 @@ func (c *Config) validate() error {
 	if c.Hub != nil && c.Hub.Addr == "" {
 		return fmt.Errorf("hub.addr is required when hub is set")
 	}
-	if c.Compact != nil && c.Compact.OnMove {
+	if c.Compact != nil {
 		if c.Compact.Base == "" || c.Compact.Model == "" || c.Compact.KeyFile == "" {
-			return fmt.Errorf("compact needs base, model and key_file when on_move is set")
+			return fmt.Errorf("compact needs base, model and key_file")
 		}
 		if _, err := os.Stat(c.Compact.KeyFile); err != nil {
 			return fmt.Errorf("compact.key_file: %w", err)

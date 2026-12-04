@@ -31,9 +31,15 @@ const HeaderForwarded = "X-Trinity-Forwarded"
 const HeaderRelay = "X-Trinity-Relay"
 
 // Forwarder moves a session to another node.
+// HeaderMoved marks a request whose session the router moved off the account
+// that was serving it because that account ran low. A manual model switch never
+// carries it, so that kind of arrival keeps its full prefix.
+const HeaderMoved = "X-Trinity-Moved"
+
 type Forwarder interface {
-	// Target is where the session belongs; "" means here.
-	Target(session string, tokens int) string
+	// Target is where the session belongs; "" means here. moved reports that an
+	// existing session is being moved off the account that served it.
+	Target(session string, tokens int) (peer string, moved bool)
 	// Failover is called after a 429 and may pick a peer to retry on.
 	Failover(ctx context.Context, session string) string
 	// Forward sends the request to a peer.
@@ -91,7 +97,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// A session that already lives elsewhere goes there, before anything else.
 	if !forwarded && e.Fwd != nil {
-		if peer := e.Fwd.Target(sid, len(body)/4); peer != "" {
+		if peer, moved := e.Fwd.Target(sid, len(body)/4); peer != "" {
+			if moved {
+				r.Header.Set(HeaderMoved, "1")
+			}
 			if e.Fwd.Forward(w, r, body, peer) {
 				return
 			}

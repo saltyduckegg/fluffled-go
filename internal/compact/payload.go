@@ -14,10 +14,10 @@ type Payload struct {
 }
 
 type envelope struct {
-	Role       string          `json:"role"`
-	Content    json.RawMessage `json:"content"`
+	Role       string            `json:"role"`
+	Content    json.RawMessage   `json:"content"`
 	ToolCalls  []json.RawMessage `json:"tool_calls,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
+	ToolCallID string            `json:"tool_call_id,omitempty"`
 }
 
 func Parse(body []byte) (*Payload, error) {
@@ -95,7 +95,7 @@ func (p *Payload) Rewrite(summary string, cut int) ([]byte, error) {
 	}
 
 	brief, err := json.Marshal(map[string]string{
-		"role": "user",
+		"role":    "user",
 		"content": "Summary of the earlier conversation (continue from here):\n\n" + summary,
 	})
 	if err != nil {

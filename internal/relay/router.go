@@ -133,8 +133,10 @@ func (r *NodeRouter) maybeMove(ctx context.Context, session, cur string) (string
 	return peer, true
 }
 
-// Target is where a session should go now; "" means this node.
-func (r *NodeRouter) Target(session string, tokens int) string {
+// Target is where a session should go now; "" means this node. moved is true
+// when an existing session is being moved off the account that served it, the
+// case where the prompt must be summarized first.
+func (r *NodeRouter) Target(session string, tokens int) (peer string, moved bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
@@ -152,9 +154,9 @@ func (r *NodeRouter) Target(session string, tokens int) string {
 		r.mu.Unlock()
 		log.Printf("router: session %s starts on %s", short(session), best)
 		if best == r.Local {
-			return ""
+			return "", false
 		}
-		return best
+		return best, false
 	}
 
 	// A collapse in the context is a compaction: the cache is being rebuilt
@@ -167,9 +169,9 @@ func (r *NodeRouter) Target(session string, tokens int) string {
 			r.mu.Unlock()
 			log.Printf("router: session %s compacted, moves to %s", short(session), peer)
 			if peer == r.Local {
-				return ""
+				return "", true
 			}
-			return peer
+			return peer, true
 		}
 	}
 
@@ -178,9 +180,9 @@ func (r *NodeRouter) Target(session string, tokens int) string {
 	r.mu.Unlock()
 
 	if cur == r.Local {
-		return ""
+		return "", false
 	}
-	return cur
+	return cur, false
 }
 
 // Failover is called after a 429; it may move the session.
