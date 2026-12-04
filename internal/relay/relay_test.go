@@ -54,7 +54,7 @@ func TestSpillUsesHubKeyWhenHubHasRoom(t *testing.T) {
 	defer up.srv.Close()
 
 	hubEdge := newEdge(t, "hub", up.srv.URL)
-	hub := NewHub(hubEdge, []config.Peer{{ID: "node", Token: "tok"}}, 0.15, func() (float64, bool) { return 0.80, true })
+	hub := NewHub(hubEdge, []config.Peer{{ID: "node", Token: "tok"}}, 0.15, func() (float64, bool) { return 0.80, true }, nil)
 
 	sess := startHub(t, hub)
 	defer sess.Close()
@@ -80,7 +80,7 @@ func TestSpillLearnsWhenEveryNodeIsFull(t *testing.T) {
 	defer up.srv.Close()
 
 	hubEdge := newEdge(t, "hub", up.srv.URL)
-	hub := NewHub(hubEdge, []config.Peer{{ID: "node", Token: "tok"}}, 0.15, func() (float64, bool) { return 0.0, true })
+	hub := NewHub(hubEdge, []config.Peer{{ID: "node", Token: "tok"}}, 0.15, func() (float64, bool) { return 0.0, true }, nil)
 
 	sess := startHub(t, hub)
 	defer sess.Close()

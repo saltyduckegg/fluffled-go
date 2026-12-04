@@ -9,11 +9,13 @@ package relay
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"sync"
 
+	"github.com/lizz/Trinitydeepseek1017/internal/compact"
 	"github.com/lizz/Trinitydeepseek1017/internal/config"
 	"github.com/lizz/Trinitydeepseek1017/internal/edge"
 	"github.com/lizz/Trinitydeepseek1017/internal/tunnel"
@@ -25,10 +27,11 @@ type Hub struct {
 	spillBelow float64
 	headroom   func() (float64, bool)
 
-	mu       sync.Mutex
-	tokens   map[string]string // token -> node id
-	links    map[string]*link  // node id -> session
-	priority []string
+	mu        sync.Mutex
+	tokens    map[string]string // token -> node id
+	links     map[string]*link  // node id -> session
+	priority  []string
+	compactor *compact.Manager
 }
 
 type link struct {
@@ -36,13 +39,14 @@ type link struct {
 	tr   *http.Transport
 }
 
-func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, headroom func() (float64, bool)) *Hub {
+func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, headroom func() (float64, bool), compactor *compact.Manager) *Hub {
 	h := &Hub{
 		edge:       e,
 		spillBelow: spillBelow,
 		headroom:   headroom,
 		tokens:     map[string]string{},
 		links:      map[string]*link{},
+		compactor:  compactor,
 	}
 	for _, p := range peers {
 		h.tokens[p.Token] = p.ID
@@ -107,6 +111,23 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Header.Del(edge.HeaderRelay)
 	r.Header.Del("Authorization")
+
+	// Another account must never see the original long prefix. Summarise first.
+	if h.compactor != nil {
+		next, err := h.compactor.Prepare(r.Context(), r.Header.Get("X-Opencode-Session"), body)
+		switch {
+		case errors.Is(err, compact.ErrQuota):
+			log.Printf("hub: compaction skipped, token plan is low")
+			http.Error(w, "compaction skipped: MiniMax plan is low; refusing to forward the original", http.StatusTooManyRequests)
+			return
+		case err != nil:
+			log.Printf("hub: compaction failed: %v", err)
+			http.Error(w, "compaction failed; refusing to forward the original", http.StatusBadGateway)
+			return
+		default:
+			body = next
+		}
+	}
 
 	// The hub itself first: it is the lowest-latency egress for a cloud node.
 	if hr, ok := h.headroom(); ok && hr > h.spillBelow {

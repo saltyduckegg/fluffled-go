@@ -22,6 +22,17 @@ type Hub struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
+// Compact configures summarising a spilled conversation before another key
+// sees it. Only the hub needs it.
+type Compact struct {
+	Base       string  `json:"base"`
+	Model      string  `json:"model"`
+	KeyFile    string  `json:"key_file"`
+	QuotaFloor float64 `json:"quota_floor"`
+	MaxInput   int     `json:"max_input_tokens"`
+	KeepRecent int     `json:"keep_recent"`
+}
+
 // Config is the on-disk configuration of a node.
 type Config struct {
 	// ID names this node in logs and handshakes.
@@ -51,6 +62,8 @@ type Config struct {
 	// TLSCert and TLSKey are the hub's certificate. Created if missing.
 	TLSCert string `json:"tls_cert,omitempty"`
 	TLSKey  string `json:"tls_key,omitempty"`
+	// Compact, when set, summarises spilled conversations before routing them.
+	Compact *Compact `json:"compact,omitempty"`
 }
 
 func Load(path string) (*Config, error) {
@@ -123,6 +136,14 @@ func (c *Config) validate() error {
 	}
 	if c.Hub != nil && c.Hub.Addr == "" {
 		return fmt.Errorf("hub.addr is required when hub is set")
+	}
+	if c.Compact != nil {
+		if c.Compact.Base == "" || c.Compact.Model == "" || c.Compact.KeyFile == "" {
+			return fmt.Errorf("compact needs base, model and key_file")
+		}
+		if _, err := os.Stat(c.Compact.KeyFile); err != nil {
+			return fmt.Errorf("compact.key_file: %w", err)
+		}
 	}
 	return nil
 }

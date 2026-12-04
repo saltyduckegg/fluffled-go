@@ -12,8 +12,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
+	"github.com/lizz/Trinitydeepseek1017/internal/compact"
 	"github.com/lizz/Trinitydeepseek1017/internal/config"
 	"github.com/lizz/Trinitydeepseek1017/internal/edge"
 	"github.com/lizz/Trinitydeepseek1017/internal/relay"
@@ -86,7 +89,23 @@ func runHub(cfg *config.Config, e *edge.Edge, headroom func() (float64, bool), m
 	if err != nil {
 		log.Fatalf("tls: %v", err)
 	}
-	hub := relay.NewHub(e, cfg.Peers, cfg.SpillBelow, headroom)
+
+	var compactor *compact.Manager
+	if cfg.Compact != nil {
+		key, err := os.ReadFile(cfg.Compact.KeyFile)
+		if err != nil {
+			log.Fatalf("compact key: %v", err)
+		}
+		client := compact.NewClient(cfg.Compact.Base, strings.TrimSpace(string(key)), cfg.Compact.Model)
+		compactor = compact.NewManager(compact.Config{
+			QuotaFloor:     cfg.Compact.QuotaFloor,
+			MaxInputTokens: cfg.Compact.MaxInput,
+			KeepRecent:     cfg.Compact.KeepRecent,
+		}, client)
+		log.Printf("compaction via %s %s (floor %.0f%%)", cfg.Compact.Base, cfg.Compact.Model, cfg.Compact.QuotaFloor*100)
+	}
+
+	hub := relay.NewHub(e, cfg.Peers, cfg.SpillBelow, headroom, compactor)
 
 	ln, err := tls.Listen("tcp", cfg.ForwardListen, &tls.Config{
 		Certificates: []tls.Certificate{cert},

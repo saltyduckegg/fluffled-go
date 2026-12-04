@@ -144,6 +144,36 @@ schtasks /Create /TN trinity /SC ONLOGON /RL LIMITED `
   /TR "C:\trinity\bin\noded.exe -config C:\trinity\config.json"
 ```
 
+## Compaction
+
+Without it, a spilled session reaches the next Go account as exactly the prefix
+the first account saw. With it, the hub replaces the older turns with a summary,
+so the second account never sees the original.
+
+```json
+"compact": {
+  "base": "https://api.minimaxi.com/v1",
+  "model": "MiniMax-M3",
+  "key_file": "minimax.txt",
+  "quota_floor": 0.2,
+  "max_input_tokens": 500000,
+  "keep_recent": 8
+}
+```
+
+- The summary is produced **once per session** and reused; later turns are
+  rebuilt from it in microseconds.
+- `quota_floor` is the five-hour percentage of the MiniMax plan below which the
+  hub refuses to compact and returns `429` instead. This protects the plan.
+- `max_input_tokens` keeps each summarization call under the long-context
+  surcharge. Text above it is split and summarised in parts.
+- `keep_recent` messages stay verbatim; the cut never lands on a tool result.
+
+Measured on the China endpoint (`api.minimaxi.com`, `MiniMax-M3`), one percent of
+the five-hour window is about 66k tokens below 512k of context, and about half
+that above it. A 260k-token session therefore costs roughly 4% of the window per
+compaction.
+
 ## Security
 
 - The key file is read from disk and never leaves the machine. Use `0600`.

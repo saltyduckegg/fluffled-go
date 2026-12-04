@@ -14,5 +14,13 @@
     { "id": "node-c", "token": "SHARED_SECRET" }
   ],
   "tls_cert": "hub-cert.pem",
-  "tls_key": "hub-key.pem"
+  "tls_key": "hub-key.pem",
+  "compact": {
+    "base": "https://api.minimaxi.com/v1",
+    "model": "MiniMax-M3",
+    "key_file": "minimax.txt",
+    "quota_floor": 0.2,
+    "max_input_tokens": 500000,
+    "keep_recent": 8
+  }
 }
