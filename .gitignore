@@ -1,0 +1,27 @@
+# binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+
+# test / coverage
+*.test
+*.out
+
+# logs and captured traffic
+*.log
+/tmp/
+/capture/
+
+# local secrets
+.env
+*.key
+*.pem
+key.enc
+
+# editor
+.vscode/
+.idea/
