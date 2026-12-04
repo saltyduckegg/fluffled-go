@@ -1,8 +1,8 @@
 // Command sim replays the recorded workload against several routing rules and
 // reports what each costs: allowance per node, sessions moved, and the cache
-// that each move throws away.
+// each move throws away.
 //
-// Usage: go run ./cmd/sim -trace tmp/trace.json -days 30
+// Usage: go run ./cmd/sim -nodes tmp/nodes.json -trace tmp/trace.json -days 30
 package main
 
 import (
@@ -24,12 +24,23 @@ type Req struct {
 	O int     `json:"o"`
 }
 
+type NodeSpec struct {
+	Name       string  `json:"name"`
+	Monthly    float64 `json:"monthly"`
+	RollingPct float64 `json:"rollingPct"`
+	WeeklyPct  float64 `json:"weeklyPct"`
+	MonthlyPct float64 `json:"monthlyPct"`
+	Reset      string  `json:"reset"`
+}
+
 const (
 	priceIn    = 0.15
 	priceCache = 0.003
 	priceOut   = 0.60
 	goShare    = 0.6
-	baseEpoch  = 1796349600 // 2026-12-04T02:00Z
+	baseEpoch  = 1796349600 // 2026-12-04T02:00Z, the simulation's day zero
+	weekAnchor = 1795996800 // Monday 2026-11-30T00:00Z
+	cycle      = 30 * 86400
 )
 
 func peakAt(t int64) float64 {
@@ -37,8 +48,7 @@ func peakAt(t int64) float64 {
 	if wd := d.Weekday(); wd == time.Saturday || wd == time.Sunday {
 		return 1
 	}
-	h := d.Hour()
-	if (h >= 1 && h < 4) || (h >= 6 && h < 10) {
+	if h := d.Hour(); (h >= 1 && h < 4) || (h >= 6 && h < 10) {
 		return 2
 	}
 	return 1
@@ -49,48 +59,56 @@ func costOf(in, cache, out int, peak float64) float64 {
 }
 
 type Node struct {
-	monthly float64
-	roll    map[int64]float64
-	week    map[int64]float64
-	month   map[int64]float64
+	name       string
+	monthly    float64
+	monthStart int64
+	month      float64
+	roll       map[int64]float64
+	week       map[int64]float64
 }
 
-func newNode(monthly float64) *Node {
-	return &Node{monthly: monthly, roll: map[int64]float64{}, week: map[int64]float64{}, month: map[int64]float64{}}
+func newNode(s NodeSpec) *Node {
+	n := &Node{name: s.Name, monthly: s.Monthly, roll: map[int64]float64{}, week: map[int64]float64{}}
+	reset, err := time.Parse(time.RFC3339, s.Reset)
+	if err != nil {
+		panic(err)
+	}
+	n.monthStart = reset.Unix() - cycle
+	n.month = s.Monthly * s.MonthlyPct / 100
+	n.roll[baseEpoch/18000] = s.Monthly * 0.20 * s.RollingPct / 100
+	n.week[weekKey(baseEpoch)] = s.Monthly * 0.50 * s.WeeklyPct / 100
+	return n
 }
 
-func (n *Node) keys(t int64) (int64, int64, int64) {
-	return t / (5 * 3600), (t - baseEpoch) / (7 * 86400), (t - baseEpoch) / (30 * 86400)
+func weekKey(t int64) int64 { return (t - weekAnchor) / (7 * 86400) }
+
+func (n *Node) advance(t int64) {
+	for t >= n.monthStart+cycle {
+		n.monthStart += cycle
+		n.month = 0
+	}
 }
 
 func (n *Node) used(t int64) (float64, float64, float64) {
-	r, w, m := n.keys(t)
-	return n.roll[r], n.week[w], n.month[m]
+	n.advance(t)
+	return n.roll[t/18000], n.week[weekKey(t)], n.month
 }
 
 func (n *Node) fits(t int64, add float64) bool {
-	r, w, m := n.keys(t)
-	_, _, _ = r, w, m
-	roll, week, month := n.used(t)
-	return roll+add <= 0.20*n.monthly && week+add <= 0.50*n.monthly && month+add <= n.monthly
+	r, w, m := n.used(t)
+	return r+add <= 0.20*n.monthly && w+add <= 0.50*n.monthly && m+add <= n.monthly
 }
 
 func (n *Node) add(t int64, v float64) {
-	r, w, m := n.keys(t)
-	n.roll[r] += v
-	n.week[w] += v
-	n.month[m] += v
+	n.advance(t)
+	n.roll[t/18000] += v
+	n.week[weekKey(t)] += v
+	n.month += v
 }
 
 func (n *Node) headroom(t int64) float64 {
-	roll, week, month := n.used(t)
-	h := 1 - roll/(0.20*n.monthly)
-	if x := 1 - week/(0.50*n.monthly); x < h {
-		h = x
-	}
-	if x := 1 - month/n.monthly; x < h {
-		h = x
-	}
+	r, w, m := n.used(t)
+	h := math.Min(1-r/(0.20*n.monthly), math.Min(1-w/(0.50*n.monthly), 1-m/n.monthly))
 	return math.Max(0, h)
 }
 
@@ -108,21 +126,26 @@ func (m Metrics) cv() float64 {
 	for _, s := range m.spend {
 		v += (s - mean) * (s - mean)
 	}
-	v /= float64(len(m.spend))
-	if mean == 0 {
-		return 0
-	}
-	return math.Sqrt(v) / mean
+	return math.Sqrt(v/float64(len(m.spend))) / mean
 }
 
-// decision reproduces the health.Decider arithmetic.
-func decision(local float64, peer float64, peerIsHome bool, localIsHome bool, stay, home, pressure, rnd float64) bool {
+type rng struct{ s uint64 }
+
+func (r *rng) next() uint64 {
+	r.s ^= r.s << 13
+	r.s ^= r.s >> 7
+	r.s ^= r.s << 17
+	return r.s
+}
+func (r *rng) float() float64 { return float64(r.next()%1_000_000) / 1_000_000 }
+
+func decision(local, peer float64, peerHome, localHome bool, stay, home, pressure, rnd float64) bool {
 	ps := peer
-	if peerIsHome {
+	if peerHome {
 		ps += home
 	}
 	ls := local + stay
-	if localIsHome {
+	if localHome {
 		ls += home
 	}
 	diff := ps - ls
@@ -136,13 +159,18 @@ func decision(local float64, peer float64, peerIsHome bool, localIsHome bool, st
 	return rnd < p
 }
 
-func run(name string, reqs []Req, monthly float64, policy func(sess string, t int64, nodes []*Node, where *map[string]int, home map[string]int, rnd *rng) (int, bool)) Metrics {
-	nodes := []*Node{newNode(monthly), newNode(monthly), newNode(monthly)}
-	m := Metrics{spend: make([]float64, 3)}
+type assignFunc func(sess string, t int64, nodes []*Node, where map[string]int, home map[string]int, r *rng) (int, bool)
+
+func run(name string, reqs []Req, specs []NodeSpec, assign assignFunc) Metrics {
+	nodes := make([]*Node, len(specs))
+	for i, s := range specs {
+		nodes[i] = newNode(s)
+	}
+	m := Metrics{spend: make([]float64, len(nodes))}
 	where := map[string]int{}
 	home := map[string]int{}
-	warm := map[string]int{} // node whose cache the session has
-	r := newRNG(42)
+	warm := map[string]int{}
+	r := &rng{s: 42}
 
 	for _, q := range reqs {
 		t := int64(baseEpoch + q.T)
@@ -150,7 +178,7 @@ func run(name string, reqs []Req, monthly float64, policy func(sess string, t in
 
 		idx, ok := where[q.S]
 		if !ok {
-			idx, _ = policy(q.S, t, nodes, &where, home, r)
+			idx, _ = assign(q.S, t, nodes, where, home, r)
 			where[q.S] = idx
 			home[q.S] = idx
 			warm[q.S] = -1
@@ -167,7 +195,7 @@ func run(name string, reqs []Req, monthly float64, policy func(sess string, t in
 			m.spend[idx] += cst
 			m.total += cst
 			if miss {
-				m.waste += costOf(q.P, 0, q.O, peak) - costOf(q.I, q.C, q.O, peak)
+				m.waste += cst - costOf(q.I, q.C, q.O, peak)
 				if warm[q.S] != -1 {
 					m.moves++
 				}
@@ -176,14 +204,14 @@ func run(name string, reqs []Req, monthly float64, policy func(sess string, t in
 			continue
 		}
 
-		// The node is out. Ask the policy whether to move.
-		next, moved := policy(q.S, t, nodes, &where, home, r)
-		if moved && next != idx && nodes[next].fits(t, costOf(q.P, 0, q.O, peak)) {
+		next, moved := assign(q.S, t, nodes, where, home, r)
+		full := costOf(q.P, 0, q.O, peak)
+		if moved && next != idx && nodes[next].fits(t, full) {
 			m.moves++
-			m.waste += costOf(q.P, 0, q.O, peak) - costOf(q.I, q.C, q.O, peak)
-			nodes[next].add(t, costOf(q.P, 0, q.O, peak))
-			m.spend[next] += costOf(q.P, 0, q.O, peak)
-			m.total += costOf(q.P, 0, q.O, peak)
+			m.waste += full - costOf(q.I, q.C, q.O, peak)
+			nodes[next].add(t, full)
+			m.spend[next] += full
+			m.total += full
 			where[q.S] = next
 			warm[q.S] = next
 			continue
@@ -191,21 +219,18 @@ func run(name string, reqs []Req, monthly float64, policy func(sess string, t in
 		m.blocked++
 	}
 
-	fmt.Printf("%-22s spend %6.1f/%6.1f/%6.1f  cv %.3f  moves %4d  waste $%6.2f  blocked %4d\n",
-		name, m.spend[0], m.spend[1], m.spend[2], m.cv(), m.moves, m.waste, m.blocked)
+	fmt.Printf("%-22s %s  cv %.3f  moves %4d  waste $%6.2f  blocked %5d\n",
+		name, spendString(m.spend), m.cv(), m.moves, m.waste, m.blocked)
 	return m
 }
 
-type rng struct{ s uint64 }
-
-func newRNG(seed uint64) *rng { return &rng{s: seed} }
-func (r *rng) next() uint64 {
-	r.s ^= r.s << 13
-	r.s ^= r.s >> 7
-	r.s ^= r.s << 17
-	return r.s
+func spendString(s []float64) string {
+	out := ""
+	for _, v := range s {
+		out += fmt.Sprintf("%5.1f ", v)
+	}
+	return out
 }
-func (r *rng) float() float64 { return float64(r.next()%1_000_000) / 1_000_000 }
 
 func best(nodes []*Node, t int64, skip int) int {
 	bestI, bestH := -1, -1.0
@@ -221,12 +246,11 @@ func best(nodes []*Node, t int64, skip int) int {
 }
 
 func main() {
-	var trace string
+	var trace, nodesPath string
 	var days int
-	var monthly float64
 	flag.StringVar(&trace, "trace", "tmp/trace.json", "recorded requests")
+	flag.StringVar(&nodesPath, "nodes", "tmp/nodes.json", "node limits and state")
 	flag.IntVar(&days, "days", 30, "horizon")
-	flag.Float64Var(&monthly, "monthly", 100, "monthly allowance per node, dollars")
 	flag.Parse()
 
 	raw, err := os.ReadFile(trace)
@@ -239,27 +263,39 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	span := one[len(one)-1].T
 
-	// Repeat the trace to fill the horizon, keeping sessions separate per cycle.
+	nraw, err := os.ReadFile(nodesPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	var specs []NodeSpec
+	if err := json.Unmarshal(nraw, &specs); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	span := one[len(one)-1].T
 	var reqs []Req
 	for c := 0; float64(c)*span < float64(days)*86400; c++ {
-		off := float64(c) * span
 		for _, q := range one {
 			q.S = fmt.Sprintf("%s#%d", q.S, c)
-			q.T += off
+			q.T += float64(c) * span
 			reqs = append(reqs, q)
 		}
 	}
 	sort.Slice(reqs, func(i, j int) bool { return reqs[i].T < reqs[j].T })
 
-	fmt.Printf("trace: %d requests, %.1f days, monthly $%.0f/node\n\n", len(reqs), reqs[len(reqs)-1].T/86400, monthly)
+	fmt.Printf("%d requests over %.1f days\n\n", len(reqs), reqs[len(reqs)-1].T/86400)
 
-	decide := func(stay, home, pressure float64) func(string, int64, []*Node, *map[string]int, map[string]int, *rng) (int, bool) {
-		return func(sess string, t int64, nodes []*Node, where *map[string]int, homeMap map[string]int, r *rng) (int, bool) {
-			cur := (*where)[sess]
+	prob := func(stay, home, pressure float64) assignFunc {
+		return func(sess string, t int64, nodes []*Node, where map[string]int, homeMap map[string]int, r *rng) (int, bool) {
+			cur, exists := where[sess]
+			if !exists {
+				cur = 0
+			}
 			lh := nodes[cur].headroom(t)
-			peer := (cur + 1 + int(r.next()%2)) % 3
+			peer := (cur + 1 + int(r.next()%uint64(len(nodes)-1))) % len(nodes)
 			ph := nodes[peer].headroom(t)
 			if decision(lh, ph, homeMap[sess] == peer, homeMap[sess] == cur, stay, home, pressure, r.float()) {
 				return peer, true
@@ -268,23 +304,21 @@ func main() {
 		}
 	}
 
-	run("single node", reqs, monthly, func(s string, _ int64, _ []*Node, _ *map[string]int, _ map[string]int, _ *rng) (int, bool) { return 0, false })
-	run("spread at start", reqs, monthly, func(s string, t int64, nodes []*Node, where *map[string]int, home map[string]int, r *rng) (int, bool) {
-		cur := (*where)[s]
-		if cur != 0 {
-			return cur, false
-		}
+	run("single node", reqs, specs, func(s string, _ int64, _ []*Node, _ map[string]int, _ map[string]int, _ *rng) (int, bool) {
+		return 0, false
+	})
+	run("spread at start", reqs, specs, func(s string, t int64, nodes []*Node, where map[string]int, _ map[string]int, _ *rng) (int, bool) {
 		return best(nodes, t, -1), true
 	})
-	run("move to emptiest", reqs, monthly, func(s string, t int64, nodes []*Node, where *map[string]int, home map[string]int, r *rng) (int, bool) {
-		cur := (*where)[s]
+	run("move to emptiest", reqs, specs, func(s string, t int64, nodes []*Node, where map[string]int, _ map[string]int, _ *rng) (int, bool) {
+		cur := where[s]
 		n := best(nodes, t, cur)
 		if n >= 0 && nodes[n].headroom(t) > nodes[cur].headroom(t)+0.05 {
 			return n, true
 		}
 		return cur, false
 	})
-	run("prob s.20 h.10 p3", reqs, monthly, decide(0.20, 0.10, 3.0))
-	run("prob s.10 h.05 p4", reqs, monthly, decide(0.10, 0.05, 4.0))
-	run("prob s.00 h.00 p6", reqs, monthly, decide(0.00, 0.00, 6.0))
+	run("prob .20/.10/3", reqs, specs, prob(0.20, 0.10, 3.0))
+	run("prob .10/.05/4", reqs, specs, prob(0.10, 0.05, 4.0))
+	run("prob 0/0/6", reqs, specs, prob(0.0, 0.0, 6.0))
 }
