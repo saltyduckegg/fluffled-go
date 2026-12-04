@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,18 +20,16 @@ import (
 
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
-// upstream fails the first request with 429, then answers and records the key.
 type upstream struct {
-	srv   *httptest.Server
-	auth  chan string
-	first int32
+	srv  *httptest.Server
+	auth chan string
 }
 
-func newUpstream() *upstream {
+func newUpstream(code int) *upstream {
 	u := &upstream{auth: make(chan string, 8)}
 	u.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if atomic.CompareAndSwapInt32(&u.first, 0, 1) {
-			w.WriteHeader(http.StatusTooManyRequests)
+		if code != http.StatusOK {
+			w.WriteHeader(code)
 			return
 		}
 		u.auth <- r.Header.Get("Authorization")
@@ -56,31 +53,36 @@ func newEdge(t *testing.T, name, upstreamURL string) *edge.Edge {
 	return e
 }
 
-func hubWith(t *testing.T, upstreamURL string, headroom float64, peers []config.Peer) *Hub {
-	t.Helper()
-	e := newEdge(t, "hub", upstreamURL)
-	return NewHub(e, peers, 0.15, func(context.Context) (float64, bool) { return headroom, true }, nil)
+func statusAt(pct, headroom float64) health.Status {
+	return health.Status{
+		MonthlyPct: pct,
+		Headroom:   headroom,
+		ResetAt:    time.Now().Add(8 * 24 * time.Hour),
+	}
 }
 
-// A 429 on the local key moves the session to the hub, which answers with its
-// own credential.
-func TestAFailedRequestMovesToTheHub(t *testing.T) {
-	up := newUpstream()
+func newRouter(t *testing.T, sess *tunnel.Session, local, peer health.Status) *NodeRouter {
+	t.Helper()
+	r := NewNodeRouter("node", []string{"hub"}, 0.90, health.DefaultPolicy(), sess,
+		func(context.Context) (health.Status, bool) { return local, true },
+		func(context.Context, string) (health.Status, bool) { return peer, true },
+	)
+	r.Rnd = func() float64 { return 0 }
+	return r
+}
+
+// A new session goes straight to the node with the most deadline pressure.
+func TestNewSessionGoesToTheUrgentNode(t *testing.T) {
+	up := newUpstream(http.StatusOK)
 	defer up.srv.Close()
 
-	hub := hubWith(t, up.srv.URL, 0.80, []config.Peer{{ID: "node", Token: "tok"}})
+	hub := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{{ID: "node", Token: "tok"}}, 0.15,
+		func(context.Context) (float64, bool) { return 0.80, true }, nil)
 	sess := startHub(t, hub)
 	defer sess.Close()
 
 	nodeEdge := newEdge(t, "node", up.srv.URL)
-	d := health.NewDecider("node", time.Minute, health.DefaultPolicy(), func(context.Context, string) (float64, error) {
-		return 0.90, nil
-	})
-	d.Float = func() float64 { return 0 } // any positive probability is taken
-	router := NewNodeRouter("node", []string{"hub"}, d, sess, func(context.Context) (float64, bool) {
-		return 0.05, true
-	})
-	nodeEdge.Fwd = router
+	nodeEdge.Fwd = newRouter(t, sess, statusAt(0.95, 0.05), statusAt(0.10, 0.90))
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"a":1}`))
@@ -95,29 +97,18 @@ func TestAFailedRequestMovesToTheHub(t *testing.T) {
 	}
 }
 
-// When the hub has nothing left either, the failure is passed on unchanged.
+// With no usable node the failure is passed on.
 func TestEverythingFullReturns429(t *testing.T) {
-	up := newUpstream()
+	up := newUpstream(http.StatusTooManyRequests)
 	defer up.srv.Close()
 
-	hub := hubWith(t, up.srv.URL, 0.0, []config.Peer{{ID: "node", Token: "tok"}})
+	hub := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{{ID: "node", Token: "tok"}}, 0.15,
+		func(context.Context) (float64, bool) { return 0.0, true }, nil)
 	sess := startHub(t, hub)
 	defer sess.Close()
 
-	// Drop the only link: the hub has nowhere to send it.
-	hub.mu.Lock()
-	delete(hub.links, "node")
-	hub.mu.Unlock()
-
 	nodeEdge := newEdge(t, "node", up.srv.URL)
-	d := health.NewDecider("node", time.Minute, health.DefaultPolicy(), func(context.Context, string) (float64, error) {
-		return 0.90, nil
-	})
-	d.Float = func() float64 { return 0 }
-	router := NewNodeRouter("node", []string{"hub"}, d, sess, func(context.Context) (float64, bool) {
-		return 0.05, true
-	})
-	nodeEdge.Fwd = router
+	nodeEdge.Fwd = newRouter(t, sess, statusAt(0.99, 0.01), statusAt(0.99, 0.01))
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
@@ -131,12 +122,11 @@ func TestEverythingFullReturns429(t *testing.T) {
 
 // A request that arrived from another node must not move again: one hop only.
 func TestForwardedRequestNeverMovesAgain(t *testing.T) {
-	up := newUpstream()
-	atomic.StoreInt32(&up.first, 1) // no 429 this time
+	up := newUpstream(http.StatusOK)
 	defer up.srv.Close()
 
 	nodeEdge := newEdge(t, "node", up.srv.URL)
-	var moved bool
+	moved := false
 	nodeEdge.Fwd = fakeFwd{moved: &moved}
 
 	rec := httptest.NewRecorder()
@@ -154,7 +144,7 @@ func TestForwardedRequestNeverMovesAgain(t *testing.T) {
 
 type fakeFwd struct{ moved *bool }
 
-func (f fakeFwd) Target(string) string { return "hub" }
+func (f fakeFwd) Target(string, int) string { return "hub" }
 func (f fakeFwd) Failover(context.Context, string) string {
 	*f.moved = true
 	return "hub"

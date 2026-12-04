@@ -1,156 +1,99 @@
-// Package health decides, probabilistically, whether a session should leave the
-// node it is on.
+// Package health decides where a session should run.
 //
-// There is no periodic poll of every peer. A node keeps a small cache of the
-// statuses it has seen, asks a randomly chosen peer only when that cache entry
-// is stale, and moves a session only when the comparison beats its own side by
-// enough to outweigh the bias toward staying put and toward home.
+// The score is deadline pressure, not raw headroom: an account that expires in
+// two days with most of its quota left needs traffic more than one that expires
+// next month. Moves are probabilistic, and they are best triggered when the
+// context collapses, because that is when the prompt cache is rebuilt anyway.
 package health
 
 import (
-	"context"
+	"math"
 	"sync"
 	"time"
 )
 
-// Cache holds the last known headroom of a node, with a time limit.
-type Cache struct {
-	mu  sync.Mutex
-	ttl time.Duration
-	at  map[string]time.Time
-	h   map[string]float64
+// Status is what one node reports about itself.
+type Status struct {
+	MonthlyPct float64 // 0..1 of the monthly allowance used
+	ResetAt    time.Time
+	Headroom   float64 // 0..1, the tightest of the three windows
+	At         time.Time
 }
 
-func NewCache(ttl time.Duration) *Cache {
-	return &Cache{ttl: ttl, at: map[string]time.Time{}, h: map[string]float64{}}
-}
-
-// Get returns the cached headroom if it is younger than the TTL.
-func (c *Cache) Get(id string, now time.Time) (float64, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	t, ok := c.at[id]
-	if !ok || now.Sub(t) > c.ttl {
-		return 0, false
+// Pace is how much of the monthly allowance, as a fraction, this node must
+// spend per day to reach target by the time it resets. Zero means it is there
+// already.
+func Pace(s Status, target float64, now time.Time) float64 {
+	days := s.ResetAt.Sub(now).Hours() / 24
+	if days < 0.2 {
+		days = 0.2
 	}
-	return c.h[id], true
+	left := target - s.MonthlyPct
+	if left < 0 {
+		left = 0
+	}
+	return left / days
 }
 
-func (c *Cache) Put(id string, headroom float64, now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.at[id] = now
-	c.h[id] = headroom
-}
+// Usable reports whether the node can take a request at all.
+func Usable(s Status, minHeadroom float64) bool { return s.Headroom > minHeadroom }
 
-// Fetch reads a node's current headroom.
-type Fetch func(ctx context.Context, id string) (float64, error)
-
-// Policy shapes the probability of moving.
+// Policy shapes the probability of a move.
 type Policy struct {
-	// HomeBonus is added to the session's home node.
 	HomeBonus float64
-	// StayBonus is added to the node the session is on now.
 	StayBonus float64
-	// MaxProb caps one decision, so a move is never certain.
-	MaxProb float64
-	// Pressure multiplies the advantage when local headroom is low.
-	Pressure float64
+	Slope     float64
+	MaxProb   float64
 }
 
 func DefaultPolicy() Policy {
-	return Policy{HomeBonus: 0.10, StayBonus: 0.20, MaxProb: 0.85, Pressure: 3.0}
+	return Policy{HomeBonus: 0.05, StayBonus: 0.15, Slope: 2.0, MaxProb: 0.85}
 }
 
-// Decider compares this node with one randomly chosen peer.
-type Decider struct {
-	Local  string
-	Policy Policy
-	Fetch  Fetch
-	Cache  *Cache
-
-	Now   func() time.Time
-	Float func() float64 // 0..1
-	Pick  func(n int) int
-
-	mu   sync.Mutex
-	home map[string]string
+// ShouldMove compares the pace of the node in use with one peer.
+func ShouldMove(localPace, peerPace float64, peerHome, localHome bool, p Policy, rnd float64) bool {
+	top := math.Max(localPace, peerPace)
+	if top <= 0 {
+		return false
+	}
+	diff := peerPace/top - localPace/top
+	if peerHome {
+		diff += p.HomeBonus
+	}
+	diff -= p.StayBonus
+	if diff <= 1e-9 {
+		return false
+	}
+	prob := p.Slope * diff
+	if prob > p.MaxProb {
+		prob = p.MaxProb
+	}
+	return rnd < prob
 }
 
-func NewDecider(local string, ttl time.Duration, policy Policy, fetch Fetch) *Decider {
-	return &Decider{
-		Local:  local,
-		Policy: policy,
-		Fetch:  fetch,
-		Cache:  NewCache(ttl),
-		Now:    time.Now,
-		Float:  randFloat,
-		Pick:   randInt,
-		home:   map[string]string{},
-	}
+// Cache keeps the last status seen for each node.
+type Cache struct {
+	mu  sync.Mutex
+	ttl time.Duration
+	m   map[string]Status
 }
 
-// Home records where a session started, once.
-func (d *Decider) Home(session string) string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if h, ok := d.home[session]; ok {
-		return h
-	}
-	d.home[session] = d.Local
-	return d.Local
+func NewCache(ttl time.Duration) *Cache {
+	return &Cache{ttl: ttl, m: map[string]Status{}}
 }
 
-// Ensure returns a peer's headroom, querying only when the cache is stale.
-func (d *Decider) Ensure(ctx context.Context, id string) (float64, bool) {
-	if h, ok := d.Cache.Get(id, d.Now()); ok {
-		return h, true
+func (c *Cache) Get(id string, now time.Time) (Status, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, ok := c.m[id]
+	if !ok || now.Sub(s.At) > c.ttl {
+		return Status{}, false
 	}
-	h, err := d.Fetch(ctx, id)
-	if err != nil {
-		return 0, false
-	}
-	d.Cache.Put(id, h, d.Now())
-	return h, true
+	return s, true
 }
 
-// Decide picks one peer at random and returns it when the session should move.
-func (d *Decider) Decide(ctx context.Context, session string, peers []string, local float64) (string, bool) {
-	if len(peers) == 0 {
-		return "", false
-	}
-	peer := peers[d.Pick(len(peers))]
-
-	ph, ok := d.Ensure(ctx, peer)
-	if !ok {
-		return "", false
-	}
-
-	home := d.Home(session)
-
-	peerScore := ph
-	if peer == home {
-		peerScore += d.Policy.HomeBonus
-	}
-
-	localScore := local + d.Policy.StayBonus
-	if d.Local == home {
-		localScore += d.Policy.HomeBonus
-	}
-
-	// The less this node has left, the more a small advantage is enough.
-	k := 1 + d.Policy.Pressure*(1-local)
-	diff := peerScore - localScore
-	if diff < 1e-9 {
-		return "", false
-	}
-	p := k * diff
-	if p > d.Policy.MaxProb {
-		p = d.Policy.MaxProb
-	}
-
-	if d.Float() < p {
-		return peer, true
-	}
-	return "", false
+func (c *Cache) Put(id string, s Status) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m[id] = s
 }

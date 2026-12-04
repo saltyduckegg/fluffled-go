@@ -1,7 +1,7 @@
 // Command noded is the daemon every node runs.
 //
 // As a node it serves the local OpenCode client, forwards to the Go service
-// with its own key, and may move a session to the hub after a 429. As a hub it
+// with its own key, and moves sessions when the numbers favour it. As a hub it
 // also accepts other nodes and routes their requests.
 package main
 
@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"flag"
 	"log"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -29,7 +28,10 @@ import (
 	"github.com/lizz/Trinitydeepseek1017/internal/usage"
 )
 
-const statusTTL = 20 * time.Minute
+const (
+	statusTTL = 20 * time.Minute
+	target    = 0.90
+)
 
 func main() {
 	var cfgPath string
@@ -56,22 +58,32 @@ func main() {
 	statusHandler := status.Handler(cfg.KeyID, store)
 	uc := usage.New(cfg.Upstream, key)
 
-	headroom := func(ctx context.Context) (float64, bool) {
-		if snap, ok := store.Get(); ok && time.Since(snap.FetchedAt) < statusTTL {
-			return snap.Headroom(), true
-		}
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		snap, err := uc.Fetch(ctx)
-		if err != nil {
-			store.Fail(err)
-			if old, ok := store.Get(); ok {
-				return old.Headroom(), true
+	localStatus := func(ctx context.Context) (health.Status, bool) {
+		snap, ok := store.Get()
+		if !ok || time.Since(snap.FetchedAt) > statusTTL {
+			ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			fresh, err := uc.Fetch(ctx)
+			if err != nil {
+				store.Fail(err)
+				if !ok {
+					return health.Status{}, false
+				}
+			} else {
+				store.Set(fresh)
+				snap = fresh
 			}
-			return 0, false
 		}
-		store.Set(snap)
-		return snap.Headroom(), true
+		return health.Status{
+			MonthlyPct: float64(snap.Monthly.Percent) / 100,
+			ResetAt:    snap.Monthly.ResetsAt,
+			Headroom:   snap.Headroom(),
+		}, true
+	}
+
+	headroom := func(ctx context.Context) (float64, bool) {
+		s, ok := localStatus(ctx)
+		return s.Headroom, ok
 	}
 
 	mux := http.NewServeMux()
@@ -90,51 +102,48 @@ func main() {
 		}
 		go func() { _ = sess.Serve(e) }()
 
-		peers := []string{"hub"}
-		decider := health.NewDecider(cfg.ID, statusTTL, health.DefaultPolicy(), peerStatus(sess.Transport()))
-		router := relay.NewNodeRouter(cfg.ID, peers, decider, sess, headroom)
+		router := relay.NewNodeRouter(
+			cfg.ID, []string{"hub"}, target, health.DefaultPolicy(), sess,
+			localStatus, peerStatus(sess.Transport()),
+		)
 		e.Fwd = router
-		go probeLoop(decider, peers)
-		log.Printf("joined hub %s, peers %v", cfg.Hub.Addr, peers)
+		log.Printf("joined hub %s (target %.0f%%)", cfg.Hub.Addr, target*100)
 	}
 
 	log.Printf("node %s listening %s -> %s%s", cfg.ID, cfg.Listen, cfg.Upstream, cfg.PathPrefix)
 	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
 }
 
-// peerStatus reads a node's headroom over the tunnel.
-func peerStatus(tr *http.Transport) health.Fetch {
-	return func(ctx context.Context, id string) (float64, error) {
+// peerStatus reads a node's status over the tunnel.
+func peerStatus(tr *http.Transport) func(context.Context, string) (health.Status, bool) {
+	return func(ctx context.Context, id string) (health.Status, bool) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+id+"/status", nil)
 		if err != nil {
-			return 0, err
+			return health.Status{}, false
 		}
 		resp, err := tr.RoundTrip(req)
 		if err != nil {
-			return 0, err
+			return health.Status{}, false
 		}
 		defer resp.Body.Close()
+
 		var v struct {
 			Headroom float64 `json:"headroom"`
+			Windows  struct {
+				Monthly struct {
+					Percent  int       `json:"percent"`
+					ResetsAt time.Time `json:"resetsAt"`
+				} `json:"monthly"`
+			} `json:"windows"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
-			return 0, err
+			return health.Status{}, false
 		}
-		return v.Headroom, nil
-	}
-}
-
-// probeLoop asks one random peer, now and then, at most every five hours.
-func probeLoop(d *health.Decider, peers []string) {
-	for {
-		wait := time.Duration(rand.Int64N(int64(5 * time.Hour)))
-		time.Sleep(wait)
-		peer := peers[rand.IntN(len(peers))]
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if _, ok := d.Ensure(ctx, peer); ok {
-			log.Printf("probe: %s refreshed", peer)
-		}
-		cancel()
+		return health.Status{
+			MonthlyPct: float64(v.Windows.Monthly.Percent) / 100,
+			ResetAt:    v.Windows.Monthly.ResetsAt,
+			Headroom:   v.Headroom,
+		}, true
 	}
 }
 

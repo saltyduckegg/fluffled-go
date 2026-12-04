@@ -4,79 +4,198 @@ import (
 	"bytes"
 	"context"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/lizz/Trinitydeepseek1017/internal/edge"
 	"github.com/lizz/Trinitydeepseek1017/internal/health"
 	"github.com/lizz/Trinitydeepseek1017/internal/tunnel"
 )
 
-// NodeRouter decides where a session runs and moves it when the odds favour a
-// move.
+// NodeRouter decides where a session runs.
 //
-// A session that is already remote stays there: only the node it is on can move
-// it again. This is what keeps a recovered host from pulling work back.
+// A new session goes to the node with the highest deadline pressure. During the
+// session the router only reconsiders when the context collapses (a compaction,
+// which rebuilds the prompt cache anyway) or when the node refuses a request.
 type NodeRouter struct {
-	Local         string
-	Peers         []string
-	Decider       *health.Decider
-	LocalHeadroom func(ctx context.Context) (float64, bool)
+	Local       string
+	Peers       []string
+	TargetPct   float64
+	Policy      health.Policy
+	Cache       *health.Cache
+	LocalStatus func(ctx context.Context) (health.Status, bool)
+	PeerStatus  func(ctx context.Context, id string) (health.Status, bool)
+	// Rnd is the dice, injectable for tests.
+	Rnd func() float64
 
 	tr *http.Transport
 
-	mu       sync.Mutex
-	affinity map[string]string
+	mu         sync.Mutex
+	affinity   map[string]string
+	home       map[string]string
+	lastTokens map[string]int
 }
 
-func NewNodeRouter(local string, peers []string, d *health.Decider, sess *tunnel.Session, headroom func(context.Context) (float64, bool)) *NodeRouter {
+func NewNodeRouter(local string, peers []string, target float64, policy health.Policy, sess *tunnel.Session, localStatus func(context.Context) (health.Status, bool), peerStatus func(context.Context, string) (health.Status, bool)) *NodeRouter {
 	return &NodeRouter{
-		Local:         local,
-		Peers:         peers,
-		Decider:       d,
-		LocalHeadroom: headroom,
-		tr:            sess.Transport(),
-		affinity:      map[string]string{},
+		Local:       local,
+		Peers:       peers,
+		TargetPct:   target,
+		Policy:      policy,
+		Cache:       health.NewCache(20 * time.Minute),
+		LocalStatus: localStatus,
+		PeerStatus:  peerStatus,
+		tr:          sess.Transport(),
+		affinity:    map[string]string{},
+		home:        map[string]string{},
+		lastTokens:  map[string]int{},
 	}
 }
 
-// Target is where a session belongs right now; "" means this node.
-func (r *NodeRouter) Target(session string) string {
+func (r *NodeRouter) statusOf(ctx context.Context, id string) (health.Status, bool) {
+	now := time.Now()
+	if s, ok := r.Cache.Get(id, now); ok {
+		return s, true
+	}
+	var s health.Status
+	var ok bool
+	if id == r.Local {
+		s, ok = r.LocalStatus(ctx)
+	} else {
+		s, ok = r.PeerStatus(ctx, id)
+	}
+	if !ok {
+		return health.Status{}, false
+	}
+	s.At = now
+	r.Cache.Put(id, s)
+	return s, true
+}
+
+// bestNode is the node with the highest deadline pressure that can still serve.
+func (r *NodeRouter) bestNode(ctx context.Context) string {
+	now := time.Now()
+	best, bestPace := r.Local, -1.0
+	ids := append([]string{r.Local}, r.Peers...)
+	for _, id := range ids {
+		s, ok := r.statusOf(ctx, id)
+		if !ok || !health.Usable(s, 0.02) {
+			continue
+		}
+		if p := health.Pace(s, r.TargetPct, now); p > bestPace {
+			best, bestPace = id, p
+		}
+	}
+	return best
+}
+
+// maybeMove picks one peer at random and rolls the dice.
+func (r *NodeRouter) maybeMove(ctx context.Context, session, cur string) (string, bool) {
+	if len(r.Peers) == 0 {
+		return "", false
+	}
+	peer := r.Peers[rand.IntN(len(r.Peers))]
+	if peer == cur {
+		return "", false
+	}
+
+	now := time.Now()
+	ps, ok := r.statusOf(ctx, peer)
+	if !ok || !health.Usable(ps, 0.02) {
+		return "", false
+	}
+	ls, ok := r.statusOf(ctx, cur)
+	if !ok {
+		return "", false
+	}
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if n, ok := r.affinity[session]; ok && n != r.Local {
-		return n
+	home := r.home[session]
+	r.mu.Unlock()
+
+	lp := health.Pace(ls, r.TargetPct, now)
+	pp := health.Pace(ps, r.TargetPct, now)
+	rnd := rand.Float64
+	if r.Rnd != nil {
+		rnd = r.Rnd
 	}
-	return ""
+	if !health.ShouldMove(lp, pp, peer == home, cur == home, r.Policy, rnd()) {
+		return "", false
+	}
+	return peer, true
 }
 
-// Failover is called after a 429. It may move the session and return the peer.
+// Target is where a session should go now; "" means this node.
+func (r *NodeRouter) Target(session string, tokens int) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r.mu.Lock()
+	cur, exists := r.affinity[session]
+	last := r.lastTokens[session]
+	r.mu.Unlock()
+
+	if !exists {
+		best := r.bestNode(ctx)
+		r.mu.Lock()
+		r.affinity[session] = best
+		r.home[session] = best
+		r.lastTokens[session] = tokens
+		r.mu.Unlock()
+		log.Printf("router: session %s starts on %s", short(session), best)
+		if best == r.Local {
+			return ""
+		}
+		return best
+	}
+
+	// A collapse in the context is a compaction: the cache is being rebuilt
+	// anyway, so this is the cheapest moment to move.
+	if last > 0 && tokens*2 < last {
+		if peer, moved := r.maybeMove(ctx, session, cur); moved {
+			r.mu.Lock()
+			r.affinity[session] = peer
+			r.lastTokens[session] = tokens
+			r.mu.Unlock()
+			log.Printf("router: session %s compacted, moves to %s", short(session), peer)
+			if peer == r.Local {
+				return ""
+			}
+			return peer
+		}
+	}
+
+	r.mu.Lock()
+	r.lastTokens[session] = tokens
+	r.mu.Unlock()
+
+	if cur == r.Local {
+		return ""
+	}
+	return cur
+}
+
+// Failover is called after a 429; it may move the session.
 func (r *NodeRouter) Failover(ctx context.Context, session string) string {
 	r.mu.Lock()
 	cur := r.affinity[session]
 	r.mu.Unlock()
-
-	// Already remote: the node it runs on decides, not us.
 	if cur != "" && cur != r.Local {
-		return ""
+		return "" // the node it runs on decides
 	}
-
-	local, ok := r.LocalHeadroom(ctx)
-	if !ok {
-		return ""
+	if peer, moved := r.maybeMove(ctx, session, r.Local); moved {
+		r.mu.Lock()
+		r.affinity[session] = peer
+		r.mu.Unlock()
+		log.Printf("router: session %s failed over to %s", short(session), peer)
+		if peer == r.Local {
+			return ""
+		}
+		return peer
 	}
-
-	peer, moved := r.Decider.Decide(ctx, session, r.Peers, local)
-	if !moved {
-		log.Printf("router: session %s stays (headroom %.2f)", short(session), local)
-		return ""
-	}
-
-	r.mu.Lock()
-	r.affinity[session] = peer
-	r.mu.Unlock()
-	log.Printf("router: session %s moves to %s (headroom %.2f)", short(session), peer, local)
-	return peer
+	return ""
 }
 
 // Forward sends the request to a peer through the hub.
@@ -98,7 +217,6 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		http.Error(w, "hub unreachable", http.StatusBadGateway)
 		return true
 	}
-
 	log.Printf("router: %s answered %d", peer, resp.StatusCode)
 	writeResponse(w, resp)
 	return true

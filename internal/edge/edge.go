@@ -33,7 +33,7 @@ const HeaderRelay = "X-Trinity-Relay"
 // Forwarder moves a session to another node.
 type Forwarder interface {
 	// Target is where the session belongs; "" means here.
-	Target(session string) string
+	Target(session string, tokens int) string
 	// Failover is called after a 429 and may pick a peer to retry on.
 	Failover(ctx context.Context, session string) string
 	// Forward sends the request to a peer.
@@ -91,7 +91,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// A session that already lives elsewhere goes there, before anything else.
 	if !forwarded && e.Fwd != nil {
-		if peer := e.Fwd.Target(sid); peer != "" {
+		if peer := e.Fwd.Target(sid, len(body)/4); peer != "" {
 			if e.Fwd.Forward(w, r, body, peer) {
 				return
 			}

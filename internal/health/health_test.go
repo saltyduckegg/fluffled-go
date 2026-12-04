@@ -1,138 +1,80 @@
 package health
 
 import (
-	"context"
 	"testing"
 	"time"
 )
 
-type fakeFetch struct {
-	values map[string]float64
-	calls  int
-}
-
-func (f *fakeFetch) fetch(_ context.Context, id string) (float64, error) {
-	f.calls++
-	if v, ok := f.values[id]; ok {
-		return v, nil
-	}
-	return 0, context.DeadlineExceeded
-}
-
-func newTest(local string, values map[string]float64) (*Decider, *fakeFetch) {
-	f := &fakeFetch{values: values}
-	d := NewDecider(local, 20*time.Minute, DefaultPolicy(), f.fetch)
-	d.Float = func() float64 { return 0 } // always take a positive probability
-	return d, f
-}
-
-func TestStaysWhenLocalIsRich(t *testing.T) {
-	d, _ := newTest("laptop", map[string]float64{"hub": 0.5})
-	if peer, ok := d.Decide(context.Background(), "s1", []string{"hub"}, 0.9); ok {
-		t.Fatalf("moved to %s with a rich local node", peer)
+func status(pct float64, hoursLeft float64) Status {
+	return Status{
+		MonthlyPct: pct,
+		ResetAt:    time.Now().Add(time.Duration(hoursLeft) * time.Hour),
+		Headroom:   1 - pct,
+		At:         time.Now(),
 	}
 }
 
-func TestMovesWhenLocalIsPoor(t *testing.T) {
-	d, _ := newTest("laptop", map[string]float64{"hub": 0.9})
-	if peer, ok := d.Decide(context.Background(), "s1", []string{"hub"}, 0.05); !ok || peer != "hub" {
-		t.Fatalf("did not move: %q %v", peer, ok)
-	}
-}
-
-func TestDoesNotRushBackHome(t *testing.T) {
-	// The session started on laptop, is running on hub, and laptop has recovered
-	// slightly. The stay bonus should keep it on hub.
-	d, _ := newTest("hub", map[string]float64{"laptop": 0.80})
-	d.home["s1"] = "laptop"
-
-	if peer, ok := d.Decide(context.Background(), "s1", []string{"laptop"}, 0.70); ok {
-		t.Fatalf("rushed back to %s", peer)
-	}
-}
-
-func TestReturnsHomeWhenHomeIsMuchBetter(t *testing.T) {
-	d, _ := newTest("hub", map[string]float64{"laptop": 1.0})
-	d.home["s1"] = "laptop"
-
-	if peer, ok := d.Decide(context.Background(), "s1", []string{"laptop"}, 0.10); !ok || peer != "laptop" {
-		t.Fatalf("stayed: %q %v", peer, ok)
-	}
-}
-
-func TestHomeBiasWinsWhenClose(t *testing.T) {
-	d, _ := newTest("hub", map[string]float64{"laptop": 0.85})
-	d.home["s1"] = "laptop"
-
-	// peer = 0.85 + 0.10 = 0.95, local = 0.75 + 0.20 = 0.95 -> no move.
-	d.Float = func() float64 { return 0.99 }
-	if peer, ok := d.Decide(context.Background(), "s1", []string{"laptop"}, 0.75); ok {
-		t.Fatalf("moved on a tie: %s", peer)
-	}
-
-	// A little better at home tips it.
-	d2, _ := newTest("hub", map[string]float64{"laptop": 0.90})
-	d2.home["s1"] = "laptop"
-	d2.Float = func() float64 { return 0.05 }
-	if peer, ok := d2.Decide(context.Background(), "s1", []string{"laptop"}, 0.75); !ok || peer != "laptop" {
-		t.Fatalf("home bias did not tip it: %q %v", peer, ok)
-	}
-}
-
-func TestCacheAvoidsRefetch(t *testing.T) {
-	d, f := newTest("laptop", map[string]float64{"hub": 0.9})
-	ctx := context.Background()
-
-	_, _ = d.Ensure(ctx, "hub")
-	_, _ = d.Ensure(ctx, "hub")
-	if f.calls != 1 {
-		t.Fatalf("fetched %d times inside the TTL, want 1", f.calls)
-	}
-}
-
-func TestStaleEntryIsRefetched(t *testing.T) {
-	d, f := newTest("laptop", map[string]float64{"hub": 0.9})
-	ctx := context.Background()
+func TestPaceIsQuotaOverTime(t *testing.T) {
 	now := time.Now()
-	d.Now = func() time.Time { return now }
-
-	_, _ = d.Ensure(ctx, "hub")
-	now = now.Add(21 * time.Minute)
-	_, _ = d.Ensure(ctx, "hub")
-	if f.calls != 2 {
-		t.Fatalf("fetched %d times after the TTL, want 2", f.calls)
+	s := Status{MonthlyPct: 0.5, ResetAt: now.Add(10 * 24 * time.Hour), Headroom: 0.5}
+	// 0.9 - 0.5 = 0.4 over 10 days
+	if got := Pace(s, 0.9, now); got < 0.0399 || got > 0.0401 {
+		t.Fatalf("pace = %v, want 0.04", got)
 	}
 }
 
-func TestNoStatusMeansNoMove(t *testing.T) {
-	d, _ := newTest("laptop", map[string]float64{})
-	if peer, ok := d.Decide(context.Background(), "s1", []string{"hub"}, 0.0); ok {
-		t.Fatalf("moved to %s without a status", peer)
+func TestPaceIsZeroPastTarget(t *testing.T) {
+	now := time.Now()
+	if got := Pace(Status{MonthlyPct: 0.95, ResetAt: now.Add(time.Hour)}, 0.9, now); got != 0 {
+		t.Fatalf("pace = %v, want 0", got)
 	}
 }
 
-func TestProbabilityGrowsAsLocalShrinks(t *testing.T) {
-	probe := func(local float64) float64 {
-		d, _ := newTest("laptop", map[string]float64{"hub": 0.60})
-		var got float64
-		d.Float = func() float64 { last := got; return last }
-		// Recompute the threshold by binary search over Float.
-		lo, hi := 0.0, 1.0
-		for i := 0; i < 30; i++ {
-			mid := (lo + hi) / 2
-			d.Float = func() float64 { return mid }
-			if _, ok := d.Decide(context.Background(), "s1", []string{"hub"}, local); ok {
-				lo = mid
-			} else {
-				hi = mid
-			}
-		}
-		return lo
+func TestPaceRisesNearReset(t *testing.T) {
+	now := time.Now()
+	near := Pace(Status{MonthlyPct: 0.5, ResetAt: now.Add(24 * time.Hour)}, 0.9, now)
+	far := Pace(Status{MonthlyPct: 0.5, ResetAt: now.Add(240 * time.Hour)}, 0.9, now)
+	if near <= far {
+		t.Fatalf("near %.3f should exceed far %.3f", near, far)
 	}
+}
 
-	low := probe(0.05)
-	high := probe(0.40)
-	if low <= high {
-		t.Fatalf("probability at low headroom (%.3f) should exceed high (%.3f)", low, high)
+func TestMoveIsMoreLikelyWhenPeerIsUrgent(t *testing.T) {
+	p := DefaultPolicy()
+	if ShouldMove(0.9, 0.1, false, true, p, 0) {
+		t.Fatal("moved although the local node is the urgent one")
+	}
+	if !ShouldMove(0.05, 0.9, false, false, p, 0) {
+		t.Fatal("did not move toward a much more urgent peer")
+	}
+}
+
+func TestStayBonusBlocksSmallDifferences(t *testing.T) {
+	p := DefaultPolicy()
+	if ShouldMove(0.5, 0.55, false, false, p, 0) {
+		t.Fatal("moved on a difference inside the stay bonus")
+	}
+}
+
+func TestHomeBonusCounts(t *testing.T) {
+	p := DefaultPolicy()
+	// Same pace difference, peer is home vs peer is not. Pick a dice roll that
+	// sits between the two probabilities.
+	notHome := ShouldMove(0.5, 0.68, false, false, p, 0.25)
+	home := ShouldMove(0.5, 0.68, true, false, p, 0.25)
+	if notHome || !home {
+		t.Fatalf("homeBonus had no effect: notHome=%v home=%v", notHome, home)
+	}
+}
+
+func TestCacheExpires(t *testing.T) {
+	c := NewCache(20 * time.Minute)
+	now := time.Now()
+	c.Put("a", Status{At: now})
+	if _, ok := c.Get("a", now.Add(10*time.Minute)); !ok {
+		t.Fatal("entry vanished inside the TTL")
+	}
+	if _, ok := c.Get("a", now.Add(21*time.Minute)); ok {
+		t.Fatal("entry survived the TTL")
 	}
 }
