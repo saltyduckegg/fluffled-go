@@ -26,6 +26,15 @@ const tailLimit = 256 * 1024
 // before the request goes upstream.
 const HeaderForwarded = "X-Trinity-Forwarded"
 
+// HeaderRelay marks a request a node asks the hub to route.
+const HeaderRelay = "X-Trinity-Relay"
+
+// Spiller takes over when this node is out of headroom.
+type Spiller interface {
+	ShouldSpill() bool
+	Spill(w http.ResponseWriter, r *http.Request, body []byte) bool
+}
+
 type Edge struct {
 	cfg    *config.Config
 	key    string
@@ -33,6 +42,8 @@ type Edge struct {
 	client *http.Client
 	// OnReport is called once per request that reported its usage.
 	OnReport func(meter.Report)
+	// Spill, when set, may take the request elsewhere.
+	Spill Spiller
 }
 
 func New(cfg *config.Config, key string) (*Edge, error) {
@@ -71,6 +82,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Only traffic relayed from another node is re-identified. A session this
 	// node started keeps the id OpenCode sent.
 	forwarded := r.Header.Get(HeaderForwarded) == "1"
+
+	// A relayed request has already used its one hop; never forward it again.
+	if !forwarded && e.Spill != nil && e.Spill.ShouldSpill() {
+		if e.Spill.Spill(w, r, body) {
+			return
+		}
+	}
+
 	if sid := r.Header.Get("X-Opencode-Session"); sid != "" {
 		if next := e.upstreamSession(sid, forwarded); next != sid {
 			r.Header.Set("X-Opencode-Session", next)

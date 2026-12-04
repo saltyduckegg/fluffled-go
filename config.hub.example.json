@@ -1,0 +1,18 @@
+{
+  "id": "hub",
+  "role": "hub",
+  "listen": "127.0.0.1:8787",
+  "upstream": "https://opencode.ai",
+  "path_prefix": "/inference/go/openai",
+  "key_file": "key.txt",
+  "key_id": "hub",
+  "session_salt": "REPLACE_WITH_32_RANDOM_BYTES_AS_HEX",
+  "spill_below": 0.15,
+  "forward_listen": "0.0.0.0:9443",
+  "peers": [
+    { "id": "laptop", "token": "SHARED_SECRET" },
+    { "id": "node-c", "token": "SHARED_SECRET" }
+  ],
+  "tls_cert": "hub-cert.pem",
+  "tls_key": "hub-key.pem"
+}

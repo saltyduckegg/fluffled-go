@@ -8,8 +8,26 @@ import (
 	"github.com/lizz/Trinitydeepseek1017/internal/session"
 )
 
+// Peer is another node the hub may relay to.
+type Peer struct {
+	ID    string `json:"id"`
+	Addr  string `json:"addr,omitempty"`
+	Token string `json:"token"`
+}
+
+// Hub is where a node dials to spill.
+type Hub struct {
+	Addr        string `json:"addr"`
+	Token       string `json:"token"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
 // Config is the on-disk configuration of a node.
 type Config struct {
+	// ID names this node in logs and handshakes.
+	ID string `json:"id"`
+	// Role is "node" or "hub".
+	Role string `json:"role"`
 	// Listen is the address the local OpenCode client connects to.
 	Listen string `json:"listen"`
 	// Upstream is the scheme and host of the Go service.
@@ -21,8 +39,18 @@ type Config struct {
 	// KeyID names the credential in logs, affinity records and session derivation.
 	KeyID string `json:"key_id"`
 	// SessionSalt is the hex key used to derive session ids for relayed traffic.
-	// It must stay the same across restarts, or relayed sessions lose their cache.
 	SessionSalt string `json:"session_salt"`
+	// SpillBelow spills when local headroom falls under this fraction.
+	SpillBelow float64 `json:"spill_below"`
+	// Hub is where this node spills to. Nil means never spill.
+	Hub *Hub `json:"hub,omitempty"`
+	// ForwardListen is the hub's address for incoming node tunnels.
+	ForwardListen string `json:"forward_listen,omitempty"`
+	// Peers are the nodes a hub may relay to, in priority order.
+	Peers []Peer `json:"peers,omitempty"`
+	// TLSCert and TLSKey are the hub's certificate. Created if missing.
+	TLSCert string `json:"tls_cert,omitempty"`
+	TLSKey  string `json:"tls_key,omitempty"`
 }
 
 func Load(path string) (*Config, error) {
@@ -42,6 +70,12 @@ func Load(path string) (*Config, error) {
 }
 
 func (c *Config) applyDefaults() {
+	if c.Role == "" {
+		c.Role = "node"
+	}
+	if c.ID == "" {
+		c.ID = c.KeyID
+	}
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8787"
 	}
@@ -52,11 +86,26 @@ func (c *Config) applyDefaults() {
 		c.PathPrefix = "/inference/go/openai"
 	}
 	if c.KeyID == "" {
-		c.KeyID = "local"
+		c.KeyID = c.ID
+	}
+	if c.ID == "" {
+		c.ID = c.KeyID
+	}
+	if c.SpillBelow <= 0 {
+		c.SpillBelow = 0.15
+	}
+	if c.TLSCert == "" {
+		c.TLSCert = "hub-cert.pem"
+	}
+	if c.TLSKey == "" {
+		c.TLSKey = "hub-key.pem"
 	}
 }
 
 func (c *Config) validate() error {
+	if c.Role != "node" && c.Role != "hub" {
+		return fmt.Errorf("role must be node or hub, got %q", c.Role)
+	}
 	if c.KeyFile == "" {
 		return fmt.Errorf("key_file is required")
 	}
@@ -68,6 +117,12 @@ func (c *Config) validate() error {
 	}
 	if _, err := session.ParseSalt(c.SessionSalt); err != nil {
 		return err
+	}
+	if c.Role == "hub" && c.ForwardListen == "" {
+		return fmt.Errorf("forward_listen is required for a hub")
+	}
+	if c.Hub != nil && c.Hub.Addr == "" {
+		return fmt.Errorf("hub.addr is required when hub is set")
 	}
 	return nil
 }
