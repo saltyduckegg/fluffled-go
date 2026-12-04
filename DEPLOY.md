@@ -282,6 +282,9 @@ so the second account never sees the original.
   the same prefix plus new messages, so the cached summary is reused as long as
   that prefix is byte-identical; only a client-side compaction (a different
   prefix) pays for a new summary.
+- The rewrite stays on for a session that moved: later turns carry no move
+  marker, but the hub keeps replacing that prefix, so the original conversation
+  does not come back.
 - `cache_size` bounds that cache. When it is full the least recently used
   session is dropped, so memory does not grow with the number of sessions.
 - `quota_floor` is the five-hour percentage of the MiniMax plan below which the

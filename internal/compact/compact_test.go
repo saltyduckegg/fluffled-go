@@ -134,7 +134,7 @@ func TestManagerCompactsThePrefix(t *testing.T) {
 	defer srv.Close()
 
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
-	out, err := m.Prepare(context.Background(), "s1", body("sys", "a", "b", "c", "d"))
+	out, err := m.Prepare(context.Background(), "s1", body("sys", "a", "b", "c", "d"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestManagerLeavesShortConversationAlone(t *testing.T) {
 
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 4}, NewClient(srv.URL, "k", "m"))
 	in := body("sys", "a", "b")
-	out, err := m.Prepare(context.Background(), "s1", in)
+	out, err := m.Prepare(context.Background(), "s1", in, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestManagerRefusesWhenQuotaIsLow(t *testing.T) {
 	defer srv.Close()
 
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2}, NewClient(srv.URL, "k", "m"))
-	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d")); err != ErrQuota {
+	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d"), true); err != ErrQuota {
 		t.Fatalf("err = %v, want ErrQuota", err)
 	}
 }
@@ -219,13 +219,13 @@ func TestManagerReusesSummaryAcrossTurns(t *testing.T) {
 
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
 	first := body("a", "b", "c", "d", "e", "f")
-	if _, err := m.Prepare(context.Background(), "s1", first); err != nil {
+	if _, err := m.Prepare(context.Background(), "s1", first, true); err != nil {
 		t.Fatal(err)
 	}
 
 	// The next turn resends the same history plus one exchange.
 	second := body("a", "b", "c", "d", "e", "f", "g", "h")
-	out, err := m.Prepare(context.Background(), "s1", second)
+	out, err := m.Prepare(context.Background(), "s1", second, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,11 +254,11 @@ func TestManagerRecompactsWhenPrefixChanges(t *testing.T) {
 	defer srv.Close()
 
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
-	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f")); err != nil {
+	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f"), true); err != nil {
 		t.Fatal(err)
 	}
 	// A client-side compaction hands over a different, shorter prefix.
-	if _, err := m.Prepare(context.Background(), "s1", body("x", "y", "z", "p", "q", "r")); err != nil {
+	if _, err := m.Prepare(context.Background(), "s1", body("x", "y", "z", "p", "q", "r"), true); err != nil {
 		t.Fatal(err)
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
@@ -282,7 +282,7 @@ func TestManagerEvictsOldestSummary(t *testing.T) {
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000, CacheSize: 2}, NewClient(srv.URL, "k", "m"))
 	msg := body("a", "b", "c", "d", "e", "f")
 	for _, s := range []string{"s1", "s2", "s3"} {
-		if _, err := m.Prepare(context.Background(), s, msg); err != nil {
+		if _, err := m.Prepare(context.Background(), s, msg, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -290,7 +290,7 @@ func TestManagerEvictsOldestSummary(t *testing.T) {
 		t.Fatalf("cache holds %d entries, want 2", got)
 	}
 	// s1 was the oldest, so it has to be summarized again.
-	if _, err := m.Prepare(context.Background(), "s1", msg); err != nil {
+	if _, err := m.Prepare(context.Background(), "s1", msg, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := atomic.LoadInt32(&calls); got != 4 {
@@ -298,5 +298,59 @@ func TestManagerEvictsOldestSummary(t *testing.T) {
 	}
 	if got := len(m.cached); got != 2 {
 		t.Fatalf("cache grew to %d entries after eviction", got)
+	}
+}
+
+func TestManagerKeepsRewritingAfterTheMove(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f"), true); err != nil {
+		t.Fatal(err)
+	}
+	// Later turns carry no move marker, but the session already moved here.
+	out, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f", "g", "h"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "THE SUMMARY") {
+		t.Fatalf("later turn lost the summary: %s", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("summarize called %d times, want 1", got)
+	}
+}
+
+func TestManagerLeavesUnmovedSessionAlone(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			atomic.AddInt32(&calls, 1)
+		}
+		fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2}, NewClient(srv.URL, "k", "m"))
+	in := body("a", "b", "c", "d", "e", "f")
+	out, err := m.Prepare(context.Background(), "s1", in, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != string(in) {
+		t.Fatalf("unmoved session was rewritten: %s", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("summarize called %d times, want 0", got)
 	}
 }

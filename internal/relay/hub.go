@@ -59,13 +59,14 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, headroom func
 }
 
 // prepare returns the body to send to the account that will serve the request.
-// A move off another account is summarized first; any other arrival, such as a
-// model switched by hand, keeps its full prefix.
+// A move off another account is summarized first; a session that already has a
+// summary keeps it on later turns, while any other arrival, such as a model
+// switched by hand, keeps its full prefix.
 func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session string, body []byte, moved bool) ([]byte, bool) {
-	if h.compactor == nil || !moved {
+	if h.compactor == nil {
 		return body, true
 	}
-	next, err := h.compactor.Prepare(r.Context(), session, body)
+	next, err := h.compactor.Prepare(r.Context(), session, body, moved)
 	switch {
 	case errors.Is(err, compact.ErrQuota):
 		log.Printf("hub: compaction skipped, token plan is low")

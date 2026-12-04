@@ -204,9 +204,11 @@ func NewManager(cfg Config, c *Client) *Manager {
 	}
 }
 
-// Prepare returns the body to send to another account. The caller decides when
-// a request is a move; this builds the summary that stands in for the prefix.
-func (m *Manager) Prepare(ctx context.Context, session string, body []byte) ([]byte, error) {
+// Prepare returns the body to send to the account that will serve the request.
+// A session that has a cached summary keeps being rewritten on later turns, so
+// the old prefix never comes back; a session with no summary is only summarized
+// when moved is true, which is what a move off another account means.
+func (m *Manager) Prepare(ctx context.Context, session string, body []byte, moved bool) ([]byte, error) {
 	p, err := Parse(body)
 	if err != nil {
 		return nil, err
@@ -216,6 +218,9 @@ func (m *Manager) Prepare(ctx context.Context, session string, body []byte) ([]b
 	}
 	if out, ok := m.reuse(session, p); ok {
 		return out, nil
+	}
+	if !moved {
+		return body, nil
 	}
 
 	cut := p.PlanCut(m.cfg.KeepRecent)
