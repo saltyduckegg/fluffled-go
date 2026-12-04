@@ -83,7 +83,8 @@ router for the first time and keeps its full conversation.
   "key_file": "minimax.txt",
   "quota_floor": 0.2,
   "max_input_tokens": 500000,
-  "keep_recent": 8
+  "keep_recent": 8,
+  "cache_size": 256
 }
 ```
 
@@ -272,12 +273,17 @@ so the second account never sees the original.
   "key_file": "minimax.txt",
   "quota_floor": 0.2,
   "max_input_tokens": 500000,
-  "keep_recent": 8
+  "keep_recent": 8,
+  "cache_size": 256
 }
 ```
 
-- The summary is produced **once per session** and reused; later turns are
-  rebuilt from it in microseconds.
+- The summary covers a fixed cut and is cached per session. Later turns resend
+  the same prefix plus new messages, so the cached summary is reused as long as
+  that prefix is byte-identical; only a client-side compaction (a different
+  prefix) pays for a new summary.
+- `cache_size` bounds that cache. When it is full the least recently used
+  session is dropped, so memory does not grow with the number of sessions.
 - `quota_floor` is the five-hour percentage of the MiniMax plan below which the
   hub refuses to compact and returns `429` instead. This protects the plan.
 - `max_input_tokens` keeps each summarization call under the long-context

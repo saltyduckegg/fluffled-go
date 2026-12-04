@@ -7,13 +7,18 @@ package compact
 
 import (
 	"bytes"
+	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -147,6 +152,8 @@ type Config struct {
 	MaxInputTokens int
 	// KeepRecent is how many trailing messages stay verbatim.
 	KeepRecent int
+	// CacheSize is how many session summaries are kept before the oldest goes.
+	CacheSize int
 }
 
 func (c *Config) defaults() {
@@ -159,17 +166,42 @@ func (c *Config) defaults() {
 	if c.KeepRecent <= 0 {
 		c.KeepRecent = 8
 	}
+	if c.CacheSize <= 0 {
+		c.CacheSize = 256
+	}
 }
 
 // Manager keeps one summary per session move.
+//
+// The summary covers messages before a fixed cut. Later turns of the same
+// session resend the same prefix plus new messages, so the stored summary is
+// reused as long as that prefix is unchanged; only a client-side compaction or
+// a different conversation replaces it. Entries are evicted oldest-first once
+// CacheSize is reached, so memory stays bounded.
 type Manager struct {
 	cfg    Config
 	client *Client
+
+	mu     sync.Mutex
+	cached map[string]*entry
+	order  *list.List // session ids, most recently used first
+}
+
+type entry struct {
+	cut    int
+	prefix [sha256.Size]byte
+	text   string
+	elem   *list.Element
 }
 
 func NewManager(cfg Config, c *Client) *Manager {
 	cfg.defaults()
-	return &Manager{cfg: cfg, client: c}
+	return &Manager{
+		cfg:    cfg,
+		client: c,
+		cached: map[string]*entry{},
+		order:  list.New(),
+	}
 }
 
 // Prepare returns the body to send to another account. The caller decides when
@@ -182,6 +214,14 @@ func (m *Manager) Prepare(ctx context.Context, session string, body []byte) ([]b
 	if len(p.Messages) <= m.cfg.KeepRecent {
 		return body, nil
 	}
+	if out, ok := m.reuse(session, p); ok {
+		return out, nil
+	}
+
+	cut := p.PlanCut(m.cfg.KeepRecent)
+	if cut <= 0 {
+		return body, nil
+	}
 
 	q, err := m.client.Quota(ctx)
 	if err != nil {
@@ -191,16 +231,83 @@ func (m *Manager) Prepare(ctx context.Context, session string, body []byte) ([]b
 		return nil, ErrQuota
 	}
 
-	cut := p.PlanCut(m.cfg.KeepRecent)
-	if cut <= 0 {
-		return body, nil
-	}
-
 	summary, err := m.summarizeSplit(ctx, p.TextFor(cut))
 	if err != nil {
 		return nil, err
 	}
-	return p.Rewrite(summary, cut)
+	out, err := p.Rewrite(summary, cut)
+	if err != nil {
+		return nil, err
+	}
+	m.store(session, cut, p.Messages[:cut], summary)
+	log.Printf("compact: %s summarized %d messages, %d -> %d bytes", short(session), cut, len(body), len(out))
+	return out, nil
+}
+
+// reuse returns the stored rewrite when the session's prefix is unchanged.
+func (m *Manager) reuse(session string, p *Payload) ([]byte, bool) {
+	m.mu.Lock()
+	e, ok := m.cached[session]
+	if ok {
+		m.order.MoveToFront(e.elem)
+	}
+	m.mu.Unlock()
+	if !ok || e.cut <= 0 || e.cut >= len(p.Messages) {
+		return nil, false
+	}
+	if hashMessages(p.Messages[:e.cut]) != e.prefix {
+		return nil, false
+	}
+	out, err := p.Rewrite(e.text, e.cut)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func (m *Manager) store(session string, cut int, prefix []json.RawMessage, text string) {
+	hash := hashMessages(prefix)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.cached[session]; ok {
+		e.cut, e.prefix, e.text = cut, hash, text
+		m.order.MoveToFront(e.elem)
+		return
+	}
+	e := &entry{cut: cut, prefix: hash, text: text}
+	e.elem = m.order.PushFront(session)
+	m.cached[session] = e
+	for len(m.cached) > m.cfg.CacheSize {
+		oldest := m.order.Back()
+		if oldest == nil {
+			break
+		}
+		m.order.Remove(oldest)
+		delete(m.cached, oldest.Value.(string))
+	}
+}
+
+// hashMessages fingerprints a message prefix, so a rewritten body and the one
+// it came from are told apart without keeping the original.
+func hashMessages(msgs []json.RawMessage) [sha256.Size]byte {
+	h := sha256.New()
+	var n [8]byte
+	for _, msg := range msgs {
+		binary.BigEndian.PutUint64(n[:], uint64(len(msg)))
+		h.Write(n[:])
+		h.Write(msg)
+	}
+	var out [sha256.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func short(s string) string {
+	if len(s) <= 8 {
+		return s
+	}
+	return s[:8]
 }
 
 // summarizeSplit keeps each call under the long-context surcharge by cutting

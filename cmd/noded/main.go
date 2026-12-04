@@ -176,6 +176,7 @@ func runHub(cfg *config.Config, e *edge.Edge, headroom func(context.Context) (fl
 			QuotaFloor:     cfg.Compact.QuotaFloor,
 			MaxInputTokens: cfg.Compact.MaxInput,
 			KeepRecent:     cfg.Compact.KeepRecent,
+			CacheSize:      cfg.Compact.CacheSize,
 		}, client)
 		log.Printf("compaction via %s %s on a move between accounts (floor %.0f%%)", cfg.Compact.Base, cfg.Compact.Model, cfg.Compact.QuotaFloor*100)
 	}
