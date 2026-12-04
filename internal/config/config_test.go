@@ -1,6 +1,12 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/lizz/Trinitydeepseek1017/internal/secret"
+)
 
 func TestMoveDefaults(t *testing.T) {
 	c := &Config{}
@@ -28,5 +34,35 @@ func TestMoveTuningIsKept(t *testing.T) {
 
 	if c.Target != 0.8 || c.StayBonus != 0.2 || c.HomeBonus != 0.1 || c.MoveSlope != 3 || c.MoveCap != 0.6 {
 		t.Fatalf("tuning overwritten: %+v", c)
+	}
+}
+
+func TestReadSecretPlainAndSealed(t *testing.T) {
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "key.txt")
+	if err := os.WriteFile(plain, []byte("oc_sk_plain\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadSecret(plain); err != nil || got != "oc_sk_plain" {
+		t.Fatalf("plain = %q, %v", got, err)
+	}
+
+	blob, err := secret.Encrypt("oc_sk_sealed", "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := filepath.Join(dir, "key.enc")
+	if err := os.WriteFile(sealed, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(PassphraseEnv, "p")
+	if got, err := ReadSecret(sealed); err != nil || got != "oc_sk_sealed" {
+		t.Fatalf("sealed = %q, %v", got, err)
+	}
+
+	t.Setenv(PassphraseEnv, "")
+	if _, err := ReadSecret(sealed); err == nil {
+		t.Fatal("sealed key opened without a passphrase")
 	}
 }

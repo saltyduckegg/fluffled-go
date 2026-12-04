@@ -15,6 +15,25 @@
 > The deployed binaries and the source tree may drift. That is expected until
 > the freeze is lifted.
 
+## Sealed keys
+
+A credential file may stay plain, or be sealed with a passphrase. Seal it once:
+
+```sh
+TRINITY_KEY_PASSPHRASE='...' go run ./cmd/keytool -in key.txt -out key.enc
+```
+
+Point `key_file` (and `compact.key_file`) at the sealed file and give the node
+the same passphrase in `TRINITY_KEY_PASSPHRASE`. Windows:
+
+```powershell
+schtasks /Change /TN "TrinityNode" ...   # set the variable for the task
+```
+
+The file holds a `trinity-key-v1` header, a PBKDF2 salt, an AES-GCM nonce and
+the sealed key; the passphrase itself is never written to disk. A plain file is
+still accepted, so sealing is opt-in per node.
+
 ## Where sessions run
 
 Routing scores an account by how fast it must spend to reach `target` before its

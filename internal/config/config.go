@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/lizz/Trinitydeepseek1017/internal/health"
+	"github.com/lizz/Trinitydeepseek1017/internal/secret"
 	"github.com/lizz/Trinitydeepseek1017/internal/session"
 )
 
@@ -184,18 +185,40 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// Key reads the node's credential, trimming the trailing newline.
-func (c *Config) Key() (string, error) {
-	b, err := os.ReadFile(c.KeyFile)
+// PassphraseEnv names the environment variable holding the key passphrase.
+const PassphraseEnv = "TRINITY_KEY_PASSPHRASE"
+
+// ReadSecret reads a credential file, decrypting it when it is sealed. A plain
+// file is still accepted, so an existing deployment keeps working until the
+// file is replaced.
+func ReadSecret(path string) (string, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	s := string(b)
+	var s string
+	if secret.Encrypted(b) {
+		pass := os.Getenv(PassphraseEnv)
+		if pass == "" {
+			return "", fmt.Errorf("%s is encrypted: set %s", path, PassphraseEnv)
+		}
+		s, err = secret.Decrypt(b, pass)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", path, err)
+		}
+	} else {
+		s = string(b)
+	}
 	for len(s) > 0 && (s[len(s)-1] == '\n' || s[len(s)-1] == '\r' || s[len(s)-1] == ' ') {
 		s = s[:len(s)-1]
 	}
 	if s == "" {
-		return "", fmt.Errorf("key_file is empty")
+		return "", fmt.Errorf("%s is empty", path)
 	}
 	return s, nil
+}
+
+// Key reads the node's credential.
+func (c *Config) Key() (string, error) {
+	return ReadSecret(c.KeyFile)
 }

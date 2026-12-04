@@ -13,8 +13,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/lizz/Trinitydeepseek1017/internal/compact"
@@ -169,11 +167,11 @@ func runHub(cfg *config.Config, e *edge.Edge, headroom func(context.Context) (fl
 
 	var compactor *compact.Manager
 	if cfg.Compact != nil {
-		key, err := os.ReadFile(cfg.Compact.KeyFile)
+		key, err := config.ReadSecret(cfg.Compact.KeyFile)
 		if err != nil {
 			log.Fatalf("compact key: %v", err)
 		}
-		client := compact.NewClient(cfg.Compact.Base, strings.TrimSpace(string(key)), cfg.Compact.Model)
+		client := compact.NewClient(cfg.Compact.Base, key, cfg.Compact.Model)
 		compactor = compact.NewManager(compact.Config{
 			QuotaFloor:     cfg.Compact.QuotaFloor,
 			MaxInputTokens: cfg.Compact.MaxInput,
