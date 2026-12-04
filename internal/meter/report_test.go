@@ -1,0 +1,55 @@
+package meter
+
+import "testing"
+
+// A real final chunk, captured from the Go service on 2026-12-04.
+const capturedChunk = `data: {"id":"gw-96f8ef1679b-231e4f1","object":"chat.completion.chunk","created":1796348334,"model":"deepseek-v4.1-flash","choices":[{"index":0,"finish_reason":"length","delta":{}}],"usage":{"prompt_tokens":35,"completion_tokens":24,"total_tokens":59,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":24},"cost":0,"opencode":{"billing_source":"go","list_cost":0.0000393,"allowance":0.00002358,"tokens":{"input":35,"output":24,"reasoning":24,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0}}}}` + "\n\ndata: [DONE]\n\n"
+
+func TestParseReportFromStream(t *testing.T) {
+	r, ok := ParseReport([]byte(capturedChunk))
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	if r.Allowance != 0.00002358 {
+		t.Fatalf("allowance = %v", r.Allowance)
+	}
+	if r.ListCost != 0.0000393 {
+		t.Fatalf("list cost = %v", r.ListCost)
+	}
+	if r.BillingSource != "go" {
+		t.Fatalf("source = %q", r.BillingSource)
+	}
+	if r.Input != 35 || r.Output != 24 || r.Reasoning != 24 || r.CacheRead != 0 {
+		t.Fatalf("tokens = %+v", r)
+	}
+}
+
+func TestParseReportIsSixtyPercentOfList(t *testing.T) {
+	r, ok := ParseReport([]byte(capturedChunk))
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	if ratio := r.Allowance / r.ListCost; ratio < 0.5999 || ratio > 0.6001 {
+		t.Fatalf("allowance/list = %v, want 0.6", ratio)
+	}
+}
+
+func TestParseReportIgnoresOtherChunks(t *testing.T) {
+	if _, ok := ParseReport([]byte(`data: {"choices":[{"delta":{"content":"hi"}}]}` + "\n\n")); ok {
+		t.Fatal("parsed a chunk that has no usage")
+	}
+}
+
+func TestParseReportNonStreaming(t *testing.T) {
+	body := `{"id":"x","usage":{"opencode":{"billing_source":"go","list_cost":0.1,"allowance":0.06,"tokens":{"input":10,"output":5}}}}`
+	r, ok := ParseReport([]byte(body))
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	if r.Source != "body" {
+		t.Fatalf("source = %q", r.Source)
+	}
+	if r.Allowance != 0.06 {
+		t.Fatalf("allowance = %v", r.Allowance)
+	}
+}

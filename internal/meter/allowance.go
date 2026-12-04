@@ -8,10 +8,10 @@ import (
 
 // Allowance is what one request reported it counted against the plan.
 //
-// Go documents only that "responses report how much each request counted in
-// opencode.allowance", without saying whether that is a header or a field of
-// the streamed body. FindAllowance accepts both and says which it found, so the
-// router can be written before the shape is confirmed by M0.
+// The confirmed shape is usage.opencode.allowance in the final streamed chunk;
+// ParseReport reads that properly. FindAllowance stays as a tolerant fallback
+// for other shapes (a header, or a bare field) so a server change does not
+// silently zero the accounting.
 type Allowance struct {
 	Source string
 	Raw    json.RawMessage

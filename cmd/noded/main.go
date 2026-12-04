@@ -37,6 +37,7 @@ func main() {
 	}
 
 	store := &status.Store{}
+	e.OnReport = store.AddReport
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go pollUsage(ctx, usage.New(cfg.Upstream, key), store, 60*time.Second)
