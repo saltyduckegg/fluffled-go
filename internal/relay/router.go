@@ -185,7 +185,8 @@ func (r *NodeRouter) Target(session string, tokens int) (peer string, moved bool
 	return cur, false
 }
 
-// Failover is called after a 429; it may move the session.
+// Failover is called after a 429 that is not the burst limiter: the plan is
+// spent, so the session may move to another account.
 func (r *NodeRouter) Failover(ctx context.Context, session string) string {
 	r.mu.Lock()
 	cur := r.affinity[session]

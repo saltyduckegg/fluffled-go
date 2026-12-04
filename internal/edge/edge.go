@@ -10,6 +10,7 @@ package edge
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -40,7 +41,8 @@ type Forwarder interface {
 	// Target is where the session belongs; "" means here. moved reports that an
 	// existing session is being moved off the account that served it.
 	Target(session string, tokens int) (peer string, moved bool)
-	// Failover is called after a 429 and may pick a peer to retry on.
+	// Failover is called after a 429 that is not the burst limiter: the plan is
+	// spent, so the session may move.
 	Failover(ctx context.Context, session string) string
 	// Forward sends the request to a peer.
 	Forward(w http.ResponseWriter, r *http.Request, body []byte, peer string) bool
@@ -138,14 +140,23 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	// A 429 is the signal to look at a peer. Nothing has been streamed yet.
+	// A 429 is either the burst limiter or a spent plan. The first clears by
+	// waiting, so it goes back untouched; the second needs another account.
 	if resp.StatusCode == http.StatusTooManyRequests && !forwarded && e.Fwd != nil {
-		if peer := e.Fwd.Failover(r.Context(), sid); peer != "" {
-			_ = resp.Body.Close()
-			if e.Fwd.Forward(w, r, body, peer) {
-				return
+		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		_ = resp.Body.Close()
+		if !shortTermLimit(peek) {
+			if peer := e.Fwd.Failover(r.Context(), sid); peer != "" {
+				if e.Fwd.Forward(w, r, body, peer) {
+					return
+				}
 			}
 		}
+		copyHeader(w.Header(), resp.Header)
+		StripHopByHop(w.Header())
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(peek)
+		return
 	}
 
 	log.Printf("%s %s -> %d in %s (forwarded=%v)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded)
@@ -213,6 +224,25 @@ func copyHeader(dst, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
+}
+
+// shortTermLimit reports whether a 429 is the provider's burst limiter rather
+// than a spent plan. Only the burst limiter is passed through: waiting clears
+// it, while a spent plan needs another account.
+func shortTermLimit(body []byte) bool {
+	var v struct {
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return false
+	}
+	if v.Error.Type == "rate_limit_error" {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(v.Error.Message), "rate limit exceeded")
 }
 
 // stripInternal removes headers that belong to this network, not to the request.

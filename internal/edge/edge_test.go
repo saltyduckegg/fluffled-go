@@ -14,13 +14,19 @@ import (
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
 type recordingFwd struct {
-	moved  bool
-	called bool
-	header string
+	moved      bool
+	peer       string
+	failoverTo string
+	called     bool
+	failover   bool
+	header     string
 }
 
-func (f *recordingFwd) Target(string, int) (string, bool)       { return "hub", f.moved }
-func (f *recordingFwd) Failover(context.Context, string) string { return "" }
+func (f *recordingFwd) Target(string, int) (string, bool) { return f.peer, f.moved }
+func (f *recordingFwd) Failover(context.Context, string) string {
+	f.failover = true
+	return f.failoverTo
+}
 func (f *recordingFwd) Forward(w http.ResponseWriter, r *http.Request, body []byte, peer string) bool {
 	f.called = true
 	f.header = r.Header.Get(HeaderMoved)
@@ -28,9 +34,82 @@ func (f *recordingFwd) Forward(w http.ResponseWriter, r *http.Request, body []by
 	return true
 }
 
+func TestBurstLimitIsPassedThrough(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_error","message":"Rate limit exceeded. Please try again later."}}`))
+	}))
+	defer up.Close()
+
+	fwd := &recordingFwd{moved: true, failoverTo: "hub"}
+	e, err := New(&config.Config{KeyID: "n", Upstream: up.URL, PathPrefix: "", SessionSalt: testSalt}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Fwd = fwd
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("X-Opencode-Session", "sess-1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status %d, want 429", rec.Code)
+	}
+	if fwd.called {
+		t.Fatal("a burst limit switched accounts")
+	}
+	if !strings.Contains(rec.Body.String(), "rate_limit_error") {
+		t.Fatalf("body %q", rec.Body.String())
+	}
+}
+
+func TestSpentPlanFailsOver(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"type":"quota_exceeded","message":"This account has no allowance left."}}`))
+	}))
+	defer up.Close()
+
+	fwd := &recordingFwd{moved: true, failoverTo: "hub"}
+	e, err := New(&config.Config{KeyID: "n", Upstream: up.URL, PathPrefix: "", SessionSalt: testSalt}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Fwd = fwd
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("X-Opencode-Session", "sess-1")
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	if !fwd.called {
+		t.Fatal("a spent plan did not switch accounts")
+	}
+}
+
+func TestShortTermLimitClassification(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"burst type", `{"error":{"type":"rate_limit_error","message":"Rate limit exceeded. Please try again later."}}`, true},
+		{"burst message", `{"error":{"message":"Rate limit exceeded."}}`, true},
+		{"quota", `{"error":{"type":"quota_exceeded","message":"No allowance left."}}`, false},
+		{"empty", ``, false},
+	}
+	for _, c := range cases {
+		if got := shortTermLimit([]byte(c.body)); got != c.want {
+			t.Fatalf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 func TestMoveIsMarkedForTheHub(t *testing.T) {
 	for _, moved := range []bool{false, true} {
-		fwd := &recordingFwd{moved: moved}
+		fwd := &recordingFwd{moved: moved, peer: "hub"}
 		e, err := New(&config.Config{
 			KeyID:       "node-1",
 			Upstream:    "http://127.0.0.1:1",
