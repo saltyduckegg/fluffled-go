@@ -31,7 +31,7 @@ const HeaderRelay = "X-Trinity-Relay"
 
 // Spiller takes over when this node is out of headroom.
 type Spiller interface {
-	ShouldSpill() bool
+	ShouldSpill(session string, ctxTokens int) bool
 	Spill(w http.ResponseWriter, r *http.Request, body []byte) bool
 }
 
@@ -82,15 +82,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Only traffic relayed from another node is re-identified. A session this
 	// node started keeps the id OpenCode sent.
 	forwarded := r.Header.Get(HeaderForwarded) == "1"
+	sid := r.Header.Get("X-Opencode-Session")
 
 	// A relayed request has already used its one hop; never forward it again.
-	if !forwarded && e.Spill != nil && e.Spill.ShouldSpill() {
+	if !forwarded && e.Spill != nil && e.Spill.ShouldSpill(sid, estimateTokens(body)) {
 		if e.Spill.Spill(w, r, body) {
 			return
 		}
 	}
 
-	if sid := r.Header.Get("X-Opencode-Session"); sid != "" {
+	if sid != "" {
 		if next := e.upstreamSession(sid, forwarded); next != sid {
 			r.Header.Set("X-Opencode-Session", next)
 		}
@@ -150,6 +151,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Printf("usage allowance=%.8f list=%.8f in=%d out=%d cache=%d", rep.Allowance, rep.ListCost, rep.Input, rep.Output, rep.CacheRead)
 		}
 	}
+}
+
+// estimateTokens is a rough size for spill accounting; the exact number comes
+// back in the response's usage.
+func estimateTokens(body []byte) int {
+	return len(body) / 4
 }
 
 // upstreamSession returns the id this node sends upstream for a session.

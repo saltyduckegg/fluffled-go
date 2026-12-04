@@ -126,7 +126,7 @@ func TestForwardedRequestNeverSpills(t *testing.T) {
 
 type spillerFunc func() bool
 
-func (f spillerFunc) ShouldSpill() bool { return f() }
+func (f spillerFunc) ShouldSpill(string, int) bool { return f() }
 func (f spillerFunc) Spill(http.ResponseWriter, *http.Request, []byte) bool {
 	return true
 }
