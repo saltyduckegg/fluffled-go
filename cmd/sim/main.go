@@ -182,7 +182,55 @@ func decision(local, peer float64, peerHome, localHome bool, stay, home, pressur
 
 type assignFunc func(sess string, t int64, nodes []*Node, where map[string]int, home map[string]int, r *rng) (int, bool)
 
-func run(name string, reqs []Req, specs []NodeSpec, assign assignFunc) Metrics {
+type runCfg struct {
+	target      float64 // pace target, 0 disables active jumps
+	jumpEvery   int64   // seconds between in-session evaluations, 0 disables
+	compact     bool    // evaluate when the context collapses
+	compactDrop float64 // a drop below this fraction counts as a compaction
+}
+
+type runOpt func(*runCfg)
+
+// withActive enables in-session jumps every `every` seconds toward `target`.
+func withActive(target float64, every int64) runOpt {
+	return func(c *runCfg) { c.target, c.jumpEvery = target, every }
+}
+
+// withCompaction evaluates only when the context collapses, which is when the
+// prompt cache is being rebuilt anyway.
+func withCompaction(target float64) runOpt {
+	return func(c *runCfg) { c.target, c.compact, c.compactDrop = target, true, 0.5 }
+}
+
+// jump decides whether to move, and returns the node to use.
+func jump(cfg runCfg, nodes []*Node, t int64, idx int, sess string, home map[string]int, r *rng) (int, bool) {
+	mp := maxPace(nodes, t, cfg.target)
+	sl := urgency(nodes[idx], t, cfg.target, mp)
+	peer := (idx + 1 + int(r.next()%uint64(len(nodes)-1))) % len(nodes)
+	sp := urgency(nodes[peer], t, cfg.target, mp)
+	diff := sp - sl
+	if home[sess] == peer {
+		diff += 0.05
+	}
+	diff -= 0.15
+	if diff <= 1e-9 {
+		return idx, false
+	}
+	p := 2 * diff
+	if p > 0.85 {
+		p = 0.85
+	}
+	if r.float() < p {
+		return peer, true
+	}
+	return idx, false
+}
+
+func run(name string, reqs []Req, specs []NodeSpec, assign assignFunc, opts ...runOpt) Metrics {
+	cfg := runCfg{}
+	for _, o := range opts {
+		o(&cfg)
+	}
 	nodes := make([]*Node, len(specs))
 	for i, s := range specs {
 		nodes[i] = newNode(s)
@@ -191,19 +239,43 @@ func run(name string, reqs []Req, specs []NodeSpec, assign assignFunc) Metrics {
 	where := map[string]int{}
 	home := map[string]int{}
 	warm := map[string]int{}
+	lastEval := map[string]int64{}
+	lastPrompt := map[string]int{}
+	compactions := 0
 	r := &rng{s: 42}
 
 	for _, q := range reqs {
 		t := int64(baseEpoch + q.T)
 		peak := peakAt(t)
 
-		idx, ok := where[q.S]
-		if !ok {
+		idx, exists := where[q.S]
+		if !exists {
 			idx, _ = assign(q.S, t, nodes, where, home, r)
 			where[q.S] = idx
 			home[q.S] = idx
 			warm[q.S] = -1
+			lastEval[q.S] = t
+		} else if cfg.jumpEvery > 0 && t-lastEval[q.S] >= cfg.jumpEvery {
+			// Time to reconsider, even though nothing failed.
+			lastEval[q.S] = t
+			if n, moved := jump(cfg, nodes, t, idx, q.S, home, r); moved {
+				idx = n
+				where[q.S] = n
+			}
 		}
+
+		// A collapse in the context means the prompt cache is being rebuilt
+		// anyway: the cheapest moment to move.
+		if cfg.compact {
+			if last := lastPrompt[q.S]; last > 0 && float64(q.P) < cfg.compactDrop*float64(last) {
+				compactions++
+				if n, moved := jump(cfg, nodes, t, idx, q.S, home, r); moved {
+					idx = n
+					where[q.S] = n
+				}
+			}
+		}
+		lastPrompt[q.S] = q.P
 
 		miss := warm[q.S] != idx
 		cst := costOf(q.I, q.C, q.O, peak)
@@ -250,7 +322,7 @@ func run(name string, reqs []Req, specs []NodeSpec, assign assignFunc) Metrics {
 		}
 		expired += n.wasted
 	}
-	fmt.Printf("  (max %.0f%%, expired $%.0f)\n", worst*100, expired)
+	fmt.Printf("  (max %.0f%%, expired $%.0f, compactions %d)\n", worst*100, expired, compactions)
 	return m
 }
 
@@ -307,6 +379,17 @@ func pickPace(nodes []*Node, t int64, skip int, target float64) int {
 		return best(nodes, t, skip)
 	}
 	return bestI
+}
+
+func placePace(target float64) assignFunc {
+	return func(s string, t int64, nodes []*Node, where map[string]int, _ map[string]int, _ *rng) (int, bool) {
+		if _, exists := where[s]; !exists {
+			return pickPace(nodes, t, -1, target), true
+		}
+		cur := where[s]
+		n := pickPace(nodes, t, cur, target)
+		return n, n >= 0 && n != cur
+	}
 }
 
 func main() {
@@ -412,6 +495,28 @@ func main() {
 			return cur, false
 		})
 	}
+
+	// In-session jumps: a few long sessions rarely start, so balancing has to
+	// happen while they run.
+	for _, every := range []int64{1800, 3600, 7200, 28800} {
+		ev := every
+		label := fmt.Sprintf("active %.1fh", float64(ev)/3600)
+		run(label, reqs, specs, func(s string, t int64, nodes []*Node, where map[string]int, _ map[string]int, _ *rng) (int, bool) {
+			if _, exists := where[s]; !exists {
+				return pickPace(nodes, t, -1, 0.90), true
+			}
+			cur := where[s]
+			n := pickPace(nodes, t, cur, 0.90)
+			if n >= 0 && n != cur {
+				return n, true
+			}
+			return cur, false
+		}, withActive(0.90, ev))
+	}
+
+	// The trick: move only when the context collapses, which is exactly when the
+	// prompt cache is being rebuilt anyway.
+	run("compaction-triggered", reqs, specs, placePace(0.90), withCompaction(0.90))
 
 	// The same deadline pressure, but the jump itself stays probabilistic.
 	run("prob-pace s.15 h.05 k2", reqs, specs, func(s string, t int64, nodes []*Node, where map[string]int, homeMap map[string]int, r *rng) (int, bool) {
