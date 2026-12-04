@@ -318,6 +318,19 @@ func main() {
 		}
 		return cur, false
 	})
+	// The recommended rule: place new sessions on the emptiest node, keep them
+	// there, and move only when the host actually refuses.
+	run("spread + move on fail", reqs, specs, func(s string, t int64, nodes []*Node, where map[string]int, _ map[string]int, _ *rng) (int, bool) {
+		if _, exists := where[s]; !exists {
+			return best(nodes, t, -1), true
+		}
+		cur := where[s]
+		n := best(nodes, t, cur)
+		if n >= 0 && n != cur {
+			return n, true
+		}
+		return cur, false
+	})
 	run("prob .20/.10/3", reqs, specs, prob(0.20, 0.10, 3.0))
 	run("prob .10/.05/4", reqs, specs, prob(0.10, 0.05, 4.0))
 	run("prob 0/0/6", reqs, specs, prob(0.0, 0.0, 6.0))
