@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/lizz/Trinitydeepseek1017/internal/health"
 	"github.com/lizz/Trinitydeepseek1017/internal/session"
 )
 
@@ -53,6 +54,16 @@ type Config struct {
 	SessionSalt string `json:"session_salt"`
 	// SpillBelow spills when local headroom falls under this fraction.
 	SpillBelow float64 `json:"spill_below"`
+	// Target is the monthly share each account should reach before it resets.
+	Target float64 `json:"target"`
+	// StayBonus is subtracted from a peer's advantage, keeping a session put.
+	StayBonus float64 `json:"stay_bonus"`
+	// HomeBonus is added when the peer is the session's home node.
+	HomeBonus float64 `json:"home_bonus"`
+	// MoveSlope scales how strongly a pace difference becomes a probability.
+	MoveSlope float64 `json:"move_slope"`
+	// MoveCap is the highest probability a single decision may reach.
+	MoveCap float64 `json:"move_cap"`
 	// Hub is where this node spills to. Nil means never spill.
 	Hub *Hub `json:"hub,omitempty"`
 	// ForwardListen is the hub's address for incoming node tunnels.
@@ -107,11 +118,36 @@ func (c *Config) applyDefaults() {
 	if c.SpillBelow <= 0 {
 		c.SpillBelow = 0.15
 	}
+	if c.Target <= 0 {
+		c.Target = 0.90
+	}
+	if c.StayBonus <= 0 {
+		c.StayBonus = 0.15
+	}
+	if c.HomeBonus <= 0 {
+		c.HomeBonus = 0.05
+	}
+	if c.MoveSlope <= 0 {
+		c.MoveSlope = 2.0
+	}
+	if c.MoveCap <= 0 {
+		c.MoveCap = 0.85
+	}
 	if c.TLSCert == "" {
 		c.TLSCert = "hub-cert.pem"
 	}
 	if c.TLSKey == "" {
 		c.TLSKey = "hub-key.pem"
+	}
+}
+
+// Policy builds the move policy from the configuration.
+func (c *Config) Policy() health.Policy {
+	return health.Policy{
+		HomeBonus: c.HomeBonus,
+		StayBonus: c.StayBonus,
+		Slope:     c.MoveSlope,
+		MaxProb:   c.MoveCap,
 	}
 }
 

@@ -15,8 +15,26 @@
 > The deployed binaries and the source tree may drift. That is expected until
 > the freeze is lifted.
 
-## When a move is summarized
+## Where sessions run
 
+Routing scores an account by how fast it must spend to reach `target` before its
+monthly reset, not by raw headroom:
+
+```json
+"target": 0.9,
+"stay_bonus": 0.15,
+"home_bonus": 0.05,
+"move_slope": 2.0,
+"move_cap": 0.85
+```
+
+`stay_bonus` is subtracted from a peer's advantage and `home_bonus` added when
+the peer is the session's home node, so a session stays put unless the peer is
+clearly further behind. `move_slope` turns the pace difference into a
+probability, capped at `move_cap`. A new session goes to the node with the
+highest pace; an existing one is only reconsidered when its context collapses.
+
+## When a move is summarized
 A session keeps its full prefix while it stays on the account serving it. When
 the router moves an existing session to another account because that account ran
 low, the next account gets a summary plus the recent turns instead.

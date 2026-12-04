@@ -28,10 +28,7 @@ import (
 	"github.com/lizz/Trinitydeepseek1017/internal/usage"
 )
 
-const (
-	statusTTL = 20 * time.Minute
-	target    = 0.90
-)
+const statusTTL = 20 * time.Minute
 
 func main() {
 	var cfgPath string
@@ -109,11 +106,11 @@ func main() {
 		go func() { _ = sess.Serve(e) }()
 
 		router := relay.NewNodeRouter(
-			cfg.ID, []string{"hub"}, target, health.DefaultPolicy(), sess,
+			cfg.ID, []string{"hub"}, cfg.Target, cfg.Policy(), sess,
 			localStatus, peerStatus(sess.Transport()),
 		)
 		e.Fwd = router
-		log.Printf("joined hub %s (target %.0f%%)", cfg.Hub.Addr, target*100)
+		log.Printf("joined hub %s (target %.0f%%)", cfg.Hub.Addr, cfg.Target*100)
 	}
 
 	log.Printf("node %s listening %s -> %s%s", cfg.ID, cfg.Listen, cfg.Upstream, cfg.PathPrefix)
