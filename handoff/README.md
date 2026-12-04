@@ -27,8 +27,8 @@ machine. Check it:
 curl -s -m 5 http://127.0.0.1:8787/healthz
 ```
 
-- `ok` â†’ continue.
-- Connection refused â†’ **stop**. Start the router first, or ask the person for
+- `ok` â†?continue.
+- Connection refused â†?**stop**. Start the router first, or ask the person for
   the correct `baseURL` (it may not be `127.0.0.1`). Do not add the provider
   until the endpoint answers.
 
@@ -78,7 +78,7 @@ curl -s -m 5 http://127.0.0.1:8787/healthz
 
    ```text
    /models
-   # choose "LizzRabbit" â†’ "DeepSeek V4.1 Flash"
+   # choose "LizzRabbit" â†?"DeepSeek V4.1 Flash 1017"
    ```
 
    Optionally set it as the default by adding to `opencode.json`:
@@ -89,7 +89,7 @@ curl -s -m 5 http://127.0.0.1:8787/healthz
 
    Do not set the default until step 4 passed.
 
-## Rollback â€” do this the moment anything fails
+## Rollback â€?do this the moment anything fails
 
 The previous setup must keep working. Roll back if the endpoint check fails, if
 the model does not appear in `/models`, or if the first request errors.
