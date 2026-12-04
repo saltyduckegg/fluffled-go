@@ -118,6 +118,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeader(req.Header, r.Header)
 	req.Header.Del("Host")
 	req.Header.Del("Content-Length")
+	StripHopByHop(req.Header)
 	stripInternal(req.Header)
 
 	resp, err := e.client.Do(req)
@@ -141,6 +142,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	log.Printf("%s %s -> %d in %s (forwarded=%v)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded)
 
 	copyHeader(w.Header(), resp.Header)
+	StripHopByHop(w.Header())
 	w.WriteHeader(resp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
@@ -179,6 +181,23 @@ func (e *Edge) upstreamSession(sid string, forwarded bool) string {
 	return session.Derive(e.salt, sid, e.cfg.KeyID)
 }
 
+// StripHopByHop removes headers that belong to one connection, not to the
+// request. HTTP/2 rejects a forwarded Connection header outright.
+func StripHopByHop(h http.Header) {
+	for _, name := range strings.Split(h.Get("Connection"), ",") {
+		if v := strings.TrimSpace(name); v != "" {
+			h.Del(v)
+		}
+	}
+	for _, name := range []string{
+		"Connection", "Keep-Alive", "Proxy-Connection",
+		"Transfer-Encoding", "Upgrade", "TE", "Trailer",
+	} {
+		h.Del(name)
+	}
+}
+
+// copyHeader copies all header values.
 func copyHeader(dst, src http.Header) {
 	for k, vv := range src {
 		for _, v := range vv {

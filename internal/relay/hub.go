@@ -125,6 +125,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 			log.Printf("hub: compaction skipped, token plan is low")
 			http.Error(w, "compaction skipped: MiniMax plan is low; refusing to forward the original", http.StatusTooManyRequests)
 			return
+		case errors.Is(err, compact.ErrBadRequest):
+			log.Printf("hub: bad request body: %v", err)
+			http.Error(w, "malformed request body", http.StatusBadRequest)
+			return
 		case err != nil:
 			log.Printf("hub: compaction failed: %v", err)
 			http.Error(w, "compaction failed; refusing to forward the original", http.StatusBadGateway)
@@ -162,6 +166,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 		}
 		copyHeader(req.Header, r.Header)
 		req.Header.Set(edge.HeaderForwarded, "1")
+		edge.StripHopByHop(req.Header)
 
 		resp, err := l.tr.RoundTrip(req)
 		if err != nil {
@@ -191,6 +196,7 @@ func copyHeader(dst, src http.Header) {	for k, vv := range src {
 func writeResponse(w http.ResponseWriter, resp *http.Response) {
 	defer resp.Body.Close()
 	copyHeader(w.Header(), resp.Header)
+	edge.StripHopByHop(w.Header())
 	w.WriteHeader(resp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)

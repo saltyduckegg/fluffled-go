@@ -3,6 +3,7 @@ package compact
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -178,5 +179,13 @@ func TestLongTextIsSplit(t *testing.T) {
 	}
 	if total != 1000 {
 		t.Fatalf("lost %d chars", 1000-total)
+	}
+}
+
+func TestParseRejectsMalformed(t *testing.T) {
+	for _, in := range []string{`{`, `{"model":"m"}`, `{"messages":"nope"}`} {
+		if _, err := Parse([]byte(in)); !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("Parse(%q) = %v, want ErrBadRequest", in, err)
+		}
 	}
 }

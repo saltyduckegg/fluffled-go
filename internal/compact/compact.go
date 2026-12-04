@@ -21,6 +21,8 @@ import (
 var (
 	// ErrQuota means the token plan is too low to spend on a summary.
 	ErrQuota = errors.New("compaction skipped: token plan is low")
+	// ErrBadRequest means the body could not be parsed as a chat request.
+	ErrBadRequest = errors.New("malformed request body")
 )
 
 const instruction = `Compress the conversation above into a handoff brief for a coding agent that will continue the work.

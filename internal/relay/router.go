@@ -216,6 +216,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 	out.Header.Set("X-Trinity-Prefer", peer)
 	out.Header.Del(edge.HeaderForwarded)
 	out.Header.Del("Authorization")
+	edge.StripHopByHop(out.Header)
 
 	resp, err := r.tr.RoundTrip(out)
 	if err != nil {

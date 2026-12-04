@@ -23,15 +23,15 @@ type envelope struct {
 func Parse(body []byte) (*Payload, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, fmt.Errorf("parse body: %w", err)
+		return nil, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
 	raw, ok := fields["messages"]
 	if !ok {
-		return nil, fmt.Errorf("body has no messages")
+		return nil, fmt.Errorf("%w: no messages field", ErrBadRequest)
 	}
 	var messages []json.RawMessage
 	if err := json.Unmarshal(raw, &messages); err != nil {
-		return nil, fmt.Errorf("parse messages: %w", err)
+		return nil, fmt.Errorf("%w: messages: %v", ErrBadRequest, err)
 	}
 	return &Payload{fields: fields, Messages: messages}, nil
 }
