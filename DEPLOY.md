@@ -1,19 +1,34 @@
 # Deployment
 
-> **Frozen 2026-12-04.** Both running instances — the laptop node (`bin\noded.exe`,
-> started by the `TrinityNode` scheduled task) and the cloud hub
-> (`~/trinity/noded-linux-amd64` on 101.200.36.237) — are in production and must
-> not be rebuilt, replaced or restarted. Iteration happens in source only.
->
-> Do not run any of these without being asked explicitly:
->
-> - `go build -o bin\noded.exe ./cmd/noded`
-> - `schtasks /Run /TN TrinityNode`
-> - `scp ... zhangyz@101.200.36.237:trinity/...`
-> - anything that restarts or replaces the remote binary
->
-> The deployed binaries and the source tree may drift. That is expected until
-> the freeze is lifted.
+## Current deployment
+
+Deployed 2026-12-04 20:36 from `44ebf8a` (sealed keys, move-only compaction,
+429 classification, routing parameters in configuration).
+
+| Where | Binary | SHA256 | Started by |
+|---|---|---|---|
+| laptop | `bin\noded.exe` | `e462c228…c127c809` | scheduled task `TrinityNode`, config `tmp\node-live.json` |
+| hub, 101.200.36.237 | `~/trinity/noded-linux-amd64` | `05c90e9e…993d6eb8f` | cron `@reboot` with `setsid`, log `~/trinity/hub.log` |
+
+Rollback: the previous builds are kept as `bin\noded.exe.prev` on the laptop and
+`~/trinity/noded-linux-amd64.prev` on the hub (`c6902b1d…`). Stop the process,
+move the `.prev` file back over the live name, start it the same way.
+
+Verified on the deployed pair: a first-seen session keeps its full prefix
+(prompt tokens unchanged), a request carrying the moved marker drops the old
+prefix to a summary (1537 → 565 prompt tokens, one MiniMax call), and 24 parallel
+requests all returned 200.
+
+Rebuild and redeploy:
+
+```sh
+go build -o bin/noded.exe ./cmd/noded                                  # laptop
+GOOS=linux GOARCH=amd64 go build -o bin/noded-linux-amd64 ./cmd/noded  # hub
+scp bin/noded-linux-amd64 zhangyz@101.200.36.237:trinity/noded-linux-amd64.new
+ssh zhangyz@101.200.36.237 'cd ~/trinity && mv noded-linux-amd64 noded-linux-amd64.prev && \
+  mv noded-linux-amd64.new noded-linux-amd64 && pkill -f "noded-linux-amd64 -config" && \
+  setsid ./noded-linux-amd64 -config config.json >> hub.log 2>&1 &'
+```
 
 ## Sealed keys
 
