@@ -1,0 +1,160 @@
+# Deployment
+
+Three fixed nodes: one hub (the cloud server) and the clients that spill to it.
+
+```
+laptop ──TLS──▶ hub (cloud) ──▶ opencode.ai
+node-c ──TLS──▶ hub
+```
+
+Each node holds its own Go key. A node only sends traffic elsewhere when its
+own allowance falls under `spill_below`; the hub then uses its own key or hands
+the request to the next peer.
+
+## 1. Build
+
+```sh
+go build -o bin/noded ./cmd/noded
+```
+
+Copy `bin/noded` to every machine. Only `noded` is needed at runtime.
+
+## 2. Config
+
+Every node needs a `session_salt`: 32 random bytes as hex. It must never change,
+or every spilled session loses its prompt cache.
+
+```sh
+# Linux
+openssl rand -hex 32
+# Windows PowerShell
+-join ((1..32) | % { '{0:x2}' -f (Get-Random -Maximum 256) })
+```
+
+`key.txt` holds the node's own Go credential, one line, nothing else. Keep it
+out of version control.
+
+### Hub
+
+```json
+{
+  "id": "hub",
+  "role": "hub",
+  "listen": "127.0.0.1:8787",
+  "upstream": "https://opencode.ai",
+  "path_prefix": "/inference/go/openai",
+  "key_file": "key.txt",
+  "key_id": "hub",
+  "session_salt": "<hex>",
+  "spill_below": 0.15,
+  "forward_listen": "0.0.0.0:9443",
+  "peers": [
+    { "id": "laptop", "token": "<random>" },
+    { "id": "node-c", "token": "<random>" }
+  ],
+  "tls_cert": "hub-cert.pem",
+  "tls_key": "hub-key.pem"
+}
+```
+
+The first run creates the certificate and prints its fingerprint:
+
+```
+hub certificate fingerprint: aeba1751...
+```
+
+Copy that value into each node's `hub.fingerprint`.
+
+### Node
+
+```json
+{
+  "id": "laptop",
+  "role": "node",
+  "listen": "127.0.0.1:8787",
+  "upstream": "https://opencode.ai",
+  "path_prefix": "/inference/go/openai",
+  "key_file": "key.txt",
+  "key_id": "laptop",
+  "session_salt": "<hex>",
+  "spill_below": 0.15,
+  "hub": {
+    "addr": "hub.example.com:9443",
+    "token": "<same token the hub lists for this id>",
+    "fingerprint": "<hub fingerprint>"
+  }
+}
+```
+
+An empty `fingerprint` still encrypts, but does not authenticate the hub. Set it.
+
+## 3. Point OpenCode at the node
+
+```jsonc
+{
+  "provider": {
+    "trinity": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:8787/v1", "apiKey": "local" },
+      "models": { "deepseek-v4.1-flash": {} }
+    }
+  }
+}
+```
+
+`apiKey` is a placeholder: the node replaces it with its own key.
+
+## 4. Check it
+
+```sh
+curl http://127.0.0.1:8787/status
+```
+
+```json
+{"key":"laptop","ok":true,"headroom":0.44,"binding":"monthly",
+ "windows":{"rolling":{"percent":0},"weekly":{"percent":4},"monthly":{"percent":56}},
+ "spend":{"requests":12,"allowance":0.0003}}
+```
+
+`headroom` under `spill_below` means the node is spilling.
+
+## 5. Run as a service
+
+systemd, on each Linux machine:
+
+```ini
+[Unit]
+Description=trinity node
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/trinity
+ExecStart=/opt/trinity/bin/noded -config /opt/trinity/config.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Windows, as a scheduled task at logon:
+
+```powershell
+schtasks /Create /TN trinity /SC ONLOGON /RL LIMITED `
+  /TR "C:\trinity\bin\noded.exe -config C:\trinity\config.json"
+```
+
+## Security
+
+- The key file is read from disk and never leaves the machine. Use `0600`.
+- The tunnel is TLS, authenticated by a pinned certificate and a shared token.
+- Relayed requests carry an internal marker that is stripped before anything
+  goes upstream.
+- A relayed request is never relayed again: one hop, so two nodes hitting their
+  limits at once cannot loop.
+
+## Rotating the hub certificate
+
+Delete `hub-cert.pem` and `hub-key.pem`, restart the hub, and put the new
+fingerprint into every node. Old nodes stop connecting until updated, which is
+the intended effect.
