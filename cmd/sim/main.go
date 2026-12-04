@@ -63,6 +63,7 @@ type Node struct {
 	monthly    float64
 	monthStart int64
 	month      float64
+	peakPct    float64
 	roll       map[int64]float64
 	week       map[int64]float64
 }
@@ -104,6 +105,9 @@ func (n *Node) add(t int64, v float64) {
 	n.roll[t/18000] += v
 	n.week[weekKey(t)] += v
 	n.month += v
+	if p := n.month / n.monthly; p > n.peakPct {
+		n.peakPct = p
+	}
 }
 
 func (n *Node) headroom(t int64) float64 {
@@ -219,8 +223,16 @@ func run(name string, reqs []Req, specs []NodeSpec, assign assignFunc) Metrics {
 		m.blocked++
 	}
 
-	fmt.Printf("%-22s %s  cv %.3f  moves %4d  waste $%6.2f  blocked %5d\n",
+	fmt.Printf("%-22s %s  cv %.3f  moves %4d  waste $%6.2f  blocked %5d  peak",
 		name, spendString(m.spend), m.cv(), m.moves, m.waste, m.blocked)
+	worst := 0.0
+	for _, n := range nodes {
+		fmt.Printf(" %3.0f%%", n.peakPct*100)
+		if n.peakPct > worst {
+			worst = n.peakPct
+		}
+	}
+	fmt.Printf("  (max %.0f%%)\n", worst*100)
 	return m
 }
 
