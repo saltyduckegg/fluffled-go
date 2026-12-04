@@ -1,0 +1,8 @@
+{
+  "listen": "127.0.0.1:8787",
+  "upstream": "https://opencode.ai",
+  "path_prefix": "/inference/go/openai",
+  "key_file": "key.txt",
+  "key_id": "node-1",
+  "session_namespace": "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+}

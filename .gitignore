@@ -16,11 +16,13 @@
 /tmp/
 /capture/
 
-# local secrets
+# local secrets and node config
 .env
 *.key
 *.pem
 key.enc
+key.txt
+config.json
 
 # editor
 .vscode/
