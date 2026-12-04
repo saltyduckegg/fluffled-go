@@ -33,6 +33,9 @@ type Hub struct {
 	links     map[string]*link  // node id -> session
 	priority  []string
 	compactor *compact.Manager
+	// Self is the account id of the hub's own key, used to tell a same-account
+	// turn from a move to another account.
+	Self string
 	// Status answers a node's request for this hub's headroom.
 	Status http.Handler
 }
@@ -55,7 +58,32 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, headroom func
 		h.tokens[p.Token] = p.ID
 		h.priority = append(h.priority, p.ID)
 	}
+	h.Self = "hub"
 	return h
+}
+
+// prepare returns the body to send to account. It summarizes only when the
+// session moves to a different account than the one that has been serving it,
+// so a session that stays put keeps its full prefix.
+func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session, account string, body []byte) ([]byte, bool) {
+	if h.compactor == nil {
+		return body, true
+	}
+	next, err := h.compactor.Prepare(r.Context(), session, account, body)
+	switch {
+	case errors.Is(err, compact.ErrQuota):
+		log.Printf("hub: compaction skipped, token plan is low")
+		http.Error(w, "compaction skipped: MiniMax plan is low; refusing to forward the original", http.StatusTooManyRequests)
+	case errors.Is(err, compact.ErrBadRequest):
+		log.Printf("hub: bad request body: %v", err)
+		http.Error(w, "malformed request body", http.StatusBadRequest)
+	case err != nil:
+		log.Printf("hub: compaction failed: %v", err)
+		http.Error(w, "compaction failed; refusing to forward the original", http.StatusBadGateway)
+	default:
+		return next, true
+	}
+	return nil, false
 }
 
 // ServeSession handles one node's tunnel until it closes.
@@ -116,32 +144,16 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Header.Del(edge.HeaderRelay)
 	r.Header.Del("Authorization")
-
-	// Another account must never see the original long prefix. Summarise first.
-	if h.compactor != nil {
-		next, err := h.compactor.Prepare(r.Context(), r.Header.Get("X-Opencode-Session"), body)
-		switch {
-		case errors.Is(err, compact.ErrQuota):
-			log.Printf("hub: compaction skipped, token plan is low")
-			http.Error(w, "compaction skipped: MiniMax plan is low; refusing to forward the original", http.StatusTooManyRequests)
-			return
-		case errors.Is(err, compact.ErrBadRequest):
-			log.Printf("hub: bad request body: %v", err)
-			http.Error(w, "malformed request body", http.StatusBadRequest)
-			return
-		case err != nil:
-			log.Printf("hub: compaction failed: %v", err)
-			http.Error(w, "compaction failed; refusing to forward the original", http.StatusBadGateway)
-			return
-		default:
-			body = next
-		}
-	}
+	session := r.Header.Get("X-Opencode-Session")
 
 	// The hub itself first: it is the lowest-latency egress for a cloud node.
 	if hr, ok := h.headroom(r.Context()); ok && hr > h.spillBelow {
+		next, ok := h.prepare(w, r, session, h.Self, body)
+		if !ok {
+			return
+		}
 		clone := r.Clone(r.Context())
-		clone.Body = io.NopCloser(bytes.NewReader(body))
+		clone.Body = io.NopCloser(bytes.NewReader(next))
 		clone.Header = r.Header.Clone()
 		clone.Header.Set(edge.HeaderForwarded, "1")
 		h.edge.ServeHTTP(w, clone)
@@ -160,7 +172,11 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://"+id+r.URL.RequestURI(), bytes.NewReader(body))
+		next, ok := h.prepare(w, r, session, id, body)
+		if !ok {
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://"+id+r.URL.RequestURI(), bytes.NewReader(next))
 		if err != nil {
 			continue
 		}
@@ -186,7 +202,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
 }
 
-func copyHeader(dst, src http.Header) {	for k, vv := range src {
+func copyHeader(dst, src http.Header) {
+	for k, vv := range src {
 		for _, v := range vv {
 			dst.Add(k, v)
 		}

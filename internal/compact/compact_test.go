@@ -118,7 +118,45 @@ func TestQuotaParsing(t *testing.T) {
 	}
 }
 
-func TestManagerCompactsOncePerSession(t *testing.T) {
+func TestManagerKeepsPrefixOnTheSameAccount(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	ctx := context.Background()
+	in := body("sys", "a", "b", "c", "d")
+
+	for i, name := range []string{"first sighting", "same account"} {
+		got, err := m.Prepare(ctx, "s1", "acct-a", in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(in) {
+			t.Fatalf("%s rewrote the body", name)
+		}
+		if i == 0 {
+			if owner, ok := m.Owner("s1"); !ok || owner != "acct-a" {
+				t.Fatalf("owner = %q, %v", owner, ok)
+			}
+		}
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("summarize called %d times, want 0", got)
+	}
+}
+
+func TestManagerCompactsOnAccountMove(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -136,23 +174,30 @@ func TestManagerCompactsOncePerSession(t *testing.T) {
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
 	ctx := context.Background()
 
-	first, err := m.Prepare(ctx, "s1", body("sys", "a", "b", "c", "d"))
+	if _, err := m.Prepare(ctx, "s1", "acct-a", body("sys", "a", "b", "c", "d")); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := m.Prepare(ctx, "s1", "acct-b", body("sys", "a", "b", "c", "d", "e"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(first), "THE SUMMARY") {
-		t.Fatalf("first rewrite missing summary: %s", first)
+	if !strings.Contains(string(moved), "THE SUMMARY") {
+		t.Fatalf("move missing summary: %s", moved)
 	}
-
-	second, err := m.Prepare(ctx, "s1", body("sys", "a", "b", "c", "d", "e"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(second), "THE SUMMARY") {
-		t.Fatalf("second rewrite missing summary: %s", second)
+	if owner, _ := m.Owner("s1"); owner != "acct-b" {
+		t.Fatalf("owner = %q, want acct-b", owner)
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Fatalf("summarize called %d times, want 1", got)
+	}
+
+	// Back on the new account, the prefix still stands.
+	same, err := m.Prepare(ctx, "s1", "acct-b", body("sys", "a", "b", "c", "d", "e", "f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(same) == "" || atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("same-account turn summarized again")
 	}
 }
 
@@ -163,7 +208,11 @@ func TestManagerRefusesWhenQuotaIsLow(t *testing.T) {
 	defer srv.Close()
 
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2}, NewClient(srv.URL, "k", "m"))
-	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d")); err != ErrQuota {
+	ctx := context.Background()
+	if _, err := m.Prepare(ctx, "s1", "acct-a", body("a", "b", "c", "d")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Prepare(ctx, "s1", "acct-b", body("a", "b", "c", "d")); err != ErrQuota {
 		t.Fatalf("err = %v, want ErrQuota", err)
 	}
 }

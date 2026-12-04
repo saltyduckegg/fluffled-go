@@ -162,43 +162,54 @@ func (c *Config) defaults() {
 	}
 }
 
-// Manager keeps one summary per session.
+// Manager knows which account has been serving each session.
 type Manager struct {
 	cfg    Config
 	client *Client
 
 	mu     sync.Mutex
-	states map[string]*state
-}
-
-type state struct {
-	summary string
-	cut     int
-	at      time.Time
+	owners map[string]string // session id -> account that serves it
 }
 
 func NewManager(cfg Config, c *Client) *Manager {
 	cfg.defaults()
-	return &Manager{cfg: cfg, client: c, states: map[string]*state{}}
+	return &Manager{cfg: cfg, client: c, owners: map[string]string{}}
 }
 
-// Prepare returns the body to send upstream. It compacts only the first time a
-// session is seen; later turns are rebuilt from the stored summary.
-func (m *Manager) Prepare(ctx context.Context, session string, body []byte) ([]byte, error) {
+// Owner reports the account last seen serving a session, if any.
+func (m *Manager) Owner(session string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	account, ok := m.owners[session]
+	return account, ok
+}
+
+func (m *Manager) setOwner(session, account string) {
+	m.mu.Lock()
+	m.owners[session] = account
+	m.mu.Unlock()
+}
+
+// Prepare returns the body to send to the given account. A session keeps its
+// full prefix on the account that has been serving it; only a session moving to
+// a different account is summarized, and only then does MiniMax get called.
+func (m *Manager) Prepare(ctx context.Context, session, account string, body []byte) ([]byte, error) {
 	p, err := Parse(body)
 	if err != nil {
 		return nil, err
 	}
-	if len(p.Messages) <= m.cfg.KeepRecent {
+
+	owner, seen := m.Owner(session)
+	if !seen {
+		m.setOwner(session, account)
 		return body, nil
 	}
-
-	m.mu.Lock()
-	st := m.states[session]
-	m.mu.Unlock()
-
-	if st != nil && st.cut <= len(p.Messages) {
-		return p.Rewrite(st.summary, st.cut)
+	if owner == account {
+		return body, nil
+	}
+	if len(p.Messages) <= m.cfg.KeepRecent {
+		m.setOwner(session, account)
+		return body, nil
 	}
 
 	q, err := m.client.Quota(ctx)
@@ -211,6 +222,7 @@ func (m *Manager) Prepare(ctx context.Context, session string, body []byte) ([]b
 
 	cut := p.PlanCut(m.cfg.KeepRecent)
 	if cut <= 0 {
+		m.setOwner(session, account)
 		return body, nil
 	}
 
@@ -219,10 +231,7 @@ func (m *Manager) Prepare(ctx context.Context, session string, body []byte) ([]b
 		return nil, err
 	}
 
-	m.mu.Lock()
-	m.states[session] = &state{summary: summary, cut: cut, at: time.Now()}
-	m.mu.Unlock()
-
+	m.setOwner(session, account)
 	return p.Rewrite(summary, cut)
 }
 
