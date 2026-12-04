@@ -144,6 +144,34 @@ schtasks /Create /TN trinity /SC ONLOGON /RL LIMITED `
   /TR "C:\trinity\bin\noded.exe -config C:\trinity\config.json"
 ```
 
+## Routing
+
+There is no periodic poll of every node. A node learns about a peer only when it
+needs to:
+
+1. A local request gets `429` → one peer is picked at random.
+2. That peer's status is used if it was read in the last 20 minutes; otherwise it
+   is asked once, then cached.
+3. The two are compared and the session moves only if the coin says so.
+
+Every node also asks one random peer on a timer whose period is random, up to
+five hours.
+
+The comparison:
+
+```
+peer  = headroom(peer)  + homeBonus  (if it is the session's home)
+local = headroom(local) + stayBonus + homeBonus (if it is home)
+p     = clamp((1 + pressure × (1 - headroom(local))) × (peer - local), 0, 0.85)
+```
+
+`stayBonus` is larger than `homeBonus`, so a node that has recovered does not
+pull a session back on its own. The less this node has left, the larger the
+multiplier, so a nearly empty node jumps away readily while a full one does not.
+
+A session that has moved stays on the node it moved to. Only that node can move
+it again, using the same rules.
+
 ## Compaction
 
 Without it, a spilled session reaches the next Go account as exactly the prefix

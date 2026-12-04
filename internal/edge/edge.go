@@ -9,6 +9,7 @@ package edge
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log"
 	"net/http"
@@ -29,10 +30,14 @@ const HeaderForwarded = "X-Trinity-Forwarded"
 // HeaderRelay marks a request a node asks the hub to route.
 const HeaderRelay = "X-Trinity-Relay"
 
-// Spiller takes over when this node is out of headroom.
-type Spiller interface {
-	ShouldSpill(session string, ctxTokens int) bool
-	Spill(w http.ResponseWriter, r *http.Request, body []byte) bool
+// Forwarder moves a session to another node.
+type Forwarder interface {
+	// Target is where the session belongs; "" means here.
+	Target(session string) string
+	// Failover is called after a 429 and may pick a peer to retry on.
+	Failover(ctx context.Context, session string) string
+	// Forward sends the request to a peer.
+	Forward(w http.ResponseWriter, r *http.Request, body []byte, peer string) bool
 }
 
 type Edge struct {
@@ -42,8 +47,8 @@ type Edge struct {
 	client *http.Client
 	// OnReport is called once per request that reported its usage.
 	OnReport func(meter.Report)
-	// Spill, when set, may take the request elsewhere.
-	Spill Spiller
+	// Fwd, when set, decides whether this session runs elsewhere and moves it.
+	Fwd Forwarder
 }
 
 func New(cfg *config.Config, key string) (*Edge, error) {
@@ -84,10 +89,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	forwarded := r.Header.Get(HeaderForwarded) == "1"
 	sid := r.Header.Get("X-Opencode-Session")
 
-	// A relayed request has already used its one hop; never forward it again.
-	if !forwarded && e.Spill != nil && e.Spill.ShouldSpill(sid, estimateTokens(body)) {
-		if e.Spill.Spill(w, r, body) {
-			return
+	// A session that already lives elsewhere goes there, before anything else.
+	if !forwarded && e.Fwd != nil {
+		if peer := e.Fwd.Target(sid); peer != "" {
+			if e.Fwd.Forward(w, r, body, peer) {
+				return
+			}
 		}
 	}
 
@@ -121,6 +128,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	// A 429 is the signal to look at a peer. Nothing has been streamed yet.
+	if resp.StatusCode == http.StatusTooManyRequests && !forwarded && e.Fwd != nil {
+		if peer := e.Fwd.Failover(r.Context(), sid); peer != "" {
+			_ = resp.Body.Close()
+			if e.Fwd.Forward(w, r, body, peer) {
+				return
+			}
+		}
+	}
+
 	log.Printf("%s %s -> %d in %s (forwarded=%v)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded)
 
 	copyHeader(w.Header(), resp.Header)
@@ -151,12 +168,6 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Printf("usage allowance=%.8f list=%.8f in=%d out=%d cache=%d", rep.Allowance, rep.ListCost, rep.Input, rep.Output, rep.CacheRead)
 		}
 	}
-}
-
-// estimateTokens is a rough size for spill accounting; the exact number comes
-// back in the response's usage.
-func estimateTokens(body []byte) int {
-	return len(body) / 4
 }
 
 // upstreamSession returns the id this node sends upstream for a session.

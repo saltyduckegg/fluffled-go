@@ -1,15 +1,17 @@
 // Command noded is the daemon every node runs.
 //
 // As a node it serves the local OpenCode client, forwards to the Go service
-// with its own key, and spills to the hub when the key runs low. As a hub it
-// also accepts other nodes and routes their spilled requests.
+// with its own key, and may move a session to the hub after a 429. As a hub it
+// also accepts other nodes and routes their requests.
 package main
 
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"flag"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -19,12 +21,15 @@ import (
 	"github.com/lizz/Trinitydeepseek1017/internal/compact"
 	"github.com/lizz/Trinitydeepseek1017/internal/config"
 	"github.com/lizz/Trinitydeepseek1017/internal/edge"
+	"github.com/lizz/Trinitydeepseek1017/internal/health"
 	"github.com/lizz/Trinitydeepseek1017/internal/relay"
 	"github.com/lizz/Trinitydeepseek1017/internal/status"
 	"github.com/lizz/Trinitydeepseek1017/internal/tlsutil"
 	"github.com/lizz/Trinitydeepseek1017/internal/tunnel"
 	"github.com/lizz/Trinitydeepseek1017/internal/usage"
 )
+
+const statusTTL = 20 * time.Minute
 
 func main() {
 	var cfgPath string
@@ -48,25 +53,33 @@ func main() {
 
 	store := &status.Store{}
 	e.OnReport = store.AddReport
+	statusHandler := status.Handler(cfg.KeyID, store)
+	uc := usage.New(cfg.Upstream, key)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go pollUsage(ctx, usage.New(cfg.Upstream, key), store, 60*time.Second)
-
-	headroom := func() (float64, bool) {
-		snap, ok := store.Get()
-		if !ok {
+	headroom := func(ctx context.Context) (float64, bool) {
+		if snap, ok := store.Get(); ok && time.Since(snap.FetchedAt) < statusTTL {
+			return snap.Headroom(), true
+		}
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		snap, err := uc.Fetch(ctx)
+		if err != nil {
+			store.Fail(err)
+			if old, ok := store.Get(); ok {
+				return old.Headroom(), true
+			}
 			return 0, false
 		}
+		store.Set(snap)
 		return snap.Headroom(), true
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/status", status.Handler(cfg.KeyID, store))
+	mux.Handle("/status", statusHandler)
 	mux.Handle("/", e)
 
 	if cfg.Role == "hub" {
-		runHub(cfg, e, headroom, mux)
+		runHub(cfg, e, headroom, mux, statusHandler)
 		return
 	}
 
@@ -76,15 +89,56 @@ func main() {
 			log.Fatalf("join hub: %v", err)
 		}
 		go func() { _ = sess.Serve(e) }()
-		e.Spill = relay.NewSpiller(sess, cfg.SpillBelow, headroom)
-		log.Printf("joined hub %s", cfg.Hub.Addr)
+
+		peers := []string{"hub"}
+		decider := health.NewDecider(cfg.ID, statusTTL, health.DefaultPolicy(), peerStatus(sess.Transport()))
+		router := relay.NewNodeRouter(cfg.ID, peers, decider, sess, headroom)
+		e.Fwd = router
+		go probeLoop(decider, peers)
+		log.Printf("joined hub %s, peers %v", cfg.Hub.Addr, peers)
 	}
 
-	log.Printf("node %s listening %s -> %s%s (spill below %.0f%%)", cfg.ID, cfg.Listen, cfg.Upstream, cfg.PathPrefix, cfg.SpillBelow*100)
+	log.Printf("node %s listening %s -> %s%s", cfg.ID, cfg.Listen, cfg.Upstream, cfg.PathPrefix)
 	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
 }
 
-func runHub(cfg *config.Config, e *edge.Edge, headroom func() (float64, bool), mux *http.ServeMux) {
+// peerStatus reads a node's headroom over the tunnel.
+func peerStatus(tr *http.Transport) health.Fetch {
+	return func(ctx context.Context, id string) (float64, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+id+"/status", nil)
+		if err != nil {
+			return 0, err
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		var v struct {
+			Headroom float64 `json:"headroom"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+			return 0, err
+		}
+		return v.Headroom, nil
+	}
+}
+
+// probeLoop asks one random peer, now and then, at most every five hours.
+func probeLoop(d *health.Decider, peers []string) {
+	for {
+		wait := time.Duration(rand.Int64N(int64(5 * time.Hour)))
+		time.Sleep(wait)
+		peer := peers[rand.IntN(len(peers))]
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if _, ok := d.Ensure(ctx, peer); ok {
+			log.Printf("probe: %s refreshed", peer)
+		}
+		cancel()
+	}
+}
+
+func runHub(cfg *config.Config, e *edge.Edge, headroom func(context.Context) (float64, bool), mux *http.ServeMux, statusHandler http.Handler) {
 	cert, err := tlsutil.LoadOrCreate(cfg.TLSCert, cfg.TLSKey)
 	if err != nil {
 		log.Fatalf("tls: %v", err)
@@ -106,6 +160,7 @@ func runHub(cfg *config.Config, e *edge.Edge, headroom func() (float64, bool), m
 	}
 
 	hub := relay.NewHub(e, cfg.Peers, cfg.SpillBelow, headroom, compactor)
+	hub.Status = statusHandler
 
 	ln, err := tls.Listen("tcp", cfg.ForwardListen, &tls.Config{
 		Certificates: []tls.Certificate{cert},
@@ -134,31 +189,5 @@ func acceptNodes(ln net.Listener, hub *relay.Hub) {
 			}
 			_ = hub.ServeSession(sess)
 		}(conn)
-	}
-}
-
-func pollUsage(ctx context.Context, c *usage.Client, st *status.Store, every time.Duration) {
-	fetch := func() {
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		snap, err := c.Fetch(ctx)
-		if err != nil {
-			st.Fail(err)
-			log.Printf("usage: %v", err)
-			return
-		}
-		st.Set(snap)
-	}
-
-	fetch()
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			fetch()
-		}
 	}
 }

@@ -13,15 +13,15 @@ node-c ──TLS──▶ hub
 | Moment | What happens |
 |---|---|
 | Normal | the local node sends with its own key |
-| Local allowance under `spill_below` | the request goes to the hub |
-| Hub has room | the hub sends with its own key |
-| Hub is full | the hub tries its peers in order |
-| Nobody has room | `429`, passed straight through |
-| Session already spilled | it stays spilled until a cold point |
+| The local key answers `429` | one random peer is consulted; the session may move |
+| A session has moved | it stays there; only that node can move it again |
+| Every so often | a node asks one random peer, at most once every five hours |
+| No peer can take it | `429`, passed straight through |
 
-A spilled session comes home only when its context collapses (a compaction) and
-the local key has recovered past 50%. Moving it earlier would throw away the
-prompt cache on the node that is serving it.
+A status is reused for 20 minutes before it is asked for again. Moving is
+probabilistic: the comparison between the two nodes is weighted by how little
+this node has left, with a bonus for staying put and a smaller one for home, so
+a recovered host does not pull work back.
 
 A relayed request is never relayed again. Two nodes hitting their limits at the
 same moment cannot bounce a request back and forth.

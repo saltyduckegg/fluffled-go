@@ -8,6 +8,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,13 +26,15 @@ import (
 type Hub struct {
 	edge       *edge.Edge
 	spillBelow float64
-	headroom   func() (float64, bool)
+	headroom   func(context.Context) (float64, bool)
 
 	mu        sync.Mutex
 	tokens    map[string]string // token -> node id
 	links     map[string]*link  // node id -> session
 	priority  []string
 	compactor *compact.Manager
+	// Status answers a node's request for this hub's headroom.
+	Status http.Handler
 }
 
 type link struct {
@@ -39,7 +42,7 @@ type link struct {
 	tr   *http.Transport
 }
 
-func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, headroom func() (float64, bool), compactor *compact.Manager) *Hub {
+func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, headroom func(context.Context) (float64, bool), compactor *compact.Manager) *Hub {
 	h := &Hub{
 		edge:       e,
 		spillBelow: spillBelow,
@@ -66,6 +69,8 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	switch {
 	case r.URL.Path == "/hello":
 		h.hello(w, r, sess)
+	case r.URL.Path == "/status" && h.Status != nil:
+		h.Status.ServeHTTP(w, r)
 	case r.Header.Get(edge.HeaderRelay) == "1":
 		h.route(w, r)
 	default:
@@ -130,7 +135,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The hub itself first: it is the lowest-latency egress for a cloud node.
-	if hr, ok := h.headroom(); ok && hr > h.spillBelow {
+	if hr, ok := h.headroom(r.Context()); ok && hr > h.spillBelow {
 		clone := r.Clone(r.Context())
 		clone.Body = io.NopCloser(bytes.NewReader(body))
 		clone.Header = r.Header.Clone()
@@ -176,8 +181,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
 }
 
-func copyHeader(dst, src http.Header) {
-	for k, vv := range src {
+func copyHeader(dst, src http.Header) {	for k, vv := range src {
 		for _, v := range vv {
 			dst.Add(k, v)
 		}
