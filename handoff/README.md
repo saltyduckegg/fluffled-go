@@ -1,0 +1,119 @@
+# Handoff: add the `lizzrabbit` provider
+
+You are configuring OpenCode on a machine so it can use a self-hosted router in
+front of OpenCode Go. Read this whole file before changing anything.
+
+## What this adds
+
+| | |
+| --- | --- |
+| Provider ID | `lizzrabbit` |
+| Model ID | `lizzrabbit/deepseek-v4.1-flash` |
+| Upstream model | `deepseek-v4.1-flash` (sent as the `model` field) |
+| Endpoint | `http://127.0.0.1:8787/v1` (OpenAI-compatible) |
+| Auth | none required; `apiKey: "router"` is a placeholder the proxy replaces |
+
+The model parameters match the official OpenCode Go entry for DeepSeek V4.1
+Flash: 1,000,000 context, 384,000 output, tools, reasoning effort
+`low|high|max`, text and image input, and the same prices. Reasoning is read
+from `reasoning_content`.
+
+## Before you start
+
+The endpoint only exists if a router process (`noded`) is running on the same
+machine. Check it:
+
+```bash
+curl -s -m 5 http://127.0.0.1:8787/healthz
+```
+
+- `ok` → continue.
+- Connection refused → **stop**. Start the router first, or ask the person for
+  the correct `baseURL` (it may not be `127.0.0.1`). Do not add the provider
+  until the endpoint answers.
+
+## Steps
+
+1. Back up the configuration. The file is
+   `~/.config/opencode/opencode.json` (Windows:
+   `%USERPROFILE%\.config\opencode\opencode.json`).
+
+   ```bash
+   cp ~/.config/opencode/opencode.json ~/.config/opencode/opencode.json.bak
+   ```
+
+2. Merge `lizzrabbit.providers.json` from this folder into that file:
+   - If `providers` already exists, add the `lizzrabbit` key to it.
+   - If it does not, add the whole `providers` object.
+   - Do not remove or rewrite any existing provider, MCP server, plugin or
+     setting.
+
+3. Confirm the file is still valid JSON:
+
+   ```bash
+   node -e "require('$HOME/.config/opencode/opencode.json'); console.log('ok')"
+   ```
+
+   Windows:
+
+   ```powershell
+   node -e "require(process.env.USERPROFILE + '/.config/opencode/opencode.json'); console.log('ok')"
+   ```
+
+   If this fails, restore the backup and stop.
+
+4. Prove the endpoint actually answers before touching the default model:
+
+   ```bash
+   curl -sS -m 60 http://127.0.0.1:8787/v1/chat/completions \
+     -H 'Content-Type: application/json' \
+     -H 'x-opencode-session: handoff-check' \
+     -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"say ok"}],"max_tokens":8,"stream":false}'
+   ```
+
+   You want HTTP 200 and a JSON body with `choices`. If you get a connection
+   error, a 404, or a 5xx, go to **Rollback**.
+
+5. Only after step 4 succeeds, restart OpenCode and select the model:
+
+   ```text
+   /models
+   # choose "LizzRabbit" → "DeepSeek V4.1 Flash"
+   ```
+
+   Optionally set it as the default by adding to `opencode.json`:
+
+   ```json
+   "model": "lizzrabbit/deepseek-v4.1-flash"
+   ```
+
+   Do not set the default until step 4 passed.
+
+## Rollback — do this the moment anything fails
+
+The previous setup must keep working. Roll back if the endpoint check fails, if
+the model does not appear in `/models`, or if the first request errors.
+
+1. Restore the backup:
+
+   ```bash
+   cp ~/.config/opencode/opencode.json.bak ~/.config/opencode/opencode.json
+   ```
+
+2. If you already changed the default model, remove the `"model"` line, or set
+   it back to the previous value you recorded in step 0. Write that value down
+   **before** editing.
+
+3. Restart OpenCode and confirm the previous model answers with a one-line
+   prompt.
+
+4. Report: what failed, the exact error text, and that you rolled back. Do not
+   try to "fix" the router or the provider definition by guessing.
+
+## Rules
+
+- Never delete the `.bak` file; it is the rollback.
+- Never change more than the `providers` entry and the optional `model` key.
+- Never paste the API key or the router's credentials into a repository.
+- If the endpoint is not on this machine, `127.0.0.1` is wrong: ask for the
+  address instead of experimenting.
