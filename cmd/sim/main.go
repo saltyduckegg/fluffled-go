@@ -64,6 +64,7 @@ type Node struct {
 	monthStart int64
 	month      float64
 	peakPct    float64
+	wasted     float64
 	roll       map[int64]float64
 	week       map[int64]float64
 }
@@ -85,9 +86,25 @@ func weekKey(t int64) int64 { return (t - weekAnchor) / (7 * 86400) }
 
 func (n *Node) advance(t int64) {
 	for t >= n.monthStart+cycle {
+		n.wasted += n.monthly - n.month // quota that expired unused
 		n.monthStart += cycle
 		n.month = 0
 	}
+}
+
+// pace is how many dollars a day this account must spend to reach target
+// before it expires. Higher means more urgent.
+func (n *Node) pace(t int64, target float64) float64 {
+	n.advance(t)
+	days := float64(n.monthStart+cycle-t) / 86400
+	if days < 0.2 {
+		days = 0.2
+	}
+	left := target*n.monthly - n.month
+	if left < 0 {
+		left = 0
+	}
+	return left / days
 }
 
 func (n *Node) used(t int64) (float64, float64, float64) {
@@ -225,14 +242,15 @@ func run(name string, reqs []Req, specs []NodeSpec, assign assignFunc) Metrics {
 
 	fmt.Printf("%-22s %s  cv %.3f  moves %4d  waste $%6.2f  blocked %5d  peak",
 		name, spendString(m.spend), m.cv(), m.moves, m.waste, m.blocked)
-	worst := 0.0
+	worst, expired := 0.0, 0.0
 	for _, n := range nodes {
 		fmt.Printf(" %3.0f%%", n.peakPct*100)
 		if n.peakPct > worst {
 			worst = n.peakPct
 		}
+		expired += n.wasted
 	}
-	fmt.Printf("  (max %.0f%%)\n", worst*100)
+	fmt.Printf("  (max %.0f%%, expired $%.0f)\n", worst*100, expired)
 	return m
 }
 
@@ -253,6 +271,40 @@ func best(nodes []*Node, t int64, skip int) int {
 		if h := n.headroom(t); h > bestH {
 			bestI, bestH = i, h
 		}
+	}
+	return bestI
+}
+
+// urgency is pace normalised across the nodes: 1.0 means this node needs
+// traffic the most, 0 means it needs none.
+func urgency(n *Node, t int64, target, maxPace float64) float64 {
+	if maxPace <= 0 {
+		return 0
+	}
+	return n.pace(t, target) / maxPace
+}
+
+func maxPace(nodes []*Node, t int64, target float64) float64 {
+	top := 0.0
+	for _, n := range nodes {
+		if p := n.pace(t, target); p > top {
+			top = p
+		}
+	}
+	return top
+}
+func pickPace(nodes []*Node, t int64, skip int, target float64) int {
+	bestI, bestP := -1, 0.0
+	for i, n := range nodes {
+		if i == skip || n.headroom(t) <= 0.02 {
+			continue
+		}
+		if p := n.pace(t, target); p > bestP {
+			bestI, bestP = i, p
+		}
+	}
+	if bestI < 0 {
+		return best(nodes, t, skip)
 	}
 	return bestI
 }
@@ -340,6 +392,53 @@ func main() {
 		n := best(nodes, t, cur)
 		if n >= 0 && n != cur {
 			return n, true
+		}
+		return cur, false
+	})
+	// Deadline-aware: prefer the account whose quota expires soonest relative
+	// to how much is left.
+	for _, target := range []float64{1.0, 0.90, 0.85, 0.80} {
+		tgt := target
+		label := fmt.Sprintf("pace to %.0f%%", tgt*100)
+		run(label, reqs, specs, func(s string, t int64, nodes []*Node, where map[string]int, _ map[string]int, _ *rng) (int, bool) {
+			if _, exists := where[s]; !exists {
+				return pickPace(nodes, t, -1, tgt), true
+			}
+			cur := where[s]
+			n := pickPace(nodes, t, cur, tgt)
+			if n >= 0 && n != cur {
+				return n, true
+			}
+			return cur, false
+		})
+	}
+
+	// The same deadline pressure, but the jump itself stays probabilistic.
+	run("prob-pace s.15 h.05 k2", reqs, specs, func(s string, t int64, nodes []*Node, where map[string]int, homeMap map[string]int, r *rng) (int, bool) {
+		const tgt = 0.90
+		cur, exists := where[s]
+		if !exists {
+			return pickPace(nodes, t, -1, tgt), true
+		}
+		mp := maxPace(nodes, t, tgt)
+		sl := urgency(nodes[cur], t, tgt, mp)
+		peer := (cur + 1 + int(r.next()%uint64(len(nodes)-1))) % len(nodes)
+		sp := urgency(nodes[peer], t, tgt, mp)
+
+		diff := sp - sl
+		if homeMap[s] == peer {
+			diff += 0.05
+		}
+		diff -= 0.15
+		if diff <= 1e-9 {
+			return cur, false
+		}
+		p := diff * 2
+		if p > 0.85 {
+			p = 0.85
+		}
+		if r.float() < p {
+			return peer, true
 		}
 		return cur, false
 	})
