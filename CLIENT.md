@@ -1,0 +1,137 @@
+# 接入说明书：让 OpenCode 走本机路由器
+
+这份文档给"要在某台机器上把 OpenCode 指到 trinity 节点"的 AI 或人看。
+一句话：**客户端不再直连 opencode.ai，而是连本机 127.0.0.1 上的 noded；真实 key 只在 noded 里，客户端用占位符。**
+
+---
+
+## 1. 先确认节点在跑
+
+每台机器一个节点，监听本机回环。端口不统一，先看这台机器是哪个：
+
+| 机器 | 地址 |
+|---|---|
+| 笔记本 laptop | `http://127.0.0.1:8787/v1` |
+| 内网 node-c | `http://127.0.0.1:18787/v1` |
+
+检查：
+
+```bash
+curl -s http://127.0.0.1:<端口>/healthz          # 期望 ok
+curl -s http://127.0.0.1:<端口>/status           # 期望 ok:true 和三个窗口的百分比
+```
+
+`/status` 里 `windows.monthly.percent` 是这个账号本月用了多少，`headroom` 是最紧的那个窗口的剩余。
+`headroom` 低于 `spill_below`（默认 0.15）时，这个节点会把请求溢出给别的节点，客户端无感。
+
+如果连不上，先查服务：
+
+```bash
+# 内网 node-c（用户级 systemd）
+systemctl --user status trinity-node
+systemctl --user restart trinity-node
+
+# 笔记本（计划任务）
+schtasks /Query /TN TrinityNode
+```
+
+部署细节在 `DEPLOY.md`，这里不重复。
+
+---
+
+## 2. 改 OpenCode 配置
+
+配置文件：
+
+- Linux / macOS：`~/.config/opencode/opencode.json`
+- Windows：`%USERPROFILE%\.config\opencode\opencode.json`
+
+在 `providers` 里加一个 provider（已有的话就改 `baseURL` 和 `apiKey`）：
+
+```json
+{
+  "providers": {
+    "trinity": {
+      "name": "Trinity Router",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:18787/v1",
+        "apiKey": "router"
+      },
+      "models": {
+        "deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true, "effort": ["low", "high", "max"] }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": { "context": 1000000, "output": 384000 },
+          "cost": { "input": 0.15, "output": 0.6, "cache_read": 0.003 }
+        }
+      }
+    }
+  }
+}
+```
+
+要点，别改错：
+
+- `baseURL` 末尾要有 `/v1`，端口按上面那张表换成这台机器的。
+- `apiKey` 是**占位符**，随便写；节点会用自己磁盘上的 key 覆盖 `Authorization`。
+- 模型 id 必须和上游一致：`deepseek-v4.1-flash`。改名字但 id 不对会 404。
+- `capabilities` / `compatibility` / `limit` 照抄。`reasoning_content` 和 `max_tokens` 这两个兼容字段不对，推理内容会丢或者请求被拒。
+- 不需要自己加任何 `X-Opencode-*` 头，OpenCode 自己会带。
+
+---
+
+## 3. 重启并验证
+
+改完重启 OpenCode（桌面版整个退出再开，或者重启它的后台服务）。
+
+最直接的验证是在这台机器上发一条请求：
+
+```bash
+curl -s http://127.0.0.1:18787/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'X-Opencode-Session: ses_setup_check' \
+  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Reply with: ok"}],"max_tokens":10,"stream":false}'
+```
+
+期望：`200`，`usage.prompt_tokens` 是一个小数字，`choices[0].message.content` 有内容。
+
+客户端里再发一条消息，确认有回复、工具调用正常、思考内容显示正常。
+
+---
+
+## 4. 它会怎么表现（给用户解释用）
+
+- **key 不出机器**：每个节点的 key 只在它自己磁盘上，客户端永远拿不到。
+- **新会话放哪**：按"到期压力"选——本月额度剩得多、离重置近的节点优先。会话一旦定下来就粘住。
+- **换账号时才压缩**：路由因为额度把会话挪到另一个账号时，才用 MiniMax 把老对话压成摘要；手动切模型、首次到达都保持完整上下文。压过之后这个会话会一直用那份摘要。
+- **429**：短时并发限制（`rate_limit_error`）原样返回，等几秒就好，不会换账号；额度耗尽类的 429 才会换。
+
+---
+
+## 5. 排错
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `connection refused` | 节点没跑 | `systemctl --user status trinity-node` / `schtasks /Query /TN TrinityNode` |
+| `401` / `403` | 节点上的 key 无效或过期 | 换 `/home/trinity/trinity/key.txt` 或对应机器的 key 文件，重启节点 |
+| `404 model not found` | 模型 id 不对 | 用 `deepseek-v4.1-flash` |
+| `429 rate_limit_error` | 短时并发限制 | 等几秒重试，别换节点 |
+| 首轮很慢（3~5 秒） | 刚好触发迁移压缩 | 正常，同一会话后续请求是毫秒级 |
+| 一直 `forwarded` 到别的节点 | 本机 headroom 低于阈值 | 正常行为；想看细节看节点日志 |
+| 端口被占用 | 该机器上已有服务占用 | 换一个空闲端口，改 config 的 `listen` 和客户端 `baseURL` |
+
+---
+
+## 6. 一句话给 AI
+
+> 把 `~/.config/opencode/opencode.json` 里 provider 的 `baseURL` 指向本机节点的 `/v1`，`apiKey` 随意，模型 id 用 `deepseek-v4.1-flash` 并带上 `reasoning_content` / `max_tokens` 兼容字段，然后重启客户端，用一条 chat/completions 确认 200。
