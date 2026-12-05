@@ -520,7 +520,10 @@ Hub A config (`hub B` is symmetric):
 - The client edge (`listen`) stays on loopback. Only `forward_listen` is
   public; optionally require mTLS with `client_ca` and restrict the source IPs
   at the firewall. A dialer presents `client_cert`/`client_key` on its `hubs[]`
-  entry or hub peer; both paths are required together.
+  entry or hub peer; both paths are required together. Certificates created by
+  an older build have only the server-auth EKU and are rejected as client
+  certificates: regenerate them (or issue a dedicated client certificate) for
+  mTLS.
 - `POST /admin/drain` on the loopback listener marks a hub as draining. New
   sessions get `503` with `Retry-After`; existing sessions and hub-peer egress
   continue. Set `admin_token` to require `X-Admin-Token`, or add `?off=1` to

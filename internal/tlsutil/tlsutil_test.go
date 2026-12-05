@@ -80,3 +80,50 @@ func TestClientConfigWithCertRequiresBothPaths(t *testing.T) {
 		t.Fatal("a client certificate without a key was accepted")
 	}
 }
+
+// A client without a certificate is rejected by a listener that requires one.
+func TestMTLSRejectsClientWithoutCertificate(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	cert, err := LoadOrCreate(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCfg, err := ServerConfig(cert, certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", serverCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		tc := conn.(*tls.Conn)
+		err = tc.Handshake()
+		serverErr <- err
+		_ = conn.Close()
+	}()
+
+	clientCfg := ClientConfig(Fingerprint(cert))
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", ln.Addr().String(), clientCfg)
+	if err == nil {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 1)
+		if _, rerr := conn.Read(buf); rerr == nil {
+			_ = conn.Close()
+			t.Fatal("a dialer without a client certificate was accepted by an mTLS listener")
+		}
+		_ = conn.Close()
+	}
+	if serr := <-serverErr; serr == nil {
+		t.Fatal("the mTLS server completed a handshake without a client certificate")
+	}
+}

@@ -758,6 +758,11 @@ func TestLegacyHelloIsAccepted(t *testing.T) {
 // summarization work.
 func countingCompactor(t *testing.T, calls *int32) *compact.Manager {
 	t.Helper()
+	return countingCompactorWith(t, calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000})
+}
+
+func countingCompactorWith(t *testing.T, calls *int32, cfg compact.Config) *compact.Manager {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token_plan/remains":
@@ -770,7 +775,7 @@ func countingCompactor(t *testing.T, calls *int32) *compact.Manager {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return compact.NewManager(compact.Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, compact.NewClient(srv.URL, "k", "m"))
+	return compact.NewManager(cfg, compact.NewClient(srv.URL, "k", "m"))
 }
 
 // AC12: a draining hub's 503 is retried on the other hub without turning a
@@ -1022,19 +1027,21 @@ func TestCompaction503RetriesAsMove(t *testing.T) {
 	if servedBy != "" {
 		t.Fatalf("retry carried Served-By=%q; want none", servedBy)
 	}
-	_ = moved
+	if moved != "1" {
+		t.Fatalf("retry Moved=%q; want 1 for a move", moved)
+	}
 }
 
 // Finding A-C4: a provider burst 429 is passed through, not retried on another
 // hub.
 func TestBurst429PassesThrough(t *testing.T) {
 	var bCalls int
+	longBody := `{"error":{"type":"rate_limit_error","message":"Rate limit exceeded."}}` + strings.Repeat(" ", 9000)
 	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		body := `{"error":{"type":"rate_limit_error","message":"Rate limit exceeded."}}`
 		return &http.Response{
 			StatusCode: http.StatusTooManyRequests,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(body)),
+			Body:       io.NopCloser(strings.NewReader(longBody)),
 		}, nil
 	})}
 	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -1056,6 +1063,48 @@ func TestBurst429PassesThrough(t *testing.T) {
 	}
 	if bCalls != 0 {
 		t.Fatalf("the other hub was called %d times for a burst 429", bCalls)
+	}
+	if got := rec.Body.String(); got != longBody {
+		t.Fatalf("body length = %d; want the full %d-byte burst body", len(got), len(longBody))
+	}
+}
+
+type trackingBody struct {
+	r      io.Reader
+	closed *bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) { return b.r.Read(p) }
+func (b *trackingBody) Close() error {
+	*b.closed = true
+	return nil
+}
+
+// Finding 4: the passed-through burst body is closed on the node path.
+func TestBurst429ClosesBody(t *testing.T) {
+	closed := false
+	body := `{"error":{"type":"rate_limit_error","message":"Rate limit exceeded."}}`
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       &trackingBody{r: strings.NewReader(body), closed: &closed},
+		}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	owner, _, _ := r.Target("s1", "s1", 100)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	rec := httptest.NewRecorder()
+	r.Forward(rec, req, []byte(`{}`), owner)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d; want 429", rec.Code)
+	}
+	if !closed {
+		t.Fatal("the burst-429 response body was not closed")
 	}
 }
 
@@ -1627,6 +1676,375 @@ func TestConcurrentRequestsForOneAffinity(t *testing.T) {
 	rec, ok := r.snapshot("aff")
 	if !ok || rec.OwnerHub != "hub-a" {
 		t.Fatalf("record = %+v ok=%v; want hub-a", rec, ok)
+	}
+}
+
+// Finding 1a: a first-placement fallback serves with the hub's key; a later
+// hint-less request must keep using the hub, not the reconnected peer.
+func TestFirstPlacementFallbackAffinityStaysHub(t *testing.T) {
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, nil)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	b.hub.mu.Lock()
+	b.hub.cached["node-c"] = statusEntry{s: statusAt(0.01, 0.99), key: "node-c", role: config.KindNode, at: time.Now()}
+	b.hub.mu.Unlock()
+
+	body := `{"model":"m","messages":[{"role":"user","content":"PREFIX-RAW"}]}`
+	send := func(session string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", session)
+		req.Header.Set(edge.HeaderOwner, "hub-b")
+		req.Header.Set(edge.HeaderHome, "hub-b")
+		resp, err := laptop.Transport().RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	resp := send("s1")
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first status = %d; want 200 from the hub key", resp.StatusCode)
+	}
+	b.hub.mu.Lock()
+	aff := b.hub.affinity["s1"]
+	b.hub.mu.Unlock()
+	if aff != "" {
+		t.Fatalf("affinity after hub-key fallback = %q; want the hub (\"\")", aff)
+	}
+
+	// The peer comes back within the status TTL.
+	nodeCUp := newUpstream(http.StatusOK)
+	defer nodeCUp.srv.Close()
+	nodeCEdge := newEdge(t, "node-c", nodeCUp.srv.URL)
+	nodeCMux := http.NewServeMux()
+	nodeCMux.Handle("/status", identityStatusHandler("node-c", config.KindNode, "node-c", 0.01, 0.99, nil))
+	nodeCMux.Handle("/", nodeCEdge)
+	nodeC := startHubSession(t, b.hub, "node-c", "ncb", nodeCMux)
+	defer nodeC.Close()
+
+	resp = send("s1")
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second status = %d; want 200", resp.StatusCode)
+	}
+	select {
+	case got := <-nodeCUp.auth:
+		t.Fatalf("the reconnected peer received the hint-less request (%q)", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Finding 1b: a moved request whose target link is gone is refused/summarized;
+// a later hint-less request must stay a move, not go raw to the reconnected peer.
+func TestMovedFallbackAffinityStaysMove(t *testing.T) {
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, nil) // no compactor: the move must be refused
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	b.hub.mu.Lock()
+	b.hub.cached["node-c"] = statusEntry{s: statusAt(0.01, 0.99), key: "node-c", role: config.KindNode, at: time.Now()}
+	b.hub.mu.Unlock()
+
+	body := `{"model":"m","messages":[{"role":"user","content":"PREFIX-RAW"}]}`
+	send := func(session string, headers map[string]string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", session)
+		req.Header.Set(edge.HeaderOwner, "hub-b")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := laptop.Transport().RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	resp := send("s2", map[string]string{edge.HeaderMoved: "1", edge.HeaderHome: "hub-a"})
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("move status = %d; want 503 without a compactor", resp.StatusCode)
+	}
+	b.hub.mu.Lock()
+	aff, moved := b.hub.affinity["s2"], b.hub.moved["s2"]
+	b.hub.mu.Unlock()
+	if aff != "" || !moved {
+		t.Fatalf("after the refused move affinity=%q moved=%v; want hub and moved", aff, moved)
+	}
+
+	nodeCUp := newUpstream(http.StatusOK)
+	defer nodeCUp.srv.Close()
+	nodeCEdge := newEdge(t, "node-c", nodeCUp.srv.URL)
+	nodeCMux := http.NewServeMux()
+	nodeCMux.Handle("/status", identityStatusHandler("node-c", config.KindNode, "node-c", 0.01, 0.99, nil))
+	nodeCMux.Handle("/", nodeCEdge)
+	nodeC := startHubSession(t, b.hub, "node-c", "ncb", nodeCMux)
+	defer nodeC.Close()
+
+	resp = send("s2", map[string]string{edge.HeaderHome: "hub-b"})
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("hint-less status = %d; want the move to stay refused (503)", resp.StatusCode)
+	}
+	select {
+	case got := <-nodeCUp.auth:
+		t.Fatalf("the reconnected peer received the raw prefix (%q)", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Finding 2: a moved conversation too short to summarize is refused, while the
+// same body as a first placement may be sent raw.
+func TestShortMovedConversationIsRefused(t *testing.T) {
+	var calls int32
+	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+
+	body := `{"model":"m","messages":[{"role":"user","content":"SHORT-1"},{"role":"user","content":"SHORT-2"},{"role":"user","content":"SHORT-3"},{"role":"user","content":"SHORT-4"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "moved")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-a")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("short moved status = %d; want 503", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor called %d times for a short conversation", got)
+	}
+	select {
+	case got := <-b.up.auth:
+		t.Fatalf("the new account saw a short moved conversation (%q)", got)
+	default:
+	}
+
+	// The identical body as a first placement is allowed to pass raw.
+	req, _ = http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "fresh")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	resp, err = laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first placement status = %d; want 200", resp.StatusCode)
+	}
+	if got := string(<-b.up.bodies); got != body {
+		t.Fatalf("first placement body = %q; want the original", got)
+	}
+}
+
+// Finding 3: the per-conversation Served map is bounded.
+func TestServedMapIsBounded(t *testing.T) {
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{edge.HeaderServedBy: []string{"node-c"}},
+			Body:       io.NopCloser(strings.NewReader("ok")),
+		}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.sessions["aff"] = &sessionRecord{OwnerHub: "hub-a", Boot: r.boot, Epoch: 1}
+	for i := 0; i < 20000; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("X-Opencode-Session", "aff")
+		req.Header.Set("X-Opencode-Session-Id", fmt.Sprintf("conv-%d", i))
+		rec := httptest.NewRecorder()
+		r.Forward(rec, req, []byte(`{}`), "hub-a")
+	}
+	rec, ok := r.snapshot("aff")
+	if !ok {
+		t.Fatal("record missing")
+	}
+	if len(rec.Served) > servedCap || len(rec.ServedOrder) > servedCap {
+		t.Fatalf("Served=%d ServedOrder=%d; want <= %d", len(rec.Served), len(rec.ServedOrder), servedCap)
+	}
+}
+
+// Finding 4: a burst 429 body over 8 KiB is passed through whole by a hub peer.
+func TestHubPeerBurst429KeepsFullBody(t *testing.T) {
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, nil)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	longBody := `{"error":{"type":"rate_limit_error","message":"Rate limit exceeded."}}` + strings.Repeat(" ", 9000)
+	nodeCMux := http.NewServeMux()
+	nodeCMux.Handle("/status", identityStatusHandler("node-c", config.KindNode, "node-c", 0.01, 0.99, nil))
+	nodeCMux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, longBody)
+	}))
+	nodeC := startHubSession(t, b.hub, "node-c", "ncb", nodeCMux)
+	defer nodeC.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "new")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got := readAll(resp)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d; want 429", resp.StatusCode)
+	}
+	if got != longBody {
+		t.Fatalf("body length = %d; want the full %d-byte burst body", len(got), len(longBody))
+	}
+}
+
+// Finding 5: after a move, an evicted summary does not turn the next turn raw.
+func TestMovedSessionSurvivesSummaryEviction(t *testing.T) {
+	var calls int32
+	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000, CacheSize: 1})
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, comp)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+	nodeCUp := newUpstream(http.StatusOK)
+	defer nodeCUp.srv.Close()
+	nodeCEdge := newEdge(t, "node-c", nodeCUp.srv.URL)
+	nodeCMux := http.NewServeMux()
+	nodeCMux.Handle("/status", identityStatusHandler("node-c", config.KindNode, "node-c", 0.01, 0.99, nil))
+	nodeCMux.Handle("/", nodeCEdge)
+	nodeC := startHubSession(t, b.hub, "node-c", "ncb", nodeCMux)
+	defer nodeC.Close()
+
+	link := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
+	router := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	router.SessionHeader = "X-Opencode-Session"
+	sess, err := router.JoinLink(context.Background(), link, HelloInfo{
+		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	laptopEdge := newEdge(t, "laptop", laptopUp.srv.URL)
+	laptopEdge.SetForwarder(router)
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"CONV-1"},{"role":"user","content":"CONV-2"},` +
+		`{"role":"user","content":"CONV-3"},{"role":"user","content":"CONV-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	send := func() {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", "s1")
+		req.Header.Set("X-Opencode-Session-Id", "conv")
+		laptopEdge.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d; body %s", rec.Code, rec.Body.String())
+		}
+	}
+	send() // first placement on node-c
+	_ = <-nodeCUp.bodies
+	_ = nodeCUp.auth
+	_ = nodeC.Close()
+	eventually(t, func() bool {
+		b.hub.mu.Lock()
+		defer b.hub.mu.Unlock()
+		return b.hub.links["node-c"] == nil
+	})
+
+	send() // move: summary on the hub key
+	if got := string(<-b.up.bodies); !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("first move body = %q; want a summary", got)
+	}
+	// Evict the conversation's summary from the cache.
+	if _, err := b.hub.compactor.Prepare(context.Background(), "evict", []byte(body), true); err != nil {
+		t.Fatal(err)
+	}
+	send() // same session after eviction: must summarize again, never raw
+	if got := string(<-b.up.bodies); strings.Contains(got, "CONV-") || !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("post-eviction body = %q; want a fresh summary, not the raw prefix", got)
+	}
+	if got := atomic.LoadInt32(&calls); got < 3 {
+		t.Fatalf("compactor calls = %d; want the move, the eviction and the re-summary", got)
+	}
+}
+
+// Finding 6: a transport error after the peer link exists counts as sent, so the
+// hub summarizes instead of serving the raw prefix.
+func TestFirstPlacementTransportErrorSummarizes(t *testing.T) {
+	var calls int32
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, countingCompactor(t, &calls))
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	b.hub.mu.Lock()
+	b.hub.cached["node-c"] = statusEntry{s: statusAt(0.01, 0.99), key: "node-c", role: config.KindNode, at: time.Now()}
+	b.hub.links["node-c"] = &link{
+		tr:   roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, fmt.Errorf("connection reset") }),
+		kind: config.KindNode,
+	}
+	b.hub.mu.Unlock()
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "new")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want 200 after a summary", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("compactor called %d times; want 1 after a transport error", got)
+	}
+	if got := string(<-b.up.bodies); strings.Contains(got, "PREFIX") || !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("hub upstream body = %q; want a summary", got)
+	}
+}
+
+// Finding 5: the moved-session set is bounded like the affinity table.
+func TestMovedSetIsBounded(t *testing.T) {
+	h := &Hub{moved: map[string]bool{}}
+	for i := 0; i < affinityCap+100; i++ {
+		h.markMoved(fmt.Sprintf("session-%d", i))
+	}
+	h.mu.Lock()
+	moved, order := len(h.moved), len(h.movedOrder)
+	h.mu.Unlock()
+	if moved > affinityCap || order > affinityCap {
+		t.Fatalf("moved=%d order=%d; want both <= %d", moved, order, affinityCap)
 	}
 }
 

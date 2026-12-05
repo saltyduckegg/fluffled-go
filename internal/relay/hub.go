@@ -54,6 +54,8 @@ type Hub struct {
 	affinity   map[string]string // session -> node id, "" is the hub
 	order      []string          // sessions in the order they were first seen
 	orderSet   map[string]bool   // sessions currently in order
+	moved      map[string]bool   // session -> must be summarized on every turn
+	movedOrder []string          // sessions in the order they were marked moved
 	cached     map[string]statusEntry
 	draining   bool
 	compactor  *compact.Manager
@@ -113,6 +115,7 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(c
 		kinds:      map[*tunnel.Session]string{},
 		affinity:   map[string]string{},
 		orderSet:   map[string]bool{},
+		moved:      map[string]bool{},
 		keyIDs:     map[string]string{},
 		saltFPs:    map[string]string{},
 		epochs:     map[string]epochRecord{},
@@ -399,6 +402,37 @@ func (h *Hub) forget(session string) {
 	h.mu.Unlock()
 }
 
+// markMoved remembers that this session has changed accounts at least once.
+// Every later turn is summarized again (from the cache or a fresh call), so an
+// evicted summary cannot make the next turn raw on the new account.
+func (h *Hub) markMoved(session string) {
+	if session == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.moved == nil {
+		h.moved = map[string]bool{}
+	}
+	if h.moved[session] {
+		return
+	}
+	h.moved[session] = true
+	h.movedOrder = append(h.movedOrder, session)
+	if len(h.movedOrder) > affinityCap {
+		oldest := h.movedOrder[0]
+		h.movedOrder = h.movedOrder[1:]
+		delete(h.moved, oldest)
+	}
+}
+
+// sessionMoved reports whether a session has moved accounts.
+func (h *Hub) sessionMoved(session string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.moved[session]
+}
+
 // prepare returns the body to send to the account that will serve the request.
 // A move off another account is summarized first; a session that already has a
 // summary keeps it on later turns, while any other arrival, such as a model
@@ -436,6 +470,14 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, conversation strin
 		log.Printf("hub: compaction failed: %v; forwarding the original", err)
 		return body, true
 	default:
+		if moved && bytes.Equal(next, body) {
+			// The summarizer had nothing to replace: the whole conversation
+			// is inside KeepRecent, or no cut was safe. Forwarding it would
+			// hand the original prefix to a second account.
+			log.Printf("hub: moved request could not be summarized; refusing")
+			http.Error(w, "compaction unavailable for a moved session", http.StatusServiceUnavailable)
+			return nil, false
+		}
 		return next, true
 	}
 	return nil, false
@@ -652,7 +694,14 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 
 	hint := r.Header.Get(edge.HeaderServedBy)
 	home := r.Header.Get(edge.HeaderHome)
-	moved := edge.Moved(r.Header)
+	explicitMoved := edge.Moved(r.Header)
+	if explicitMoved {
+		h.markMoved(session)
+	}
+	// Once an existing session has changed accounts, every later turn is
+	// summarized again. A cached summary is reused; an evicted one is rebuilt,
+	// so the new account never receives a raw prefix it has not seen.
+	moved := explicitMoved || h.sessionMoved(session)
 
 	// A draining hub still serves existing sessions and hub egress, but a new
 	// session is told to try the other hub.
@@ -667,15 +716,24 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 
 	if hint != "" {
 		if hint == h.SelfID() {
-			h.serveHere(w, r, session, conversation, body, false)
+			h.remember(session, "")
+			h.serveHere(w, r, session, conversation, body, moved)
 			return
 		}
 		if e, ok := h.entryOf(r.Context(), hint); ok && hint != source {
+			var handled, sent bool
 			if e.role == config.KindHub {
-				if handled, _ := h.servePeer(w, r, session, conversation, body, hint, false, true); handled {
-					return
+				handled, sent = h.servePeer(w, r, session, conversation, body, hint, moved, true)
+			} else {
+				handled, sent = h.servePeer(w, r, session, conversation, body, hint, moved, false)
+			}
+			if handled {
+				if sent {
+					h.remember(session, hint)
+				} else {
+					h.markMoved(session)
+					h.remember(session, "")
 				}
-			} else if handled, _ := h.servePeer(w, r, session, conversation, body, hint, false, false); handled {
 				return
 			}
 			// The hinted account was there a moment ago but the link just
@@ -686,6 +744,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			h.mu.Unlock()
 		}
 		// The serving account is gone: summarize before another key sees it.
+		h.markMoved(session)
 		h.forget(session)
 		h.placeMoved(w, r, session, conversation, body, source)
 		return
@@ -717,7 +776,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// The hub already placed this session, but the node sent no serving
 		// hint. Re-placing it on a different account is a move: summarize (or
 		// refuse) before another account sees the raw prefix.
-		h.serveTarget(w, r, session, conversation, body, target, target != prev, false)
+		h.serveTarget(w, r, session, conversation, body, target, moved || target != prev, false)
 		return
 	}
 
@@ -726,19 +785,18 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
 		return
 	}
-	h.remember(session, target)
-	h.serveTarget(w, r, session, conversation, body, target, false, true)
+	h.serveTarget(w, r, session, conversation, body, target, moved, true)
 }
 
 // placeMoved places an existing session that must leave its previous account.
 // The prefix is summarized first; if that is impossible the request is refused.
 func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source string) {
+	h.markMoved(session)
 	target, ok := h.bestNodeExcept(r.Context(), source)
 	if !ok {
 		http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
 		return
 	}
-	h.remember(session, target)
 	h.serveTarget(w, r, session, conversation, body, target, true, false)
 }
 
@@ -747,7 +805,11 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 // hub's own key without compaction; neither case may forward the raw prefix to
 // a different account.
 func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool) {
+	if moved {
+		h.markMoved(session)
+	}
 	if target == "" {
+		h.remember(session, "")
 		h.serveHere(w, r, session, conversation, body, moved)
 		return
 	}
@@ -757,6 +819,15 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	hubPeer := l != nil && l.kind == config.KindHub
 	handled, sent := h.servePeer(w, r, session, conversation, body, target, moved, hubPeer)
 	if handled {
+		if sent {
+			// The peer wrote a response, so it is the account that served.
+			h.remember(session, target)
+		} else {
+			// prepare refused (503); nothing was sent and no account saw the
+			// body. Do not record the peer as the serving account.
+			h.markMoved(session)
+			h.remember(session, "")
+		}
 		return
 	}
 	// The peer was in the pool a moment ago but is unreachable now. Drop its
@@ -765,7 +836,8 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	delete(h.cached, target)
 	h.mu.Unlock()
 
-	if first && !sent {
+	h.remember(session, "")
+	if first && !sent && !moved {
 		// No account has seen this conversation yet: the hub's own key is a
 		// safe first placement and needs no summary.
 		h.serveHere(w, r, session, conversation, body, false)
@@ -774,10 +846,9 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	// The session already has a serving account, or the peer may have received
 	// the prefix before failing (a transport error or a 429). Serving here is a
 	// move either way: prepare must summarize it or refuse with 503.
+	h.markMoved(session)
 	h.serveHere(w, r, session, conversation, body, true)
 }
-
-// serveHere sends the request upstream with this hub's own key.
 func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool) {
 	next, ok := h.prepare(w, r, conversation, body, moved)
 	if !ok {
@@ -859,15 +930,17 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		_ = resp.Body.Close()
 		if edge.ShortTermLimit(peek) {
 			// A burst limiter clears by waiting; passing it through avoids
-			// duplicating the request on another account.
-			resp.Body = io.NopCloser(bytes.NewReader(peek))
+			// duplicating the request on another account. Reassemble the full
+			// body so a body over 8 KiB is not truncated.
+			orig := resp.Body
+			resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
 			log.Printf("hub: %s %q hit a burst limit; passing it through", l.kind, id)
 			writeResponse(w, resp)
 			return true, true
 		}
+		_ = resp.Body.Close()
 		log.Printf("hub: %s %q is rate limited", l.kind, id)
 		return false, true
 	}

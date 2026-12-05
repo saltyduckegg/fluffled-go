@@ -38,13 +38,15 @@ type HubLink struct {
 
 // sessionRecord is a node's authoritative owner record for one affinity id.
 type sessionRecord struct {
-	OwnerHub   string            // current owner hub id; "" means local
-	ServingKey string            // node/hub id from the last response's Served-By
-	Served     map[string]string // conversation -> account that last served it
-	HomeHub    string            // owner the session started on, or the previous owner
-	Boot       string            // this node process's random boot id
-	Epoch      uint64            // owner changes
-	LastSeen   time.Time
+	OwnerHub    string            // current owner hub id; "" means local
+	ServingKey  string            // node/hub id from the last response's Served-By
+	Served      map[string]string // conversation -> account that last served it
+	ServedOrder []string          // conversations in the order they were first served
+	Moved       bool              // this session changed accounts and stays summarized
+	HomeHub     string            // owner the session started on, or the previous owner
+	Boot        string            // this node process's random boot id
+	Epoch       uint64            // owner changes
+	LastSeen    time.Time
 }
 
 // NodeRouter decides where a session runs.
@@ -75,6 +77,11 @@ type NodeRouter struct {
 // lastTokensCap bounds the per-conversation baseline map. Subagents add one
 // conversation each, so it would otherwise grow for the life of the tunnel.
 const lastTokensCap = 8192
+
+// servedCap bounds the per-session conversation hint map. A session and all its
+// subagents share one affinity, so without a bound a client rotating the
+// conversation id would grow one record's map for the life of the process.
+const servedCap = 64
 
 func NewNodeRouter(local string, links []*HubLink, target float64, policy health.Policy, localStatus func(context.Context) (health.Status, bool)) *NodeRouter {
 	return &NodeRouter{
@@ -354,6 +361,9 @@ func (r *NodeRouter) snapshot(key string) (sessionRecord, bool) {
 			copy.Served[k] = v
 		}
 	}
+	if rec.ServedOrder != nil {
+		copy.ServedOrder = append([]string(nil), rec.ServedOrder...)
+	}
 	return copy, true
 }
 
@@ -428,6 +438,7 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 			r.update(key, func(rec *sessionRecord) {
 				rec.HomeHub = rec.OwnerHub
 				rec.OwnerHub = l
+				rec.Moved = true
 				rec.Epoch++
 				rec.LastSeen = time.Now()
 			})
@@ -458,6 +469,7 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = bestID
+		rec.Moved = true
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
@@ -501,12 +513,13 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		if !ok {
 			// No hub is reachable: this node keeps serving with its own key.
 			r.store(key, &sessionRecord{
-				OwnerHub:   "",
-				ServingKey: r.Local,
-				Served:     map[string]string{conversation: r.Local},
-				Boot:       r.boot,
-				Epoch:      1,
-				LastSeen:   time.Now(),
+				OwnerHub:    "",
+				ServingKey:  r.Local,
+				Served:      map[string]string{conversation: r.Local},
+				ServedOrder: []string{conversation},
+				Boot:        r.boot,
+				Epoch:       1,
+				LastSeen:    time.Now(),
 			})
 			r.mu.Lock()
 			r.noteTokensLocked(conversation, tokens)
@@ -652,6 +665,7 @@ func (r *NodeRouter) Failover(ctx context.Context, session string) string {
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = next
+		rec.Moved = true
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
@@ -706,6 +720,9 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			if hint != "" {
 				out.Header.Set(edge.HeaderServedBy, hint)
 			}
+			if rec.Moved {
+				edge.SetMoved(out.Header)
+			}
 		}
 		out.Header.Set(edge.HeaderWantServedBy, "1")
 		out.Header.Set(legacyRelay, "1")
@@ -734,6 +751,14 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				if rec.Served == nil {
 					rec.Served = map[string]string{}
 				}
+				if _, ok := rec.Served[conversation]; !ok {
+					rec.ServedOrder = append(rec.ServedOrder, conversation)
+					if len(rec.ServedOrder) > servedCap {
+						oldest := rec.ServedOrder[0]
+						rec.ServedOrder = rec.ServedOrder[1:]
+						delete(rec.Served, oldest)
+					}
+				}
 				rec.Served[conversation] = servedBy
 				rec.LastSeen = time.Now()
 			})
@@ -757,7 +782,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			if resp.StatusCode == http.StatusTooManyRequests {
 				peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 				if edge.ShortTermLimit(peek) {
-					resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), resp.Body))
+					orig := resp.Body
+					resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
 					writeResponse(w, resp)
 					return true
 				}
@@ -806,6 +832,7 @@ func (r *NodeRouter) failoverTo(key, from string) string {
 			rec.HomeHub = next
 		} else {
 			rec.HomeHub = rec.OwnerHub
+			rec.Moved = true
 		}
 		rec.OwnerHub = next
 		rec.Epoch++
@@ -827,12 +854,22 @@ func (r *NodeRouter) failoverToMoved(key, from string) string {
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = from
 		rec.OwnerHub = next
+		rec.Moved = true
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
 	log.Printf("router: session %s moves %q -> %q", short(key), from, next)
 	return next
 }
+
+// multiReadCloser reads from Reader and closes closer when the response body is
+// closed. It keeps a passed-through body's underlying stream from leaking.
+type multiReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (m multiReadCloser) Close() error { return m.closer.Close() }
 
 // place formats a gateway and the account expected to serve for the log.
 func place(gateway, node string) string {
