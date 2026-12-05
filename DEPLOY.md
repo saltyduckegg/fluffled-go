@@ -2,14 +2,19 @@
 
 ## Current deployment
 
-Deployed 2026-12-05 09:19 from `2a048c1` (sealed keys, move-only compaction with
+Deployed 2026-12-05 11:14 from `f6228a3` (sealed keys, move-only compaction with
 a bounded per-session summary cache, 429 classification, routing parameters in
-configuration, automatic rejoin after a hub restart).
+configuration, automatic rejoin after a hub restart, and hub-side placement by
+pace across itself and every connected node).
 
 | Where | Binary | SHA256 | Started by |
 |---|---|---|---|
-| laptop | `bin\noded.exe` | `c4f7029c…391424` | scheduled task `TrinityNode`, config `tmp\node-live.json` |
-| hub, 101.200.36.237 | `~/trinity/noded-linux-amd64` | `fc00a244…cadf5c` | cron `@reboot` with `setsid`, log `~/trinity/hub.log` |
+| laptop | `bin\noded.exe` | `f2c3a6cf…201d06` | scheduled task `TrinityNode`, config `tmp\node-live.json` |
+| hub, 101.200.36.237 | `~/trinity/noded-linux-amd64` | `271d4358…a849fa` | cron `@reboot` with `setsid`, log `~/trinity/hub.log` |
+| node-c, intranet | `/home/trinity/trinity/noded-linux-amd64` | `271d4358…a849fa` | user unit `trinity-node.service`, linger on |
+
+The hub and node-c run the same Linux build. Each node keeps its own key on its
+own disk; the tunnel only carries requests.
 
 A node rejoins its hub on its own: when the tunnel ends it retries with a
 backoff (1s doubling to 30s) and swaps in a fresh router. While the tunnel is
@@ -17,28 +22,32 @@ down it serves locally with its own key instead of failing. A hub restart is
 therefore invisible after about half a second.
 
 Rollback: the previous builds are kept as `bin\noded.exe.prev` on the laptop
-(`f9696d5e…`) and `~/trinity/noded-linux-amd64.prev` on the hub (`b88bd3b8…`).
-Stop the process, move the `.prev` file back over the live name, start it the
-same way.
+(`f9696d5e…`), `~/trinity/noded-linux-amd64.prev` on the hub (`fc00a244…`) and
+`/home/trinity/trinity/noded-linux-amd64.prev` on node-c (`de8e82e8…`). Stop the
+process, move the `.prev` file back over the live name, start it the same way.
 
-Verified on the deployed pair: a first-seen session keeps its full prefix (1377
+Verified on the deployed set: a first-seen session keeps its full prefix (1377
 prompt tokens), a request carrying the moved marker drops the old prefix to a
 summary (559), later turns of that session keep the cached summary (559, no
-second MiniMax call), another session stays at 1377. Restarting the hub
-reconnected the laptop node in 0.5 s without touching it. 24 parallel requests
-all returned 200.
+second MiniMax call), another session stays at 1377, and a new session arriving
+from the laptop is relayed by the hub to node-c. Restarting the hub reconnected
+the laptop node in 0.5 s without touching it. 24 parallel requests all returned
+200.
 
 Rebuild and redeploy:
 
 ```sh
 go build -o bin/noded.exe ./cmd/noded                                  # laptop
-GOOS=linux GOARCH=amd64 go build -o bin/noded-linux-amd64 ./cmd/noded  # hub
+GOOS=linux GOARCH=amd64 go build -o bin/noded-linux-amd64 ./cmd/noded  # hub, node-c
 scp bin/noded-linux-amd64 zhangyz@101.200.36.237:trinity/noded-linux-amd64.new
 ssh zhangyz@101.200.36.237 'cd ~/trinity && chmod +x noded-linux-amd64.new && \
   mv noded-linux-amd64 noded-linux-amd64.prev && mv noded-linux-amd64.new noded-linux-amd64 && \
   pkill -f "noded-linux-amd64 -config" && \
   setsid ./noded-linux-amd64 -config config.json >> hub.log 2>&1 &'
 ```
+
+For node-c, copy the same binary through the hub and swap it the same way, then
+`systemctl --user restart trinity-node`.
 
 ## Sealed keys
 
@@ -164,7 +173,7 @@ out of version control.
 The first run creates the certificate and prints its fingerprint:
 
 ```
-hub certificate fingerprint: aeba1751...
+hub certificate fingerprint: d32e52ff324a29d853461b38f5066dfa513f63fdf3656c6ddefa32ee7caae758
 ```
 
 Copy that value into each node's `hub.fingerprint`.
@@ -250,31 +259,24 @@ schtasks /Create /TN trinity /SC ONLOGON /RL LIMITED `
 
 ## Routing
 
-There is no periodic poll of every node. A node learns about a peer only when it
-needs to:
+Placement and transport are separate: placement picks the account that serves a
+session, transport is the path the request takes to reach it.
 
-1. A local request gets `429` → one peer is picked at random.
-2. That peer's status is used if it was read in the last 20 minutes; otherwise it
-   is asked once, then cached.
-3. The two are compared and the session moves only if the coin says so.
+- **New session.** The entry node scores itself and its hub by `pace`; the hub
+  scores itself and every connected node the same way, and hands the session to
+  the best one. The hub remembers the choice (up to 8192 sessions, first in
+  first out) and reuses it.
+- **Existing session.** It stays on its node while that node is usable. Only a
+  cold point reconsiders it: the context collapsing by more than half (the
+  client compacted) or a plan-spent `429`.
+- **Status.** A peer's status is read over its own tunnel with `GET /status`,
+  cached for 20 minutes.
+- **Path.** A node behind NAT is only reachable through its hub, so the hub
+  relays once. A relayed request carries `X-Trinity-Forwarded` and is never
+  relayed again, so two nodes at their limits cannot bounce it back and forth.
 
-Every node also asks one random peer on a timer whose period is random, up to
-five hours.
-
-The comparison:
-
-```
-peer  = headroom(peer)  + homeBonus  (if it is the session's home)
-local = headroom(local) + stayBonus + homeBonus (if it is home)
-p     = clamp((1 + pressure × (1 - headroom(local))) × (peer - local), 0, 0.85)
-```
-
-`stayBonus` is larger than `homeBonus`, so a node that has recovered does not
-pull a session back on its own. The less this node has left, the larger the
-multiplier, so a nearly empty node jumps away readily while a full one does not.
-
-A session that has moved stays on the node it moved to. Only that node can move
-it again, using the same rules.
+A session that has moved stays where it moved to; only the node serving it can
+move it again, using the same rules.
 
 ## Compaction
 
