@@ -42,8 +42,7 @@ func newUpstream(code int) *upstream {
 func newEdge(t *testing.T, name, upstreamURL string) *edge.Edge {
 	t.Helper()
 	e, err := edge.New(&config.Config{
-		Upstream:    upstreamURL,
-		PathPrefix:  "",
+		Provider:    config.Provider{BaseURL: upstreamURL, SessionHeader: "X-Session-Id", AuthHeader: "Authorization", AuthScheme: "Bearer"},
 		KeyID:       name,
 		SessionSalt: testSalt,
 	}, name+"-key")
@@ -86,7 +85,7 @@ func TestNewSessionGoesToTheUrgentNode(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"a":1}`))
-	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set("X-Session-Id", "s1")
 	nodeEdge.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
@@ -112,7 +111,7 @@ func TestEverythingFullReturns429(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set("X-Session-Id", "s1")
 	nodeEdge.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusTooManyRequests {

@@ -8,7 +8,7 @@ import (
 
 // Allowance is what one request reported it counted against the plan.
 //
-// The confirmed shape is usage.opencode.allowance in the final streamed chunk;
+// The configured usage object's allowance field is the primary shape;
 // ParseReport reads that properly. FindAllowance stays as a tolerant fallback
 // for other shapes (a header, or a bare field) so a server change does not
 // silently zero the accounting.

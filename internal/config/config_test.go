@@ -37,6 +37,58 @@ func TestMoveTuningIsKept(t *testing.T) {
 	}
 }
 
+func TestProviderDefaultsAndEndpoint(t *testing.T) {
+	p := Provider{
+		BaseURL:       "https://upstream.example.com/",
+		SessionHeader: "X-Session-Id",
+		UsageURL:      "/v1/usage",
+		UsageKey:      "provider",
+	}
+	p.applyDefaults()
+
+	if p.Name != "upstream" {
+		t.Fatalf("name = %q", p.Name)
+	}
+	if p.AuthHeader != "Authorization" || p.AuthScheme != "Bearer" {
+		t.Fatalf("auth = %q/%q", p.AuthHeader, p.AuthScheme)
+	}
+	if got := p.UsageEndpoint(); got != "https://upstream.example.com/v1/usage" {
+		t.Fatalf("endpoint = %q", got)
+	}
+	if got := p.AuthValue("k"); got != "Bearer k" {
+		t.Fatalf("auth value = %q", got)
+	}
+	if err := p.validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+}
+
+func TestProviderValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		p    Provider
+	}{
+		{"no base", Provider{SessionHeader: "X-Session-Id", UsageURL: "/u", UsageKey: "k"}},
+		{"bad base", Provider{BaseURL: "upstream.example.com", SessionHeader: "X-Session-Id", UsageURL: "/u", UsageKey: "k"}},
+		{"no session header", Provider{BaseURL: "https://x", UsageURL: "/u", UsageKey: "k"}},
+		{"no usage url", Provider{BaseURL: "https://x", SessionHeader: "X-Session-Id", UsageKey: "k"}},
+		{"no usage key", Provider{BaseURL: "https://x", SessionHeader: "X-Session-Id", UsageURL: "/u"}},
+		{"bad prefix", Provider{BaseURL: "https://x", PathPrefix: "v1", SessionHeader: "X-Session-Id", UsageURL: "/u", UsageKey: "k"}},
+	}
+	for _, c := range cases {
+		if err := c.p.validate(); err == nil {
+			t.Fatalf("%s: expected an error", c.name)
+		}
+	}
+}
+
+func TestUsageEndpointAbsolute(t *testing.T) {
+	p := Provider{BaseURL: "https://x", UsageURL: "https://meter.example.com/v1/usage"}
+	if got := p.UsageEndpoint(); got != "https://meter.example.com/v1/usage" {
+		t.Fatalf("endpoint = %q", got)
+	}
+}
+
 func TestReadSecretPlainAndSealed(t *testing.T) {
 	dir := t.TempDir()
 	plain := filepath.Join(dir, "key.txt")

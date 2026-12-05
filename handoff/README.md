@@ -1,7 +1,9 @@
 # Handoff: add the `lizzrabbit` provider
 
-You are configuring OpenCode on a machine so it can use a self-hosted router in
-front of OpenCode Go. Read this whole file before changing anything.
+You are configuring an OpenAI-compatible client on a machine so it can use a
+self-hosted router in front of its upstream. OpenCode is one example; the steps
+below use it because that is the client on this machine. Read this whole file
+before changing anything.
 
 ## What this adds
 
@@ -14,9 +16,9 @@ front of OpenCode Go. Read this whole file before changing anything.
 | Endpoint | `http://127.0.0.1:8787/v1` (OpenAI-compatible) |
 | Auth | none required; `apiKey: "router"` is a placeholder the proxy replaces |
 
-The model parameters match the official OpenCode Go entry: 1,000,000 context,
-384,000 output, tools, reasoning effort `low|high|max`, text and image input,
-and the same prices. Reasoning is read from `reasoning_content`.
+The model parameters match the upstream entry: 1,000,000 context, 384,000
+output, tools, reasoning effort `low|high|max`, text and image input, and the
+same prices. Reasoning is read from `reasoning_content`.
 
 ## Before you start
 
@@ -68,7 +70,7 @@ curl -s -m 5 http://127.0.0.1:8787/healthz
    ```bash
    curl -sS -m 60 http://127.0.0.1:8787/v1/chat/completions \
      -H 'Content-Type: application/json' \
-     -H 'x-opencode-session: handoff-check' \
+     -H 'X-Session-Id: handoff-check' \
      -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"say ok"}],"max_tokens":8,"stream":false}'
    ```
 

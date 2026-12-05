@@ -1,9 +1,9 @@
 // Command probe is the M0 traffic probe.
 //
-// It sits between OpenCode and OpenCode Go, forwards every request unchanged,
-// and records two things we need before building the router:
+// It sits between an OpenAI-compatible client and its upstream, forwards every
+// request unchanged, and records two things we need before building the router:
 //
-//  1. the exact request headers OpenCode sends, and
+//  1. the exact request headers the client sends, and
 //  2. where the per-request allowance shows up in the streamed response.
 //
 // It is a development tool. It logs request bodies' size but never their
@@ -23,8 +23,8 @@ import (
 )
 
 var (
-	addr     = flag.String("addr", "127.0.0.1:8787", "listen address for the local OpenCode client")
-	upstream = flag.String("upstream", "https://opencode.ai", "upstream base URL")
+	addr     = flag.String("addr", "127.0.0.1:8787", "listen address for the local client")
+	upstream = flag.String("upstream", "", "upstream base URL (required)")
 	tailMax  = flag.Int("tail", 256*1024, "how many bytes of the response tail to keep")
 )
 
@@ -39,6 +39,9 @@ var client = &http.Client{
 func main() {
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	if *upstream == "" {
+		log.Fatal("-upstream is required")
+	}
 	log.Printf("probe %s -> %s", *addr, *upstream)
 	http.HandleFunc("/", handle)
 	log.Fatal(http.ListenAndServe(*addr, nil))

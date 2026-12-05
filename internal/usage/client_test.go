@@ -14,7 +14,7 @@ func TestFetchParsesUsage(t *testing.T) {
 		"monthly":{"status":"ok","percent":50,"resetsAt":"2027-01-01T00:00:00.000Z"}}}`
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/inference/go/v1/usage" {
+		if r.URL.Path != "/v1/usage" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
 		if r.Header.Get("Authorization") != "Bearer test-key" {
@@ -24,7 +24,7 @@ func TestFetchParsesUsage(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL, "test-key")
+	c := New(srv.URL, "test-key", "/v1/usage", "Authorization", "Bearer")
 	snap, err := c.Fetch(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +47,7 @@ func TestFetchReportsStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := New(srv.URL, "bad").Fetch(context.Background()); err == nil {
+	if _, err := New(srv.URL, "bad", "/v1/usage", "Authorization", "Bearer").Fetch(context.Background()); err == nil {
 		t.Fatal("expected an error")
 	}
 }
