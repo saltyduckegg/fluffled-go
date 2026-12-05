@@ -369,15 +369,17 @@ func TestNodeRouterFailsOverAndNeverReclaims(t *testing.T) {
 		rec.ServingKey = "node-c"
 		rec.Served = map[string]string{"s1": "node-c"}
 	})
-
 	r.SetLinkHealthy("hub-a", false)
 	owner, _, _ = r.Target("s1", "s1", 100)
 	if owner != "hub-b" {
 		t.Fatalf("failover owner = %q; want hub-b", owner)
 	}
 	rec := r.record("s1")
-	if rec.Epoch != 2 || rec.HomeHub != "hub-a" {
-		t.Fatalf("record after failover = %+v; want epoch 2 and home hub-a", rec)
+	if rec.Epoch != 2 || rec.HomeHub != "hub-b" {
+		t.Fatalf("record after failover = %+v; want epoch 2 and a first placement home", rec)
+	}
+	if rec.moved("s1") {
+		t.Fatal("a conversation served by a live node key was marked moved")
 	}
 	if rec.ServingKey != "node-c" {
 		t.Fatalf("serving-key hint lost: %q", rec.ServingKey)
@@ -2276,7 +2278,7 @@ func TestOwnerFailoverMarksOnlyServedConversations(t *testing.T) {
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["s1"] = &sessionRecord{
 		OwnerHub: "hub-a",
-		Served:   map[string]string{"parent": "node-c"},
+		Served:   map[string]string{"parent": "hub-a", "other": "node-c"},
 		Boot:     r.boot,
 		Epoch:    1,
 	}
@@ -2289,7 +2291,10 @@ func TestOwnerFailoverMarksOnlyServedConversations(t *testing.T) {
 		t.Fatal("a never-served conversation was marked moved")
 	}
 	if !rec.moved("parent") {
-		t.Fatal("the served parent conversation was not marked moved")
+		t.Fatal("a conversation served by the failed owner was not marked moved")
+	}
+	if rec.moved("other") {
+		t.Fatal("a conversation served by a different live account was marked moved")
 	}
 }
 
@@ -2430,6 +2435,133 @@ func (b *closeBreakingBody) Read(p []byte) (int, error) {
 func (b *closeBreakingBody) Close() error {
 	*b.closed = true
 	return nil
+}
+
+// AC6: an owner failover leaves a conversation served by a still-live node key
+// on that node, with no compaction.
+func TestOwnerFailoverSameNodeKeyNoCompaction(t *testing.T) {
+	var calls int32
+	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000})
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, comp)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+	nodeCUp := newUpstream(http.StatusOK)
+	defer nodeCUp.srv.Close()
+	nodeCEdge := newEdge(t, "node-c", nodeCUp.srv.URL)
+	nodeCMux := http.NewServeMux()
+	nodeCMux.Handle("/status", identityStatusHandler("node-c", config.KindNode, "node-c", 0.5, 0.8, nil))
+	nodeCMux.Handle("/", nodeCEdge)
+	nodeC := startHubSession(t, b.hub, "node-c", "ncb", nodeCMux)
+	defer nodeC.Close()
+
+	linkA := &HubLink{ID: "hub-a", Healthy: false, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	linkB := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
+	router := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	router.SessionHeader = "X-Opencode-Session"
+	router.Rnd = func() float64 { return 0 }
+	router.sessions["s1"] = &sessionRecord{
+		OwnerHub:   "hub-a",
+		ServingKey: "node-c",
+		Served:     map[string]string{"conv1": "node-c"},
+		Boot:       router.boot,
+		Epoch:      1,
+	}
+	sess, err := router.JoinLink(context.Background(), linkB, HelloInfo{
+		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	laptopEdge := newEdge(t, "laptop", laptopUp.srv.URL)
+	laptopEdge.SetForwarder(router)
+
+	body := `{"model":"m","messages":[{"role":"user","content":"FULL-BODY"}]}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set("X-Opencode-Session-Id", "conv1")
+	laptopEdge.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200 on the same node key", rec.Code)
+	}
+	if got := string(<-nodeCUp.bodies); got != body {
+		t.Fatalf("node-c body = %q; want the full body", got)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor called %d times; want 0 for a same-node-key continuation", got)
+	}
+	select {
+	case got := <-b.up.auth:
+		t.Fatalf("the hub key was used (%q) instead of node-c", got)
+	default:
+	}
+}
+
+// A sibling conversation's serving key must not make a new conversation moved.
+func TestNewConversationIgnoresSiblingServingKey(t *testing.T) {
+	linkA := &HubLink{ID: "hub-a", Healthy: false, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	r.sessions["s1"] = &sessionRecord{
+		OwnerHub:   "hub-a",
+		ServingKey: "node-c",
+		Served:     map[string]string{"conv1": "node-c"},
+		Boot:       r.boot,
+		Epoch:      1,
+	}
+	owner, moved, blocked := r.Target("s1", "conv2", 100)
+	if blocked || owner != "hub-b" || moved {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want a first placement on hub-b", owner, moved, blocked)
+	}
+	rec, _ := r.snapshot("s1")
+	if rec.HomeHub != "hub-b" || rec.moved("conv2") {
+		t.Fatalf("record = %+v; want Home hub-b and no move for conv2", rec)
+	}
+	if rec.Served["conv1"] != "node-c" {
+		t.Fatalf("sibling serving hint changed: %q", rec.Served["conv1"])
+	}
+}
+
+// A conversation served by the failed owner's own key is a move.
+func TestOwnerFailoverServedByDeadOwnerIsMoved(t *testing.T) {
+	linkA := &HubLink{ID: "hub-a", Healthy: false, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	r.sessions["s1"] = &sessionRecord{
+		OwnerHub: "hub-a",
+		Served:   map[string]string{"conv1": "hub-a"},
+		Boot:     r.boot,
+		Epoch:    1,
+	}
+	owner, moved, blocked := r.Target("s1", "conv1", 100)
+	if blocked || owner != "hub-b" || !moved {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want a move to hub-b", owner, moved, blocked)
+	}
+	rec, _ := r.snapshot("s1")
+	if rec.HomeHub != "hub-a" || !rec.moved("conv1") {
+		t.Fatalf("record = %+v; want Home hub-a and moved", rec)
+	}
 }
 
 func markWrote(req *http.Request) {

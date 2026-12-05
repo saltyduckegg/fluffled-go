@@ -92,18 +92,25 @@ func (rec *sessionRecord) moved(conversation string) bool {
 	return rec.MovedAll || rec.Moved[conversation]
 }
 
-// markAccountChange marks every conversation the old account may have seen.
-func (rec *sessionRecord) markAccountChange(conversation string) {
+// markAccountChange marks only conversations whose last serving account was
+// the failed owner (or that were sent with no serving account). A conversation
+// served by a different live account keeps its per-conversation hint and is not
+// marked moved.
+func (rec *sessionRecord) markAccountChange(conversation, oldOwner string) {
 	if conversation == "" {
 		rec.MovedAll = true
 	}
-	for conv := range rec.Served {
-		rec.markMoved(conv)
+	for conv, served := range rec.Served {
+		if served == oldOwner {
+			rec.markMoved(conv)
+		}
 	}
 	for conv := range rec.Sent {
-		rec.markMoved(conv)
+		if rec.Served[conv] == "" {
+			rec.markMoved(conv)
+		}
 	}
-	if conversation != "" && (rec.Sent[conversation] || rec.Served[conversation] != "") {
+	if conversation != "" && rec.Served[conversation] == "" && rec.Sent[conversation] {
 		rec.markMoved(conversation)
 	}
 }
@@ -691,7 +698,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		// The owner changed. Every conversation the old account may have seen
 		// is marked moved; a conversation that was never served or sent is
 		// still a first placement even under the same affinity.
-		rec.markAccountChange(conversation)
+		rec.markAccountChange(conversation, old)
 		currentMoved = rec.moved(conversation)
 		if currentMoved {
 			rec.HomeHub = old
@@ -934,11 +941,16 @@ func (r *NodeRouter) failoverTo(key, from, conversation string) string {
 		return ""
 	}
 	r.update(key, func(rec *sessionRecord) {
-		if rec.ServingKey == "" {
-			rec.HomeHub = next
-		} else {
-			rec.HomeHub = rec.OwnerHub
+		served := rec.Served[conversation]
+		sent := rec.Sent[conversation]
+		// A conversation served by the failed hub (or one sent with no serving
+		// account) may have been seen there; retry as a move. A conversation
+		// served by another account keeps its hint and is a normal placement.
+		if served == from || (served == "" && sent) {
+			rec.HomeHub = from
 			rec.markMoved(conversation)
+		} else {
+			rec.HomeHub = next
 		}
 		rec.OwnerHub = next
 		rec.Epoch++
