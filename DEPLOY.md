@@ -478,6 +478,46 @@ Measured on the deployment's summariser endpoint, one percent of the five-hour
 window is about 66k tokens below 512k of context, and about half that above it.
 A 260k-token session therefore costs roughly 4% of the window per compaction.
 
+## Known limitation: in-memory session state
+
+Session state is in memory, not durable. The node's session table (affinity
+owner, epoch and the per-conversation `Served`/`Sent`/`Moved` hints) and the
+hub's affinity table and compaction summary cache live in the process. They are
+lost on a node or hub restart and when the 8192-session first-in-first-out cap
+evicts a record.
+
+- **Node restart or eviction re-places a conversation raw.** A restarted node
+  rebuilds its session record, picks an owner again, and no longer remembers
+  which conversations it has served or sent. For a conversation in that gap it
+  still sets `X-Fluffle-New-Conversation: 1`, and the node's 8192-record FIFO
+  eviction produces the same marker. The owner hub trusts it and treats the
+  conversation as a first placement, so its raw prefix can reach a different
+  hub or key.
+- **The boot check covers only the first request.** The hub ignores a node's
+  new-conversation marker only when the epoch names a different boot id than the
+  one it recorded for that session: the first accepted request after the restart
+  records the new boot, and the session is re-summarized as a move. Later
+  conversations from the same restarted node carry no boot change the hub can
+  see, and an evicted record leaves no boot id at all, so their marker is
+  trusted. On a hub that restarted too, no recorded epoch survives, so the first
+  request is also placed as a new session.
+- **The guarantee is only as durable as the state.** "The raw prefix never
+  reaches a second account" holds while the serving node's and the owner hub's
+  state is live. It is not durable across a node restart, a hub restart, or an
+  eviction of the conversation's record.
+- **Strict privacy waits for the follow-up.** Do not restart a node or hub, or
+  let a session record evict, in the middle of a session. For strict privacy,
+  wait for the follow-up node-side persisted seen-affinity work before relying
+  on the guarantee across restarts. Durable or shared session state is out of
+  scope for this change.
+
+The owner-hub-key failover trade-off is fail-closed: a short conversation can be
+refused with `503`, and a longer one is summarized once, even if the old hub is
+still a live peer. There is no cross-account raw leak in that path.
+
+The bounds remain: 64 serving hints and 256 moved/sent entries per session, and
+8192 sessions per hub.
+
 ## Two hubs
 
 Two hubs can peer, each with its own public `forward_listen`, certificate and Go
