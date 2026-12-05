@@ -121,11 +121,12 @@ pre-rename `noded` binaries, the `TrinityNode` scheduled task, the
 files still start with `trinity-key-v1`, and the passphrase variable is still
 `TRINITY_KEY_PASSPHRASE`.
 
-On the wire, a relayed request is now identified by the authenticated tunnel
-rather than by a synthetic header. The only internal header left is
-`X-Fluffle-Moved`, which marks a quota move; the old `X-Trinity-Moved` is still
-read and written while older nodes are connected. Remove the legacy names once
-every node runs this build.
+On the wire, a relayed request is identified by the authenticated tunnel rather
+than by a synthetic header. Internal headers are `X-Fluffle-Moved`, which marks
+a quota move so the hub summarizes it, and `X-Fluffle-Want-Served-By` /
+`X-Fluffle-Served-By`, which let the entry node log the node that really served
+a request. The old `X-Trinity-*` names are still read and written while older
+nodes are connected. Remove the legacy names once every node runs this build.
 
 The `provider` block is a clean break from the old top-level `upstream` and
 `path_prefix`. Update the binary and every config together: an old binary
