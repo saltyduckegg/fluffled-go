@@ -69,6 +69,18 @@ const HeaderHop = "X-Fluffle-Hop"
 // HeaderFrom names the hub that sent a hub-peer egress request.
 const HeaderFrom = "X-Fluffle-From"
 
+// HeaderNewConversation marks a conversation that has never been served or sent
+// under this affinity, so a session-level re-placement does not summarize it.
+const HeaderNewConversation = "X-Fluffle-New-Conversation"
+
+// HeaderPoolFull marks a hub's own "every node is out of headroom" 429. A node
+// passes it through instead of retrying it as a moved account failure.
+const HeaderPoolFull = "X-Fluffle-Pool-Full"
+
+// HeaderNotServed marks a hub refusal issued before it routed the request
+// (wrong owner or draining). The request was written but no account saw it.
+const HeaderNotServed = "X-Fluffle-Not-Served"
+
 // Moved reports whether h carries the move marker, current or legacy.
 func Moved(h http.Header) bool {
 	return h.Get(HeaderMoved) == "1" || h.Get(LegacyHeaderMoved) == "1"

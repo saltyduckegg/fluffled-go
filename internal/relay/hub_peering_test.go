@@ -788,11 +788,15 @@ func countingCompactorWith(t *testing.T, calls *int32, cfg compact.Config) *comp
 // brand-new session into a moved one (no prefix summary, Home is the new hub).
 func TestDraining503RetriesAsFirstPlacement(t *testing.T) {
 	var gotHome, gotServedBy, gotMoved string
-	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		markWrote(req)
 		return &http.Response{
 			StatusCode: http.StatusServiceUnavailable,
-			Header:     http.Header{"Retry-After": []string{"30"}},
-			Body:       io.NopCloser(strings.NewReader("draining")),
+			Header: http.Header{
+				"Retry-After":        []string{"30"},
+				edge.HeaderNotServed: []string{"1"},
+			},
+			Body: io.NopCloser(strings.NewReader("draining")),
 		}, nil
 	})}
 	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -817,11 +821,14 @@ func TestDraining503RetriesAsFirstPlacement(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d; want the retry to succeed", rec.Code)
 	}
-	if gotHome != "hub-b" {
-		t.Fatalf("retry Home = %q; want hub-b (first placement, not a move)", gotHome)
+	if gotHome != "" {
+		t.Fatalf("retry Home = %q; want none for a first placement", gotHome)
 	}
 	if gotServedBy != "" || gotMoved != "" {
 		t.Fatalf("retry carried Served-By=%q Moved=%q; want neither", gotServedBy, gotMoved)
+	}
+	if rec, _ := r.snapshot("s1"); rec.Sent["s1"] {
+		t.Fatal("a not-served refusal marked the conversation sent")
 	}
 }
 
@@ -970,11 +977,16 @@ func TestPerConversationServingAfterMove(t *testing.T) {
 		`{"role":"user","content":"CONV1-3"},{"role":"user","content":"CONV1-4"},` +
 		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
 
+	send("conv1", conv1)
+	if got := <-nodeCUp.auth; got != "Bearer node-c-key" {
+		t.Fatalf("node-c upstream saw %q", got)
+	}
+	_ = <-nodeCUp.bodies
 	send("conv2", conv2)
 	if got := <-nodeCUp.auth; got != "Bearer node-c-key" {
 		t.Fatalf("node-c upstream saw %q", got)
 	}
-	_ = nodeCUp.bodies
+	_ = <-nodeCUp.bodies
 
 	_ = nodeC.Close()
 	eventually(t, func() bool {
@@ -1892,8 +1904,8 @@ func TestServedMapIsBounded(t *testing.T) {
 	if len(rec.Served) > servedCap || len(rec.ServedOrder) > servedCap {
 		t.Fatalf("Served=%d ServedOrder=%d; want <= %d", len(rec.Served), len(rec.ServedOrder), servedCap)
 	}
-	if len(rec.Sent) > servedCap || len(rec.SentOrder) > servedCap {
-		t.Fatalf("Sent=%d SentOrder=%d; want <= %d", len(rec.Sent), len(rec.SentOrder), servedCap)
+	if len(rec.Sent) > stateCap || len(rec.SentOrder) > stateCap {
+		t.Fatalf("Sent=%d SentOrder=%d; want <= %d", len(rec.Sent), len(rec.SentOrder), stateCap)
 	}
 }
 
@@ -2561,6 +2573,396 @@ func TestOwnerFailoverServedByDeadOwnerIsMoved(t *testing.T) {
 	rec, _ := r.snapshot("s1")
 	if rec.HomeHub != "hub-a" || !rec.moved("conv1") {
 		t.Fatalf("record = %+v; want Home hub-a and moved", rec)
+	}
+}
+
+// A4-C2: a conversation written to a hub with no serving key must not fall
+// back to the local key when no hub is reachable.
+func TestNoHubSentConversationBlocksLocalFallback(t *testing.T) {
+	localUp := newUpstream(http.StatusOK)
+	defer localUp.srv.Close()
+	e := newEdge(t, "laptop", localUp.srv.URL)
+	r := NewNodeRouter("laptop", nil, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.sessions["s1"] = &sessionRecord{
+		OwnerHub: "", ServingKey: "",
+		Sent: map[string]bool{"conv": true},
+		Boot: r.boot, Epoch: 1,
+	}
+	e.SetForwarder(r)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set("X-Opencode-Session-Id", "conv")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 when a sent conversation has no hub", rec.Code)
+	}
+	select {
+	case got := <-localUp.auth:
+		t.Fatalf("the local key served a sent conversation (%q)", got)
+	default:
+	}
+}
+
+// A4-C3: a new conversation under a known affinity is a first placement even
+// when the session target changes; a legacy/no-marker request stays safe.
+func TestNewConversationMarkerSkipsSessionMove(t *testing.T) {
+	var calls int32
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+		{ID: "node-d", Kind: config.KindNode, Token: "ndb"},
+	}, countingCompactor(t, &calls))
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	nodeDUp := newUpstream(http.StatusOK)
+	defer nodeDUp.srv.Close()
+	nodeDEdge := newEdge(t, "node-d", nodeDUp.srv.URL)
+	nodeDMux := http.NewServeMux()
+	nodeDMux.Handle("/status", identityStatusHandler("node-d", config.KindNode, "node-d", 0.01, 0.99, nil))
+	nodeDMux.Handle("/", nodeDEdge)
+	nodeD := startHubSession(t, b.hub, "node-d", "ndb", nodeDMux)
+	defer nodeD.Close()
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	send := func(session string, headers map[string]string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", session)
+		req.Header.Set(edge.HeaderOwner, "hub-b")
+		req.Header.Set(edge.HeaderHome, "hub-b")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := laptop.Transport().RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	b.hub.mu.Lock()
+	b.hub.affinity["new"] = "node-c"
+	b.hub.mu.Unlock()
+	resp := send("new", map[string]string{edge.HeaderNewConversation: "1"})
+	if got := string(<-nodeDUp.bodies); got != body {
+		t.Fatalf("new conversation body = %q; want the raw first placement", got)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("new conversation status = %d", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor called %d times for a new conversation", got)
+	}
+
+	// No marker (legacy/old node): the session-level target change stays safe.
+	b.hub.mu.Lock()
+	b.hub.affinity["legacy"] = "node-c"
+	b.hub.mu.Unlock()
+	resp = send("legacy", nil)
+	if got := string(<-nodeDUp.bodies); strings.Contains(got, "PREFIX") || !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("legacy body = %q; want a summary", got)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy status = %d", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("compactor called %d times; want 1 for the legacy move", got)
+	}
+}
+
+// A4-C3 node side: Forward marks only a conversation with no serving, sent or
+// moved state.
+func TestForwardMarksNewConversation(t *testing.T) {
+	var headers []http.Header
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		headers = append(headers, req.Header.Clone())
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.sessions["s1"] = &sessionRecord{
+		OwnerHub: "hub-a",
+		Served:   map[string]string{"conv1": "node-c"},
+		Boot:     r.boot, Epoch: 1,
+	}
+	send := func(conv string) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("X-Opencode-Session", "s1")
+		req.Header.Set("X-Opencode-Session-Id", conv)
+		r.Forward(httptest.NewRecorder(), req, []byte(`{}`), "hub-a")
+	}
+	send("conv2")
+	send("conv1")
+	if len(headers) != 2 {
+		t.Fatalf("headers captured = %d; want 2", len(headers))
+	}
+	if headers[0].Get(edge.HeaderNewConversation) != "1" {
+		t.Fatal("a new conversation did not set the new-conversation marker")
+	}
+	if headers[1].Get(edge.HeaderNewConversation) != "" {
+		t.Fatal("an existing conversation set the new-conversation marker")
+	}
+	if headers[1].Get(edge.HeaderServedBy) != "node-c" {
+		t.Fatalf("existing conversation hint = %q; want node-c", headers[1].Get(edge.HeaderServedBy))
+	}
+}
+
+// C2: a session-level Home from an earlier move must not make a new
+// conversation under the same affinity look moved.
+func TestNewConversationOmitsSessionHome(t *testing.T) {
+	var calls int32
+	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+	link := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
+	router := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	router.SessionHeader = "X-Opencode-Session"
+	router.sessions["s1"] = &sessionRecord{
+		OwnerHub:   "hub-b",
+		HomeHub:    "hub-a",
+		ServingKey: "node-c",
+		Served:     map[string]string{"conv1": "node-c"},
+		Moved:      map[string]bool{"conv1": true},
+		Boot:       router.boot,
+		Epoch:      2,
+	}
+	sess, err := router.JoinLink(context.Background(), link, HelloInfo{
+		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	laptopEdge := newEdge(t, "laptop", laptopUp.srv.URL)
+	laptopEdge.SetForwarder(router)
+	send := func(conv, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", "s1")
+		req.Header.Set("X-Opencode-Session-Id", conv)
+		laptopEdge.ServeHTTP(rec, req)
+		return rec
+	}
+
+	conv2 := `{"model":"m","messages":[{"role":"user","content":"sub-1"},{"role":"user","content":"sub-2"},{"role":"user","content":"sub-3"}]}`
+	if rec := send("conv2", conv2); rec.Code != http.StatusOK {
+		t.Fatalf("new conversation status = %d; want 200 raw first placement", rec.Code)
+	}
+	if got := string(<-b.up.bodies); got != conv2 {
+		t.Fatalf("new conversation body = %q; want the raw first placement", got)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor called %d times for a new conversation", got)
+	}
+
+	conv1 := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"a"},{"role":"user","content":"b"},{"role":"user","content":"c"},` +
+		`{"role":"user","content":"d"},{"role":"user","content":"e"},{"role":"user","content":"f"},` +
+		`{"role":"user","content":"g"},{"role":"user","content":"tail"}]}`
+	if rec := send("conv1", conv1); rec.Code != http.StatusOK {
+		t.Fatalf("moved conversation status = %d; want 200 summary", rec.Code)
+	}
+	if got := string(<-b.up.bodies); strings.Contains(got, "PREFIX") || !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("moved conversation body = %q; want a summary", got)
+	}
+	if got := atomic.LoadInt32(&calls); got < 1 {
+		t.Fatalf("compactor calls = %d; want at least the moved conversation", got)
+	}
+}
+
+// A4-C5: a hub pool-full 429 passes through the node unchanged.
+func TestPoolFull429PassesThrough(t *testing.T) {
+	var bCalls int
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header: http.Header{
+				"Content-Type":      []string{"text/plain"},
+				edge.HeaderPoolFull: []string{"1"},
+			},
+			Body: io.NopCloser(strings.NewReader("every node is out of headroom")),
+		}, nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		bCalls++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	owner, _, _ := r.Target("s1", "s1", 100)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	rec := httptest.NewRecorder()
+	r.Forward(rec, req, []byte(`{}`), owner)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d; want the pool-full 429", rec.Code)
+	}
+	if bCalls != 0 {
+		t.Fatalf("the other hub was called %d times for a pool-full 429", bCalls)
+	}
+	if rec.Header().Get(edge.HeaderPoolFull) != "" {
+		t.Fatal("the pool-full marker reached the client")
+	}
+	if !strings.Contains(rec.Body.String(), "out of headroom") {
+		t.Fatalf("body = %q; want the hub's pool-full text", rec.Body.String())
+	}
+}
+
+// A4-C5 hub side: the pool-full response carries the internal marker.
+func TestHubPoolFullMarksResponse(t *testing.T) {
+	b := newHubRig(t, "hub-b", 0.99, 0.01, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, nil)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d; want 429", resp.StatusCode)
+	}
+	if resp.Header.Get(edge.HeaderPoolFull) != "1" {
+		t.Fatal("the hub did not mark its pool-full 429")
+	}
+}
+
+// A4-N1: 256+ conversations stay bounded and a served conversation remains
+// marked after markAccountChange.
+func TestMovedSentCapsKeepServedMarked(t *testing.T) {
+	rec := &sessionRecord{Served: map[string]string{}, Sent: map[string]bool{}}
+	for i := 0; i < stateCap+50; i++ {
+		rec.markSent(fmt.Sprintf("sent-%d", i))
+	}
+	for i := 0; i < 64; i++ {
+		rec.Served[fmt.Sprintf("served-%d", i)] = "hub-a"
+	}
+	rec.markAccountChange("current", "hub-a")
+	if len(rec.Moved) > stateCap || len(rec.MovedOrder) > stateCap {
+		t.Fatalf("Moved=%d MovedOrder=%d; want <= %d", len(rec.Moved), len(rec.MovedOrder), stateCap)
+	}
+	for i := 0; i < 64; i++ {
+		if !rec.moved(fmt.Sprintf("served-%d", i)) {
+			t.Fatalf("served conversation %d was evicted from Moved", i)
+		}
+	}
+	if len(rec.Sent) > stateCap || len(rec.SentOrder) > stateCap {
+		t.Fatalf("Sent=%d SentOrder=%d; want <= %d", len(rec.Sent), len(rec.SentOrder), stateCap)
+	}
+}
+
+// B4-C1: a wrong-owner 409 or draining 503 retry is a proven first placement
+// even though the request was written; a short prompt must stay 200 raw.
+func TestProvenFirstRejectionsStayFirstPlacement(t *testing.T) {
+	t.Run("409", func(t *testing.T) {
+		runProvenFirstShort(t, http.StatusConflict, nil)
+	})
+	t.Run("draining503", func(t *testing.T) {
+		runProvenFirstShort(t, http.StatusServiceUnavailable, http.Header{"Retry-After": []string{"30"}})
+	})
+}
+
+func runProvenFirstShort(t *testing.T, status int, header http.Header) {
+	t.Helper()
+	var calls int32
+	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		markWrote(req)
+		h := http.Header{}
+		for k, v := range header {
+			h[k] = append([]string(nil), v...)
+		}
+		h.Set(edge.HeaderNotServed, "1")
+		return &http.Response{
+			StatusCode: status,
+			Header:     h,
+			Body:       io.NopCloser(strings.NewReader("rejected")),
+		}, nil
+	})}
+	linkB := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
+	router := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	router.SessionHeader = "X-Opencode-Session"
+	router.Rnd = func() float64 { return 0 }
+	sess, err := router.JoinLink(context.Background(), linkB, HelloInfo{
+		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	laptopEdge := newEdge(t, "laptop", laptopUp.srv.URL)
+	laptopEdge.SetForwarder(router)
+
+	body := `{"model":"m","messages":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "s1")
+	laptopEdge.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200 first placement, not 503", rec.Code)
+	}
+	if got := string(<-b.up.bodies); got != body {
+		t.Fatalf("hub body = %q; want the raw first placement", got)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor called %d times; want 0", got)
+	}
+}
+
+// B4-C1: a not-served refusal that was written must not be recorded as Sent.
+func TestNotServedMarkerDoesNotSetSent(t *testing.T) {
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		markWrote(req)
+		return &http.Response{
+			StatusCode: http.StatusConflict,
+			Header:     http.Header{edge.HeaderNotServed: []string{"1"}},
+			Body:       io.NopCloser(strings.NewReader("wrong owner")),
+		}, nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	owner, _, _ := r.Target("s1", "s1", 100)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	rec := httptest.NewRecorder()
+	r.Forward(rec, req, []byte(`{}`), owner)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200 on the retry", rec.Code)
+	}
+	recSnapshot, _ := r.snapshot("s1")
+	if recSnapshot.Sent["s1"] {
+		t.Fatal("a not-served refusal marked the conversation sent")
+	}
+	if recSnapshot.moved("s1") {
+		t.Fatal("a not-served refusal marked the conversation moved")
 	}
 }
 

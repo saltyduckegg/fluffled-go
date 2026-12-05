@@ -659,6 +659,13 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	_ = json.NewEncoder(w).Encode(map[string]string{"id": h.SelfID()})
 }
 
+// poolFull marks the hub's own out-of-headroom 429 so a node passes it through
+// instead of retrying it as a moved account failure.
+func poolFull(w http.ResponseWriter) {
+	w.Header().Set(edge.HeaderPoolFull, "1")
+	http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
+}
+
 // route sends a relayed request to the node or hub that should serve it.
 func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session) {
 	body, err := io.ReadAll(r.Body)
@@ -685,6 +692,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// hub owns a session.
 	if owner := r.Header.Get(edge.HeaderOwner); owner != "" && owner != h.SelfID() {
 		log.Printf("hub: wrong owner %q for session %s (this is %s)", owner, short(session), h.SelfID())
+		w.Header().Set(edge.HeaderNotServed, "1")
 		http.Error(w, "session is owned by another hub", http.StatusConflict)
 		return
 	}
@@ -692,6 +700,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// A node must not forge the hop marker; only a hub peer sets it and that
 	// path is serveDirect.
 	r.Header.Del(edge.HeaderHop)
+	newConversation := r.Header.Get(edge.HeaderNewConversation) == "1"
+	r.Header.Del(edge.HeaderNewConversation)
 	epochOK, malformed := h.acceptEpoch(session, r.Header.Get(edge.HeaderEpoch))
 	if malformed {
 		http.Error(w, "malformed epoch", http.StatusBadRequest)
@@ -721,6 +731,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	h.mu.Unlock()
 	if h.Draining() && !knownSession && hint == "" && !moved {
 		w.Header().Set("Retry-After", "30")
+		w.Header().Set(edge.HeaderNotServed, "1")
 		http.Error(w, "hub is draining", http.StatusServiceUnavailable)
 		return
 	}
@@ -774,12 +785,12 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		target, ok := h.targetFor(r.Context(), session)
 		if !ok || target == source {
 			if !ok {
-				http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
+				poolFull(w)
 				return
 			}
 			target, ok = h.bestNodeExcept(r.Context(), source)
 			if !ok {
-				http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
+				poolFull(w)
 				return
 			}
 			h.remember(session, target)
@@ -787,13 +798,15 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// The hub already placed this session, but the node sent no serving
 		// hint. Re-placing it on a different account is a move: summarize (or
 		// refuse) before another account sees the raw prefix.
-		h.serveTarget(w, r, session, conversation, body, target, moved || target != prev, false)
+		// A new conversation under a known affinity is still a first placement:
+		// only the session-level target change is not enough to call it moved.
+		h.serveTarget(w, r, session, conversation, body, target, moved || (target != prev && !newConversation), newConversation && !moved)
 		return
 	}
 
 	target, ok := h.bestNodeExcept(r.Context(), source)
 	if !ok {
-		http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
+		poolFull(w)
 		return
 	}
 	h.serveTarget(w, r, session, conversation, body, target, moved, true)
@@ -805,7 +818,7 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 	h.markMoved(session, conversation)
 	target, ok := h.bestNodeExcept(r.Context(), source)
 	if !ok {
-		http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
+		poolFull(w)
 		return
 	}
 	h.serveTarget(w, r, session, conversation, body, target, true, false)

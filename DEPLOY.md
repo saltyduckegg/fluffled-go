@@ -416,7 +416,9 @@ session, transport is the path the request takes to reach it.
   (`Hop >= 2` is refused). `X-Fluffle-Moved` marks a quota move so the hub
   summarizes it. `X-Fluffle-Want-Served-By` asks a relay to report the serving
   node/hub, and `X-Fluffle-Served-By` carries its answer back to the entry node,
-  which logs it and strips it before the response reaches the client.
+  which logs it and strips it before the response reaches the client. A hub's
+  own pool-full `429` carries `X-Fluffle-Pool-Full` and is passed through, not
+  retried as a moved account.
 
 A session that has moved stays where it moved to; only the node serving it can
 move it again, using the same rules.
@@ -454,7 +456,9 @@ first placement and a hub-peer egress are never summarized.
   not come back even after the cache evicts it. Move state is per conversation:
   a new subagent conversation under the same affinity is a first placement and
   is not summarized. A legacy node, or a client without a conversation id, falls
-  back to the session id and therefore behaves session-level.
+  back to the session id and therefore behaves session-level. Per-conversation
+  hint/move bookkeeping is bounded (64 serving hints and 256 moved/sent entries
+  per session).
 - `cache_size` bounds that cache. When it is full the least recently used
   conversation is dropped, so memory does not grow with the number of
   conversations.
