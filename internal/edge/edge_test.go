@@ -11,12 +11,14 @@ import (
 	"testing"
 
 	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
 type recordingFwd struct {
 	moved        bool
+	blocked      bool
 	peer         string
 	failoverTo   string
 	called       bool
@@ -28,12 +30,12 @@ type recordingFwd struct {
 	conversation string
 }
 
-func (f *recordingFwd) Target(affinity, conversation string, tokens int) (string, bool) {
+func (f *recordingFwd) Target(affinity, conversation string, tokens int) (string, bool, bool) {
 	f.affinity = affinity
 	f.conversation = conversation
-	return f.peer, f.moved
+	return f.peer, f.moved, f.blocked
 }
-func (f *recordingFwd) Failover(context.Context, string) string {
+func (f *recordingFwd) Failover(context.Context, string, string) string {
 	f.failover = true
 	return f.failoverTo
 }
@@ -128,6 +130,7 @@ func TestServedByHeaderIsSetAndTheMarkerIsStripped(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req = req.WithContext(tunnel.WithRelayed(req.Context()))
 	req.Header.Set(HeaderWantServedBy, "1")
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
@@ -137,6 +140,177 @@ func TestServedByHeaderIsSetAndTheMarkerIsStripped(t *testing.T) {
 	}
 	if sawWant != "" {
 		t.Fatalf("upstream saw the internal marker %q", sawWant)
+	}
+}
+
+// A client cannot forge the routing markers: they are stripped before the
+// request is forwarded upstream.
+func TestForgedInternalHeadersAreStripped(t *testing.T) {
+	var got http.Header
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		ID:    "node-c",
+		KeyID: "node-c",
+		Provider: config.Provider{
+			BaseURL:       up.URL,
+			SessionHeader: "X-Opencode-Session",
+		},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	for _, h := range []string{HeaderOwner, HeaderEpoch, HeaderHome, HeaderHop, HeaderFrom, HeaderServedBy} {
+		req.Header.Set(h, "forged")
+	}
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	for _, h := range []string{HeaderOwner, HeaderEpoch, HeaderHome, HeaderHop, HeaderFrom, HeaderServedBy} {
+		if v := got.Get(h); v != "" {
+			t.Fatalf("upstream saw forged %s = %q", h, v)
+		}
+	}
+}
+
+func TestBlockedTargetReturns503(t *testing.T) {
+	fwd := &recordingFwd{blocked: true}
+	e, err := New(&config.Config{
+		ID:          "n",
+		KeyID:       "n",
+		Provider:    config.Provider{BaseURL: "http://127.0.0.1:1", SessionHeader: "X-Session-Id"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Fwd = fwd
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Session-Id", "s1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 when the session is blocked", rec.Code)
+	}
+	if fwd.called {
+		t.Fatal("a blocked session was forwarded")
+	}
+}
+
+// A client-supplied legacy relay marker must not bypass routing; forged
+// internal headers are stripped on the local path.
+func TestClientLegacyForwardedDoesNotBypassRouting(t *testing.T) {
+	fwd := &recordingFwd{peer: "hub"}
+	e, err := New(&config.Config{
+		ID:          "n",
+		KeyID:       "n",
+		Provider:    config.Provider{BaseURL: "http://127.0.0.1:1", SessionHeader: "X-Session-Id"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Fwd = fwd
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Session-Id", "s1")
+	req.Header.Set(LegacyHeaderForwarded, "1")
+	req.Header.Set(HeaderOwner, "forged")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if !fwd.called {
+		t.Fatal("a client-sent X-Trinity-Forwarded bypassed the router")
+	}
+	if fwd.affinity != "s1" {
+		t.Fatalf("router affinity = %q; want s1", fwd.affinity)
+	}
+}
+
+// A client-supplied Want-Served-By is not honoured on the local edge.
+func TestClientWantServedByIsStripped(t *testing.T) {
+	var sawWant string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawWant = r.Header.Get(HeaderWantServedBy)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		ID:          "node-c",
+		KeyID:       "node-c",
+		Provider:    config.Provider{BaseURL: up.URL, SessionHeader: "X-Opencode-Session"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set(HeaderWantServedBy, "1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(HeaderServedBy); got != "" {
+		t.Fatalf("local response carried Served-By=%q", got)
+	}
+	if sawWant != "" {
+		t.Fatalf("upstream saw the internal marker %q", sawWant)
+	}
+}
+
+// An upstream response cannot spoof internal routing markers; the edge strips
+// them and sets its own Served-By when asked.
+func TestUpstreamCannotSpoofInternalResponseHeaders(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(HeaderNotServed, "1")
+		w.Header().Set(HeaderPoolFull, "1")
+		w.Header().Set(HeaderServedBy, "evil")
+		w.Header().Set("X-Trinity-Moved", "1")
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer up.Close()
+	e, err := New(&config.Config{
+		ID:          "node-c",
+		KeyID:       "node-c",
+		Provider:    config.Provider{BaseURL: up.URL, SessionHeader: "X-Opencode-Session"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req = req.WithContext(tunnel.WithRelayed(req.Context()))
+	req.Header.Set(HeaderWantServedBy, "1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d; want 409", rec.Code)
+	}
+	for _, h := range []string{HeaderNotServed, HeaderPoolFull, "X-Trinity-Moved"} {
+		if got := rec.Header().Get(h); got != "" {
+			t.Fatalf("client saw spoofed internal header %s=%q", h, got)
+		}
+	}
+	if got := rec.Header().Get(HeaderServedBy); got != "node-c" {
+		t.Fatalf("served-by = %q; want the edge's own id", got)
+	}
+	for k := range rec.Header() {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-fluffle-") && lk != strings.ToLower(HeaderServedBy) {
+			t.Fatalf("client saw internal response header %s", k)
+		}
+		if strings.HasPrefix(lk, "x-trinity-") {
+			t.Fatalf("client saw legacy internal response header %s", k)
+		}
 	}
 }
 

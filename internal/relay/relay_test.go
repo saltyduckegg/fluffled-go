@@ -29,20 +29,24 @@ type upstream struct {
 	srv     *httptest.Server
 	auth    chan string
 	headers chan http.Header
+	bodies  chan []byte
 }
 
 func newUpstream(code int) *upstream {
 	u := &upstream{
-		auth:    make(chan string, 8),
-		headers: make(chan http.Header, 8),
+		auth:    make(chan string, 16),
+		headers: make(chan http.Header, 16),
+		bodies:  make(chan []byte, 16),
 	}
 	u.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if code != http.StatusOK {
 			w.WriteHeader(code)
 			return
 		}
+		body, _ := io.ReadAll(r.Body)
 		u.auth <- r.Header.Get("Authorization")
 		u.headers <- r.Header.Clone()
+		u.bodies <- body
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: hello\n\n")
 	}))
@@ -61,6 +65,7 @@ func newEdge(t *testing.T, name, upstreamURL string) *edge.Edge {
 func newEdgeWithIdentity(t *testing.T, name, upstreamURL string, identity config.ClientIdentity) *edge.Edge {
 	t.Helper()
 	e, err := edge.New(&config.Config{
+		ID: name,
 		Provider: config.Provider{
 			BaseURL:       upstreamURL,
 			SessionHeader: "X-Opencode-Session",
@@ -87,21 +92,25 @@ func statusAt(pct, headroom float64) health.Status {
 
 func newRouter(t *testing.T, sess *tunnel.Session, local, peer health.Status) *NodeRouter {
 	t.Helper()
-	r := NewNodeRouter("node", []string{"hub"}, 0.90, health.DefaultPolicy(), sess,
+	link := &HubLink{ID: "hub", Healthy: true, Session: sess, Transport: sess.Transport()}
+	r := NewNodeRouter("node", []*HubLink{link}, 0.90, health.DefaultPolicy(),
 		func(context.Context) (health.Status, bool) { return local, true },
-		func(context.Context, string) (health.Status, bool) { return peer, true },
 	)
+	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	return r
 }
 
-// A new session goes straight to the node with the most deadline pressure.
+// A node keeps its local contract: a new session goes to its owner hub, which
+// places the request on the account with the most deadline pressure.
 func TestNewSessionGoesToTheUrgentNode(t *testing.T) {
 	up := newUpstream(http.StatusOK)
 	defer up.srv.Close()
 
 	hub := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{{ID: "node", Token: "tok"}}, 0.15,
 		hubStatus(0.20, 0.80), 0.90, nil)
+	hub.ID = "hub"
+	hub.KeyID = "hub"
 	sess := startHub(t, hub)
 	defer sess.Close()
 
@@ -148,6 +157,8 @@ func TestHubToPeerUsesPeerIdentity(t *testing.T) {
 		{ID: "node", Token: "tok"},
 		{ID: "peer", Token: "ptok"},
 	}, 0.15, hubStatus(0.99, 0.01), 0.90, nil)
+	hub.ID = "hub"
+	hub.KeyID = "hub"
 
 	nodeMux := http.NewServeMux()
 	nodeMux.Handle("/status", statusHandler(99, 0.01))
@@ -213,6 +224,8 @@ func TestEverythingFullReturns429(t *testing.T) {
 
 	hub := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{{ID: "node", Token: "tok"}}, 0.15,
 		hubStatus(0.99, 0.01), 0.90, nil)
+	hub.ID = "hub"
+	hub.KeyID = "hub"
 	sess := startHub(t, hub)
 	defer sess.Close()
 
@@ -262,8 +275,8 @@ func TestForwardedRequestNeverMovesAgain(t *testing.T) {
 
 type fakeFwd struct{ moved *bool }
 
-func (f fakeFwd) Target(string, string, int) (string, bool) { return "hub", false }
-func (f fakeFwd) Failover(context.Context, string) string {
+func (f fakeFwd) Target(string, string, int) (string, bool, bool) { return "hub", false, false }
+func (f fakeFwd) Failover(context.Context, string, string) string {
 	*f.moved = true
 	return "hub"
 }
@@ -308,7 +321,7 @@ func startHubSession(t *testing.T, hub *Hub, id, token string, handler http.Hand
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	sess, err := Join(ctx, ln.Addr().String(), tlsutil.Fingerprint(cert), id, token)
+	sess, _, err := Join(ctx, ln.Addr().String(), tlsutil.Fingerprint(cert), id, HelloInfo{ID: id, Token: token, Role: config.KindNode})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,6 +335,8 @@ func hubStatus(pct, headroom float64) func(context.Context) (health.Status, bool
 
 func TestHubPlacesNewSessionOnTheUrgentNode(t *testing.T) {
 	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
 		status:    hubStatus(0.10, 0.90),
 		targetPct: 0.90,
 		affinity:  map[string]string{},
@@ -346,6 +361,7 @@ func TestHubPlacesNewSessionOnTheUrgentNode(t *testing.T) {
 // A session that is moving away from a node must not be placed back on it.
 func TestBestNodeExceptSkipsTheMovingNode(t *testing.T) {
 	h := &Hub{
+		ID:        "hub",
 		status:    hubStatus(0.99, 0.01),
 		targetPct: 0.90,
 		affinity:  map[string]string{},
@@ -366,32 +382,26 @@ func TestBestNodeExceptSkipsTheMovingNode(t *testing.T) {
 // child prompt must not look like a compaction of the parent, while a real
 // collapse of the parent must still move the session.
 func TestSubagentDoesNotResetTheParentContext(t *testing.T) {
-	r := &NodeRouter{
-		Local:     "node",
-		Peers:     []string{"hub"},
-		TargetPct: 0.90,
-		Policy:    health.DefaultPolicy(),
-		Cache:     health.NewCache(time.Minute),
-		LocalStatus: func(context.Context) (health.Status, bool) {
-			return statusAt(0.95, 0.05), true
-		},
-		PeerStatus: func(context.Context, string) (health.Status, bool) {
-			return statusAt(0.10, 0.90), true
-		},
-		Rnd:        func() float64 { return 0 },
-		affinity:   map[string]string{"aff": "node"},
-		home:       map[string]string{"aff": "node"},
-		lastTokens: map[string]int{},
+	link := &HubLink{
+		ID:        "hub",
+		Healthy:   true,
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return statusResponse(10, 0.90), nil }),
 	}
+	r := NewNodeRouter("node", []*HubLink{link}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.95, 0.05), true },
+	)
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	r.sessions["aff"] = &sessionRecord{OwnerHub: "node", ServingKey: "node", Boot: r.boot, Epoch: 1}
 
-	if _, moved := r.Target("aff", "parent", 4000); moved {
+	if _, moved, _ := r.Target("aff", "parent", 4000); moved {
 		t.Fatal("a new conversation moved")
 	}
-	if _, moved := r.Target("aff", "child", 150); moved {
+	if _, moved, _ := r.Target("aff", "child", 150); moved {
 		t.Fatal("a subagent looked like a parent compaction")
 	}
 	// A real collapse of the parent must still move the session.
-	if _, moved := r.Target("aff", "parent", 200); !moved {
+	if _, moved, _ := r.Target("aff", "parent", 200); !moved {
 		t.Fatal("a real compaction did not move")
 	}
 
@@ -406,7 +416,25 @@ func TestSubagentDoesNotResetTheParentContext(t *testing.T) {
 	}
 }
 
-func TestHubForwardsOriginalWhenQuotaIsLow(t *testing.T) {
+func statusResponse(percent int, headroom float64) *http.Response {
+	body, _ := json.Marshal(map[string]any{
+		"ok":       true,
+		"headroom": headroom,
+		"windows": map[string]any{
+			"monthly": map[string]any{
+				"percent":  percent,
+				"resetsAt": time.Now().Add(time.Hour),
+			},
+		},
+	})
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(body)),
+	}
+}
+
+func TestHubRefusesMovedWhenQuotaIsLow(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":10}]}`)
 	}))
@@ -421,18 +449,15 @@ func TestHubForwardsOriginalWhenQuotaIsLow(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(in)))
 
 	out, ok := h.prepare(rec, req, "conv", in, true)
-	if !ok {
-		t.Fatalf("prepare refused the request: %d %s", rec.Code, rec.Body.String())
+	if ok {
+		t.Fatalf("prepare forwarded the original: %s", out)
 	}
-	if string(out) != string(in) {
-		t.Fatalf("low quota rewrote the body: %s", out)
-	}
-	if rec.Code != http.StatusOK {
-		t.Fatalf("wrote status %d, want 200", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("wrote status %d, want 503", rec.Code)
 	}
 }
 
-func TestHubForwardsOriginalWhenSummaryFails(t *testing.T) {
+func TestHubRefusesMovedWhenSummaryFails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token_plan/remains" {
 			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
@@ -451,55 +476,25 @@ func TestHubForwardsOriginalWhenSummaryFails(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(in)))
 
 	out, ok := h.prepare(rec, req, "conv", in, true)
-	if !ok {
-		t.Fatalf("prepare refused the request: %d %s", rec.Code, rec.Body.String())
+	if ok {
+		t.Fatalf("prepare forwarded the original: %s", out)
 	}
-	if string(out) != string(in) {
-		t.Fatalf("a failed summary rewrote the body: %s", out)
-	}
-	if rec.Code != http.StatusOK {
-		t.Fatalf("wrote status %d, want 200", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("wrote status %d, want 503", rec.Code)
 	}
 }
 
-// A node compares itself with the hub's whole pool, so the log names the
-// account that will really serve it instead of the hub gateway.
-func TestPoolPicksTheNodeThatWillServe(t *testing.T) {
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(old)
+func TestHubRefusesMovedWhenNoCompactor(t *testing.T) {
+	h := &Hub{}
+	in := []byte(`{"model":"m","messages":[{"role":"user","content":"a"}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(in)))
 
-	r := NewNodeRouter("laptop", []string{"hub"}, 0.90, health.DefaultPolicy(), nil,
-		func(context.Context) (health.Status, bool) { return statusAt(0.80, 0.04), true },
-		func(context.Context, string) (health.Status, bool) {
-			t.Fatal("the legacy peer status must not be read when the pool answers")
-			return health.Status{}, false
-		},
-	)
-	r.PoolStatus = func(context.Context) ([]PoolNode, bool) {
-		return []PoolNode{
-			{ID: "hub", Status: statusAt(0.02, 0.95)},
-			{ID: "node-c", Status: statusAt(0.00, 0.90)},
-		}, true
+	if _, ok := h.prepare(rec, req, "conv", in, true); ok {
+		t.Fatal("prepare forwarded a moved request with no compactor")
 	}
-
-	peer, moved := r.Target("s1", "s1", 100)
-	if peer != "hub" || moved {
-		t.Fatalf("Target = %q, %v; want the hub gateway", peer, moved)
-	}
-	r.mu.Lock()
-	got := r.affinity["s1"]
-	r.mu.Unlock()
-	if got != "hub" {
-		t.Fatalf("affinity = %q; want the hub gateway", got)
-	}
-	logged := buf.String()
-	if !strings.Contains(logged, "pool node-c") {
-		t.Fatalf("log does not show the pool: %q", logged)
-	}
-	if !strings.Contains(logged, "starts on hub -> node-c") {
-		t.Fatalf("log does not name the serving node: %q", logged)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("wrote status %d, want 503", rec.Code)
 	}
 }
 
@@ -511,10 +506,10 @@ func TestForwardLogsTheServingNode(t *testing.T) {
 	log.SetOutput(&buf)
 	defer log.SetOutput(old)
 
-	r := &NodeRouter{
-		Local: "laptop",
-		Peers: []string{"hub"},
-		tr: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	link := &HubLink{
+		ID:      "hub-a",
+		Healthy: true,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if got := req.Header.Get(edge.HeaderWantServedBy); got != "1" {
 				t.Fatalf("want marker = %q; want 1", got)
 			}
@@ -525,10 +520,14 @@ func TestForwardLogsTheServingNode(t *testing.T) {
 			}, nil
 		}),
 	}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(), nil)
+	r.SessionHeader = "X-Opencode-Session"
+	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1}
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-	if !r.Forward(rec, req, []byte(`{}`), "hub") {
+	req.Header.Set("X-Opencode-Session", "s1")
+	if !r.Forward(rec, req, []byte(`{}`), "hub-a") {
 		t.Fatal("Forward did not handle the request")
 	}
 	if rec.Code != http.StatusOK {
@@ -537,7 +536,7 @@ func TestForwardLogsTheServingNode(t *testing.T) {
 	if got := rec.Header().Get(edge.HeaderServedBy); got != "" {
 		t.Fatalf("client saw the internal marker %q", got)
 	}
-	if !strings.Contains(buf.String(), "router: laptop -> hub -> node-c answered 200") {
+	if !strings.Contains(buf.String(), "router: laptop -> hub-a -> node-c answered 200") {
 		t.Fatalf("log = %q; want the serving node", buf.String())
 	}
 }
@@ -546,10 +545,12 @@ func TestForwardLogsTheServingNode(t *testing.T) {
 // instead of routing the probe upstream, and the plain path still works.
 func TestStatusHandlerAnswersPoolAndFallsBack(t *testing.T) {
 	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
 		status:    hubStatus(0.02, 0.95),
 		targetPct: 0.90,
 		cached: map[string]statusEntry{
-			"node-c": {s: statusAt(0.10, 0.90), at: time.Now()},
+			"node-c": {s: statusAt(0.10, 0.90), key: "node-c", role: "node", at: time.Now()},
 		},
 		priority: []string{"laptop", "node-c"},
 	}
@@ -578,11 +579,13 @@ func TestStatusHandlerAnswersPoolAndFallsBack(t *testing.T) {
 // that is asking: that node already knows its own status.
 func TestHubPoolExcludesTheAskingNode(t *testing.T) {
 	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
 		status:    hubStatus(0.02, 0.95),
 		targetPct: 0.90,
 		cached: map[string]statusEntry{
-			"laptop": {s: statusAt(0.80, 0.04), at: time.Now()},
-			"node-c": {s: statusAt(0.10, 0.90), at: time.Now()},
+			"laptop": {s: statusAt(0.80, 0.04), key: "laptop", role: "node", at: time.Now()},
+			"node-c": {s: statusAt(0.10, 0.90), key: "node-c", role: "node", at: time.Now()},
 		},
 		priority: []string{"laptop", "node-c"},
 	}
@@ -621,6 +624,7 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestHubKeepsSessionLocalWhenItIsTheUrgentOne(t *testing.T) {
 	h := &Hub{
+		ID:        "hub",
 		status:    hubStatus(0.05, 0.90),
 		targetPct: 0.90,
 		affinity:  map[string]string{},

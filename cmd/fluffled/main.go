@@ -2,18 +2,17 @@
 //
 // As a node it serves the local OpenAI-compatible client, forwards to the
 // configured upstream with its own key, and moves sessions when the numbers
-// favour it. As a hub it also accepts other nodes and routes their requests.
+// favour it. As a hub it also accepts other nodes and peer hubs and routes
+// their requests.
 package main
 
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"flag"
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/compact"
@@ -52,7 +51,14 @@ func main() {
 
 	store := &status.Store{}
 	e.OnReport = store.AddReport
-	statusHandler := status.Handler(cfg.KeyID, store)
+	var hubRef *relay.Hub
+	statusHandler := status.HandlerWithOptions(status.Options{
+		ID:   cfg.ID,
+		Role: cfg.Role,
+		Draining: func() bool {
+			return hubRef != nil && hubRef.Draining()
+		},
+	}, cfg.KeyID, store)
 	var uc *usage.Client
 	if endpoint := cfg.Provider.UsageEndpoint(); endpoint != "" {
 		uc = usage.New(endpoint, cfg.Provider.AuthHeader, cfg.Provider.AuthValue(key), cfg.Provider.ExtraHeaders)
@@ -95,144 +101,86 @@ func main() {
 	mux.Handle("/", e)
 
 	if cfg.Role == "hub" {
-		runHub(cfg, e, localStatus, mux, statusHandler)
+		runHub(cfg, e, localStatus, mux, statusHandler, func(h *relay.Hub) { hubRef = h })
 		return
 	}
 
-	if cfg.Hub != nil {
-		go joinHub(cfg, e, mux, localStatus)
-	}
+	startNode(cfg, e, mux, localStatus)
 
 	log.Printf("node %s listening %s -> %s (%s%s)", cfg.ID, cfg.Listen, cfg.Provider.Name, cfg.Provider.BaseURL, cfg.Provider.PathPrefix)
 	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
 }
 
-// joinHub keeps the tunnel up. A hub restart or a dropped link ends Serve, so
-// the node rejoins with a backoff instead of silently serving locally forever.
-// While the tunnel is down it clears the router, which makes requests use this
-// node's own key rather than fail.
-func joinHub(cfg *config.Config, e *edge.Edge, handler http.Handler, localStatus func(context.Context) (health.Status, bool)) {
+// startNode keeps one tunnel per configured hub. A hub restart or a dropped
+// link ends Serve, so that link rejoins with a backoff while the others keep
+// working. With no hub reachable the router serves sessions with this node's
+// own key instead of failing.
+func startNode(cfg *config.Config, e *edge.Edge, handler http.Handler, localStatus func(context.Context) (health.Status, bool)) {
+	hubs := cfg.HubList()
+	if len(hubs) == 0 {
+		return
+	}
+	links := make([]*relay.HubLink, 0, len(hubs))
+	for _, h := range hubs {
+		links = append(links, &relay.HubLink{
+			ID:          h.ID,
+			Addr:        h.Addr,
+			Token:       h.Token,
+			Fingerprint: h.Fingerprint,
+			ClientCert:  h.ClientCert,
+			ClientKey:   h.ClientKey,
+		})
+	}
+	router := relay.NewNodeRouter(cfg.ID, links, cfg.Target, cfg.Policy(), localStatus)
+	router.SessionHeader = cfg.Provider.SessionHeader
+	e.SetForwarder(router)
+
+	info := relay.HelloInfo{
+		ID:        cfg.ID,
+		Role:      config.KindNode,
+		KeyID:     cfg.KeyID,
+		ClusterID: cfg.ClusterID,
+		SaltFP:    relay.SaltFingerprint(cfg.SessionSalt),
+	}
+	for _, l := range links {
+		go joinHubLoop(context.Background(), router, info, l, handler)
+	}
+}
+
+// joinHubLoop keeps one hub tunnel up and marks the link unhealthy while it is
+// down, so new sessions pick another hub.
+func joinHubLoop(ctx context.Context, router *relay.NodeRouter, base relay.HelloInfo, l *relay.HubLink, handler http.Handler) {
 	backoff := time.Second
 	for {
-		sess, err := relay.Join(context.Background(), cfg.Hub.Addr, cfg.Hub.Fingerprint, cfg.ID, cfg.Hub.Token)
+		sess, err := router.JoinLink(ctx, l, base)
 		if err != nil {
-			log.Printf("join hub: %v (retry in %s)", err, backoff)
+			log.Printf("join hub %q: %v (retry in %s)", l.ID, err, backoff)
 			time.Sleep(backoff)
 			backoff = min(backoff*2, 30*time.Second)
 			continue
 		}
 		backoff = time.Second
+		router.SetLink(l.ID, sess, true)
+		log.Printf("joined hub %q at %s (target %.0f%%)", l.ID, l.Addr, router.TargetPct*100)
 
-		router := relay.NewNodeRouter(
-			cfg.ID, []string{"hub"}, cfg.Target, cfg.Policy(), sess,
-			localStatus, peerStatus(sess.Transport()),
-		)
-		router.PoolStatus = poolStatus(cfg.ID, sess.Transport())
-		e.SetForwarder(router)
-		log.Printf("joined hub %s (target %.0f%%)", cfg.Hub.Addr, cfg.Target*100)
+		linkCtx, cancelLink := context.WithCancel(ctx)
+		go router.PollLink(linkCtx, l.ID, 10*time.Second, 5*time.Second, 5*time.Second)
 
 		// Serve the whole mux, so the hub can also read this node's /status
 		// and place new sessions by pace instead of guessing.
 		_ = sess.Serve(handler)
+		cancelLink()
 
-		e.SetForwarder(nil)
-		log.Printf("hub connection closed; rejoining")
+		router.SetLink(l.ID, nil, false)
+		log.Printf("hub %q connection closed; rejoining", l.ID)
 		time.Sleep(time.Second)
 	}
 }
 
-// peerStatus reads a node's status over the tunnel.
-func peerStatus(tr *http.Transport) func(context.Context, string) (health.Status, bool) {
-	return func(ctx context.Context, id string) (health.Status, bool) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+id+"/status", nil)
-		if err != nil {
-			return health.Status{}, false
-		}
-		resp, err := tr.RoundTrip(req)
-		if err != nil {
-			log.Printf("peer status %s: %v", id, err)
-			return health.Status{}, false
-		}
-		defer resp.Body.Close()
+// pollDraining is now NodeRouter.PollLink: it bounds each probe so a hung hub
+// is marked unhealthy instead of staying a new-session candidate.
 
-		var v struct {
-			OK       bool    `json:"ok"`
-			Headroom float64 `json:"headroom"`
-			Windows  struct {
-				Monthly struct {
-					Percent  int       `json:"percent"`
-					ResetsAt time.Time `json:"resetsAt"`
-				} `json:"monthly"`
-			} `json:"windows"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
-			log.Printf("peer status %s: decode: %v", id, err)
-			return health.Status{}, false
-		}
-		if !v.OK {
-			return health.Status{}, false
-		}
-		return health.Status{
-			MonthlyPct: float64(v.Windows.Monthly.Percent) / 100,
-			ResetAt:    v.Windows.Monthly.ResetsAt,
-			Headroom:   v.Headroom,
-		}, true
-	}
-}
-
-// poolStatus reads the hub's whole placement pool over the tunnel, so a node
-// compares itself against every account that may serve it. It asks on /status,
-// which an old hub already answers: the old hub returns its normal status, the
-// parser sees no pool, and the router falls back to the gateway alone.
-func poolStatus(source string, tr *http.Transport) func(context.Context) ([]relay.PoolNode, bool) {
-	return func(ctx context.Context) ([]relay.PoolNode, bool) {
-		u := "http://hub/status?pool=1&source=" + url.QueryEscape(source)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return nil, false
-		}
-		resp, err := tr.RoundTrip(req)
-		if err != nil {
-			log.Printf("pool status: %v", err)
-			return nil, false
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return nil, false
-		}
-
-		var v struct {
-			OK    bool `json:"ok"`
-			Nodes []struct {
-				ID         string    `json:"id"`
-				MonthlyPct int       `json:"monthlyPct"`
-				ResetsAt   time.Time `json:"resetsAt"`
-				Headroom   float64   `json:"headroom"`
-			} `json:"nodes"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
-			log.Printf("pool status: decode: %v", err)
-			return nil, false
-		}
-		if !v.OK || len(v.Nodes) == 0 {
-			return nil, false
-		}
-		out := make([]relay.PoolNode, 0, len(v.Nodes))
-		for _, n := range v.Nodes {
-			out = append(out, relay.PoolNode{
-				ID: n.ID,
-				Status: health.Status{
-					MonthlyPct: float64(n.MonthlyPct) / 100,
-					ResetAt:    n.ResetsAt,
-					Headroom:   n.Headroom,
-				},
-			})
-		}
-		return out, true
-	}
-}
-
-func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) (health.Status, bool), mux *http.ServeMux, statusHandler http.Handler) {
+func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) (health.Status, bool), mux *http.ServeMux, statusHandler http.Handler, register func(*relay.Hub)) {
 	cert, err := tlsutil.LoadOrCreate(cfg.TLSCert, cfg.TLSKey)
 	if err != nil {
 		log.Fatalf("tls: %v", err)
@@ -260,20 +208,74 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	}
 
 	hub := relay.NewHub(e, cfg.Peers, cfg.SpillBelow, localStatus, cfg.Target, compactor)
+	hub.ID = cfg.ID
+	hub.KeyID = cfg.KeyID
+	hub.ClusterID = cfg.ClusterID
+	hub.SaltFP = relay.SaltFingerprint(cfg.SessionSalt)
 	hub.Status = hub.StatusHandler(statusHandler)
+	register(hub)
 
-	ln, err := tls.Listen("tcp", cfg.ForwardListen, &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+	// A loopback drain endpoint for a rolling restart. Existing sessions keep
+	// being served; only new sessions are told to use the other hub.
+	mux.HandleFunc("/admin/drain", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if cfg.AdminToken != "" && r.Header.Get("X-Admin-Token") != cfg.AdminToken {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		drain := r.URL.Query().Get("off") != "1"
+		hub.SetDraining(drain)
+		log.Printf("hub: draining=%v", drain)
+		w.WriteHeader(http.StatusNoContent)
 	})
+
+	tlsCfg, err := tlsutil.ServerConfig(cert, cfg.ClientCA)
+	if err != nil {
+		log.Fatalf("tls: %v", err)
+	}
+	ln, err := tls.Listen("tcp", cfg.ForwardListen, tlsCfg)
 	if err != nil {
 		log.Fatalf("forward listen: %v", err)
 	}
 	go acceptNodes(ln, hub)
 
+	// A hub dials the lexicographically smaller id of each pair; the larger id
+	// accepts through the forward listener.
+	for _, p := range cfg.Peers {
+		if p.EffectiveKind() != config.KindHub {
+			continue
+		}
+		if cfg.ID < p.ID {
+			go dialHubLoop(context.Background(), hub, p)
+		}
+	}
+
 	log.Printf("hub %s local %s forward %s (%d peers)", cfg.ID, cfg.Listen, cfg.ForwardListen, len(cfg.Peers))
 	log.Printf("hub certificate fingerprint: %s", tlsutil.Fingerprint(cert))
 	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+}
+
+// dialHubLoop keeps the hub-to-hub link up. The link is used in both
+// directions: this hub sends egress over it and serves the peer's egress on it.
+func dialHubLoop(ctx context.Context, hub *relay.Hub, p config.Peer) {
+	backoff := time.Second
+	for {
+		sess, err := hub.DialPeer(ctx, p)
+		if err != nil {
+			log.Printf("hub peer %q: %v (retry in %s)", p.ID, err, backoff)
+			time.Sleep(backoff)
+			backoff = min(backoff*2, 30*time.Second)
+			continue
+		}
+		backoff = time.Second
+		log.Printf("hub: peer %q connected", p.ID)
+		_ = hub.ServeSession(sess)
+		log.Printf("hub: peer %q disconnected; rejoining", p.ID)
+		time.Sleep(time.Second)
+	}
 }
 
 func acceptNodes(ln net.Listener, hub *relay.Hub) {

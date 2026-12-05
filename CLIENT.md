@@ -139,3 +139,11 @@ curl -s http://127.0.0.1:18787/v1/chat/completions \
 ## 6. 一句话给 AI
 
 > 把 `~/.config/opencode/opencode.json` 里 provider 的 `baseURL` 指向本机节点的 `/v1`，`apiKey` 随意，模型 id 用 `deepseek-v4.1-flash` 并带上 `reasoning_content` / `max_tokens` 兼容字段，然后重启客户端，用一条 chat/completions 确认 200。
+
+## Two hubs
+
+A node may be configured with `hubs: [hub-a, hub-b]`. The client still points at
+that node's local `listen`; owner selection, failover and compaction happen
+inside the node and the hubs. If the node itself is unavailable, point the
+client at another node; a client that switches nodes has no session hint, so the
+new node may treat an existing session as new.

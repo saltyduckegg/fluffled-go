@@ -1,9 +1,9 @@
 // Package relay moves requests between nodes.
 //
 // A node with no headroom asks the hub to route the request; the hub uses its
-// own key or hands it to another node. Either way the request travels at most
-// one hop, so two nodes hitting their limits at once cannot bounce a request
-// back and forth.
+// own key or hands it to another node or to a peer hub. Either way the request
+// travels at most one hop, so two nodes hitting their limits at once cannot
+// bounce a request back and forth.
 package relay
 
 import (
@@ -14,6 +14,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,22 +26,39 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
-// Hub routes requests for its nodes.
+// Hub routes requests for its nodes and for a peer hub.
 type Hub struct {
 	edge       *edge.Edge
 	spillBelow float64
 	status     func(context.Context) (health.Status, bool)
 	targetPct  float64
 
-	mu        sync.Mutex
-	tokens    map[string]string // token -> node id
-	links     map[string]*link  // node id -> session
-	bySession map[*tunnel.Session]string
-	priority  []string
-	affinity  map[string]string // session -> node id, "" is the hub
-	order     []string          // sessions in the order they were first seen
-	cached    map[string]statusEntry
-	compactor *compact.Manager
+	// ID, KeyID and ClusterID identify this hub in handshakes, owner headers
+	// and logs. ID defaults to the edge's configured id.
+	ID        string
+	KeyID     string
+	ClusterID string
+	SaltFP    string
+
+	mu         sync.Mutex
+	tokens     map[string]string // token -> node id
+	peers      map[string]config.Peer
+	links      map[string]*link // node/hub id -> session
+	bySession  map[*tunnel.Session]string
+	kinds      map[*tunnel.Session]string
+	priority   []string
+	keyIDs     map[string]string // key id -> peer id
+	saltFPs    map[string]string // session-salt fingerprint -> peer id
+	epochs     map[string]epochRecord
+	epochOrder []string          // sessions in the order their epoch record was first seen
+	affinity   map[string]string // session -> node id, "" is the hub
+	order      []string          // sessions in the order they were first seen
+	orderSet   map[string]bool   // sessions currently in order
+	moved      map[string]bool   // session -> must be summarized on every turn
+	movedOrder []string          // sessions in the order they were marked moved
+	cached     map[string]statusEntry
+	draining   bool
+	compactor  *compact.Manager
 	// Status answers a node's request for this hub's headroom.
 	Status http.Handler
 }
@@ -52,23 +71,35 @@ const (
 )
 
 type statusEntry struct {
-	s  health.Status
-	at time.Time
+	s        health.Status
+	key      string
+	role     string
+	draining bool
+	at       time.Time
+}
+
+type epochRecord struct {
+	boot  string
+	epoch uint64
 }
 
 type link struct {
 	sess *tunnel.Session
 	tr   http.RoundTripper
+	kind string
 }
 
 // poolNode is one account's status in the hub's placement pool.
 type poolNode struct {
 	ID       string    `json:"id"`
+	Key      string    `json:"key"`
+	Role     string    `json:"role"`
 	Monthly  int       `json:"monthlyPct"`
 	ResetsAt time.Time `json:"resetsAt"`
 	Headroom float64   `json:"headroom"`
 	Pace     float64   `json:"pace"`
 	Usable   bool      `json:"usable"`
+	Draining bool      `json:"draining"`
 }
 
 func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(context.Context) (health.Status, bool), targetPct float64, compactor *compact.Manager) *Hub {
@@ -78,63 +109,125 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(c
 		status:     status,
 		targetPct:  targetPct,
 		tokens:     map[string]string{},
+		peers:      map[string]config.Peer{},
 		links:      map[string]*link{},
 		bySession:  map[*tunnel.Session]string{},
+		kinds:      map[*tunnel.Session]string{},
 		affinity:   map[string]string{},
+		orderSet:   map[string]bool{},
+		moved:      map[string]bool{},
+		keyIDs:     map[string]string{},
+		saltFPs:    map[string]string{},
+		epochs:     map[string]epochRecord{},
 		cached:     map[string]statusEntry{},
 		compactor:  compactor,
 	}
 	for _, p := range peers {
 		h.tokens[p.Token] = p.ID
+		h.peers[p.ID] = p
 		h.priority = append(h.priority, p.ID)
 	}
 	return h
 }
 
-// statusOf reads a node's status, reusing a copy from the last twenty minutes.
+// SelfID is the name this hub uses in the pool, logs and headers.
+func (h *Hub) SelfID() string {
+	if h.ID != "" {
+		return h.ID
+	}
+	if h.edge != nil {
+		if id := h.edge.ID(); id != "" {
+			return id
+		}
+		if id := h.edge.KeyID(); id != "" {
+			return id
+		}
+	}
+	return "self"
+}
+
+func (h *Hub) selfKeyID() string {
+	if h.KeyID != "" {
+		return h.KeyID
+	}
+	if h.edge != nil {
+		return h.edge.KeyID()
+	}
+	return ""
+}
+
+// SetDraining marks this hub as draining. New sessions are refused with 503
+// while existing sessions and hub-peer egress continue.
+func (h *Hub) SetDraining(v bool) {
+	h.mu.Lock()
+	h.draining = v
+	h.mu.Unlock()
+}
+
+// Draining reports the current drain state.
+func (h *Hub) Draining() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.draining
+}
+
+// entryOf reads a peer's status, reusing a copy from the last twenty minutes.
 // "" means this hub.
-func (h *Hub) statusOf(ctx context.Context, id string) (health.Status, bool) {
+func (h *Hub) entryOf(ctx context.Context, id string) (statusEntry, bool) {
+	if id == "" || id == h.SelfID() {
+		s, ok := h.status(ctx)
+		if !ok {
+			return statusEntry{}, false
+		}
+		return statusEntry{s: s, key: h.selfKeyID(), role: config.KindHub, draining: h.Draining()}, true
+	}
 	h.mu.Lock()
 	e, ok := h.cached[id]
 	h.mu.Unlock()
 	if ok && time.Since(e.at) < statusTTL {
-		return e.s, true
+		return e, true
 	}
 
-	s, ok := h.fetchStatus(ctx, id)
+	e, ok = h.fetchStatus(ctx, id)
 	if !ok {
-		return health.Status{}, false
+		return statusEntry{}, false
 	}
 	h.mu.Lock()
-	h.cached[id] = statusEntry{s: s, at: time.Now()}
+	h.cached[id] = e
 	h.mu.Unlock()
-	return s, true
+	return e, true
 }
 
-func (h *Hub) fetchStatus(ctx context.Context, id string) (health.Status, bool) {
-	if id == "" {
-		return h.status(ctx)
-	}
+func (h *Hub) statusOf(ctx context.Context, id string) (health.Status, bool) {
+	e, ok := h.entryOf(ctx, id)
+	return e.s, ok
+}
+
+func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 	h.mu.Lock()
 	l := h.links[id]
 	h.mu.Unlock()
 	if l == nil {
-		return health.Status{}, false
+		return statusEntry{}, false
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+id+"/status", nil)
 	if err != nil {
-		return health.Status{}, false
+		return statusEntry{}, false
 	}
 	resp, err := l.tr.RoundTrip(req)
 	if err != nil {
 		log.Printf("hub: status %s: %v", id, err)
-		return health.Status{}, false
+		return statusEntry{}, false
 	}
 	defer resp.Body.Close()
 
 	var v struct {
+		ID       string  `json:"id"`
+		Role     string  `json:"role"`
+		Key      string  `json:"key"`
 		OK       bool    `json:"ok"`
+		Draining bool    `json:"draining"`
 		Headroom float64 `json:"headroom"`
 		Windows  struct {
 			Monthly struct {
@@ -144,15 +237,28 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (health.Status, bool) 
 		} `json:"windows"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
-		return health.Status{}, false
+		return statusEntry{}, false
 	}
 	if !v.OK {
-		return health.Status{}, false
+		return statusEntry{}, false
 	}
-	return health.Status{
-		MonthlyPct: float64(v.Windows.Monthly.Percent) / 100,
-		ResetAt:    v.Windows.Monthly.ResetsAt,
-		Headroom:   v.Headroom,
+	role := v.Role
+	if role == "" {
+		h.mu.Lock()
+		p := h.peers[id]
+		h.mu.Unlock()
+		role = p.EffectiveKind()
+	}
+	return statusEntry{
+		s: health.Status{
+			MonthlyPct: float64(v.Windows.Monthly.Percent) / 100,
+			ResetAt:    v.Windows.Monthly.ResetsAt,
+			Headroom:   v.Headroom,
+		},
+		key:      v.Key,
+		role:     role,
+		draining: v.Draining,
+		at:       time.Now(),
 	}, true
 }
 
@@ -172,21 +278,24 @@ func (h *Hub) pool(w http.ResponseWriter, r *http.Request, source string) {
 		if source != "" && id == source {
 			continue
 		}
-		s, ok := h.statusOf(r.Context(), id)
+		e, ok := h.entryOf(r.Context(), id)
 		if !ok {
 			continue
 		}
 		name := id
-		if name == "" {
-			name = "hub"
+		if id == "" {
+			name = h.SelfID()
 		}
 		nodes = append(nodes, poolNode{
 			ID:       name,
-			Monthly:  int(s.MonthlyPct * 100),
-			ResetsAt: s.ResetAt,
-			Headroom: s.Headroom,
-			Pace:     health.Pace(s, h.targetPct, now),
-			Usable:   health.Usable(s, 0.02),
+			Key:      e.key,
+			Role:     e.role,
+			Monthly:  int(e.s.MonthlyPct * 100),
+			ResetsAt: e.s.ResetAt,
+			Headroom: e.s.Headroom,
+			Pace:     health.Pace(e.s, h.targetPct, now),
+			Usable:   health.Usable(e.s, 0.02),
+			Draining: e.draining,
 		})
 	}
 
@@ -217,9 +326,9 @@ func (h *Hub) bestNode(ctx context.Context) (string, bool) {
 	return h.bestNodeExcept(ctx, "")
 }
 
-// bestNodeExcept is bestNode without skip. A session that a node is moving
-// away from must not be placed back on that node, even if its cached status
-// still looks usable.
+// bestNodeExcept is bestNode without skip. A request that arrived from a node
+// must not be placed back on that node, even if its cached status still looks
+// usable.
 func (h *Hub) bestNodeExcept(ctx context.Context, skip string) (string, bool) {
 	now := time.Now()
 	best, bestPace := "", -1.0
@@ -229,16 +338,15 @@ func (h *Hub) bestNodeExcept(ctx context.Context, skip string) (string, bool) {
 	h.mu.Unlock()
 
 	for _, id := range ids {
-		// "" is the hub itself and also means "skip nothing"; a moved session
-		// always comes from a named node, so this is unambiguous.
+		// "" is the hub itself and also means "skip nothing".
 		if skip != "" && id == skip {
 			continue
 		}
-		s, ok := h.statusOf(ctx, id)
-		if !ok || !health.Usable(s, 0.02) {
+		e, ok := h.entryOf(ctx, id)
+		if !ok || e.draining || !health.Usable(e.s, 0.02) {
 			continue
 		}
-		p := health.Pace(s, h.targetPct, now)
+		p := health.Pace(e.s, h.targetPct, now)
 		if p > bestPace {
 			best, bestPace = id, p
 		}
@@ -253,7 +361,8 @@ func (h *Hub) targetFor(ctx context.Context, session string) (string, bool) {
 	cur, known := h.affinity[session]
 	h.mu.Unlock()
 	if known {
-		if s, ok := h.statusOf(ctx, cur); ok && health.Usable(s, 0.02) {
+		// Drain only steers new sessions; an existing session stays put.
+		if e, ok := h.entryOf(ctx, cur); ok && health.Usable(e.s, 0.02) {
 			return cur, true
 		}
 	}
@@ -269,11 +378,16 @@ func (h *Hub) targetFor(ctx context.Context, session string) (string, bool) {
 func (h *Hub) remember(session, node string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, ok := h.affinity[session]; !ok {
+	if h.orderSet == nil {
+		h.orderSet = map[string]bool{}
+	}
+	if !h.orderSet[session] {
+		h.orderSet[session] = true
 		h.order = append(h.order, session)
 		if len(h.order) > affinityCap {
 			oldest := h.order[0]
 			h.order = h.order[1:]
+			delete(h.orderSet, oldest)
 			delete(h.affinity, oldest)
 		}
 	}
@@ -281,43 +395,116 @@ func (h *Hub) remember(session, node string) {
 }
 
 func (h *Hub) forget(session string) {
+	// Keep the session's place in order: a later remember is a move, not a
+	// new session, so repeated moves must not append duplicate entries.
 	h.mu.Lock()
 	delete(h.affinity, session)
 	h.mu.Unlock()
+}
+
+// movedKey names the (session, conversation) pair. A missing conversation id
+// falls back to the session, so a legacy node keeps session-level behavior.
+func movedKey(session, conversation string) string {
+	if conversation == "" {
+		return session
+	}
+	return session + "\x00" + conversation
+}
+
+// markMoved remembers that this conversation has changed accounts at least
+// once. Every later turn of that conversation is summarized again; a new
+// conversation under the same affinity is still a first placement.
+func (h *Hub) markMoved(session, conversation string) {
+	key := movedKey(session, conversation)
+	if key == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.moved == nil {
+		h.moved = map[string]bool{}
+	}
+	if h.moved[key] {
+		return
+	}
+	h.moved[key] = true
+	h.movedOrder = append(h.movedOrder, key)
+	if len(h.movedOrder) > affinityCap {
+		oldest := h.movedOrder[0]
+		h.movedOrder = h.movedOrder[1:]
+		delete(h.moved, oldest)
+	}
+}
+
+// sessionMoved reports whether a conversation has moved accounts.
+func (h *Hub) sessionMoved(session, conversation string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.moved[movedKey(session, conversation)]
 }
 
 // prepare returns the body to send to the account that will serve the request.
 // A move off another account is summarized first; a session that already has a
 // summary keeps it on later turns, while any other arrival, such as a model
 // switched by hand, keeps its full prefix.
+//
+// A moved request that cannot be summarized is refused with 503: the original
+// prefix must never reach a second account.
 func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, conversation string, body []byte, moved bool) ([]byte, bool) {
 	if h.compactor == nil {
+		if moved {
+			log.Printf("hub: moved request but no compactor configured; refusing")
+			http.Error(w, "compaction unavailable for a moved session", http.StatusServiceUnavailable)
+			return nil, false
+		}
 		return body, true
 	}
 	next, err := h.compactor.Prepare(r.Context(), conversation, body, moved)
 	switch {
 	case errors.Is(err, compact.ErrQuota):
-		// A summary is an optimization, not a gate: when the plan is low, keep
-		// the user's request moving instead of turning it into a 429.
-		log.Printf("hub: compaction skipped, token plan is low; forwarding the original")
+		if moved {
+			log.Printf("hub: compaction skipped, token plan is low; refusing a moved request")
+			http.Error(w, "compaction unavailable for a moved session", http.StatusServiceUnavailable)
+			return nil, false
+		}
 		return body, true
 	case errors.Is(err, compact.ErrBadRequest):
 		log.Printf("hub: bad request body: %v", err)
 		http.Error(w, "malformed request body", http.StatusBadRequest)
 	case err != nil:
+		if moved {
+			log.Printf("hub: compaction failed: %v; refusing a moved request", err)
+			http.Error(w, "compaction failed for a moved session", http.StatusServiceUnavailable)
+			return nil, false
+		}
 		log.Printf("hub: compaction failed: %v; forwarding the original", err)
 		return body, true
 	default:
+		if moved && bytes.Equal(next, body) {
+			// The summarizer had nothing to replace: the whole conversation
+			// is inside KeepRecent, or no cut was safe. Forwarding it would
+			// hand the original prefix to a second account.
+			log.Printf("hub: moved request could not be summarized; refusing")
+			http.Error(w, "compaction unavailable for a moved session", http.StatusServiceUnavailable)
+			return nil, false
+		}
 		return next, true
 	}
 	return nil, false
 }
 
-// ServeSession handles one node's tunnel until it closes.
+// ServeSession handles one node or peer-hub tunnel until it closes.
 func (h *Hub) ServeSession(sess *tunnel.Session) error {
 	defer func() {
 		h.mu.Lock()
+		id := h.bySession[sess]
 		delete(h.bySession, sess)
+		delete(h.kinds, sess)
+		if id != "" {
+			if l := h.links[id]; l != nil && l.sess == sess {
+				delete(h.links, id)
+			}
+		}
 		h.mu.Unlock()
 	}()
 	return sess.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -330,24 +517,48 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	case r.URL.Path == "/hello":
 		h.hello(w, r, sess)
 	case r.URL.Path == "/status" && h.Status != nil:
+		// An unauthenticated tunnel must not read the status view.
+		if h.sourceOf(sess) == "" {
+			http.Error(w, "hello first", http.StatusUnauthorized)
+			return
+		}
 		h.Status.ServeHTTP(w, r)
 	default:
-		// Everything else that arrives over a node's tunnel is a relay request.
-		// The tunnel is the authenticated source, so no source header is needed.
+		// Everything else that arrives over a tunnel is a relay request. The
+		// tunnel is the authenticated source, so no source header is needed.
+		if h.sourceOf(sess) == "" {
+			http.Error(w, "hello first", http.StatusUnauthorized)
+			return
+		}
+		if h.kindOf(sess) == config.KindHub {
+			h.serveDirect(w, r, h.sourceOf(sess))
+			return
+		}
 		h.route(w, r, sess)
 	}
 }
 
-// sourceOf returns the node id that owns a tunnel, or "" before /hello.
+// sourceOf returns the node or hub id that owns a tunnel, or "" before /hello.
 func (h *Hub) sourceOf(sess *tunnel.Session) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.bySession[sess]
 }
 
+// kindOf returns the configured peer kind that owns a tunnel.
+func (h *Hub) kindOf(sess *tunnel.Session) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.kinds[sess]
+}
+
 type hello struct {
-	ID    string `json:"id"`
-	Token string `json:"token"`
+	ID        string `json:"id"`
+	Token     string `json:"token"`
+	Role      string `json:"role,omitempty"`
+	KeyID     string `json:"key_id,omitempty"`
+	ClusterID string `json:"cluster_id,omitempty"`
+	SaltFP    string `json:"salt_fp,omitempty"`
 }
 
 func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session) {
@@ -358,27 +569,104 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 	h.mu.Lock()
 	want, known := h.tokens[msg.Token]
+	peer, configured := h.peers[msg.ID]
 	h.mu.Unlock()
 	if !known || want != msg.ID {
 		log.Printf("hub: rejected hello from %q", msg.ID)
 		http.Error(w, "unknown node or token", http.StatusUnauthorized)
 		return
 	}
+	if msg.ID == h.SelfID() {
+		http.Error(w, "cannot peer with this hub itself", http.StatusUnauthorized)
+		return
+	}
+	if configured {
+		kind := peer.EffectiveKind()
+		switch {
+		case kind == config.KindHub && msg.Role != config.KindHub:
+			log.Printf("hub: rejected hello from %q: expected role hub", msg.ID)
+			http.Error(w, "peer role does not match kind hub", http.StatusUnauthorized)
+			return
+		case kind == config.KindNode && msg.Role == config.KindHub:
+			log.Printf("hub: rejected hello from %q: unexpected role hub", msg.ID)
+			http.Error(w, "peer role does not match kind node", http.StatusUnauthorized)
+			return
+		}
+	}
+	if msg.ClusterID != "" && h.ClusterID != "" && msg.ClusterID != h.ClusterID {
+		log.Printf("hub: rejected hello from %q: cluster mismatch", msg.ID)
+		http.Error(w, "cluster mismatch", http.StatusUnauthorized)
+		return
+	}
 
 	h.mu.Lock()
-	h.links[msg.ID] = &link{sess: sess, tr: sess.Transport()}
+	if msg.KeyID != "" && msg.KeyID == h.selfKeyID() {
+		h.mu.Unlock()
+		log.Printf("hub: rejected hello from %q: key_id %q belongs to this hub", msg.ID, msg.KeyID)
+		http.Error(w, "key_id belongs to this hub", http.StatusUnauthorized)
+		return
+	}
+	if msg.SaltFP != "" && h.SaltFP != "" && msg.SaltFP == h.SaltFP {
+		h.mu.Unlock()
+		log.Printf("hub: rejected hello from %q: session salt belongs to this hub", msg.ID)
+		http.Error(w, "session salt belongs to this hub", http.StatusUnauthorized)
+		return
+	}
+	if owner, ok := h.keyIDs[msg.KeyID]; ok && msg.KeyID != "" && owner != msg.ID {
+		h.mu.Unlock()
+		log.Printf("hub: rejected hello from %q: key_id %q already used by %q", msg.ID, msg.KeyID, owner)
+		http.Error(w, "key_id already in use", http.StatusUnauthorized)
+		return
+	}
+	if owner, ok := h.saltFPs[msg.SaltFP]; ok && msg.SaltFP != "" && owner != msg.ID {
+		h.mu.Unlock()
+		log.Printf("hub: rejected hello from %q: session salt already used by %q", msg.ID, owner)
+		http.Error(w, "session salt already in use", http.StatusUnauthorized)
+		return
+	}
+	if msg.KeyID != "" {
+		h.keyIDs[msg.KeyID] = msg.ID
+	}
+	if msg.SaltFP != "" {
+		h.saltFPs[msg.SaltFP] = msg.ID
+	}
+	kind := peer.EffectiveKind()
+	if !configured {
+		kind = config.KindNode
+	}
+	var stale *tunnel.Session
+	if old := h.links[msg.ID]; old != nil && old.sess != sess {
+		delete(h.bySession, old.sess)
+		delete(h.kinds, old.sess)
+		stale = old.sess
+	}
+	h.links[msg.ID] = &link{sess: sess, tr: sess.Transport(), kind: kind}
 	h.bySession[sess] = msg.ID
+	h.kinds[sess] = kind
 	h.mu.Unlock()
+	if stale != nil {
+		log.Printf("hub: replaced stale link for %q", msg.ID)
+		_ = stale.Close()
+	}
 
-	log.Printf("hub: node %q connected", msg.ID)
+	switch kind {
+	case config.KindHub:
+		log.Printf("hub: peer %q connected", msg.ID)
+	default:
+		log.Printf("hub: node %q connected", msg.ID)
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"id": msg.ID})
+	_ = json.NewEncoder(w).Encode(map[string]string{"id": h.SelfID()})
 }
 
-// route sends a relayed request to the node that most needs the traffic. A
-// session keeps the node it was placed on while that node has room. A quota
-// move is different: the session leaves its current node, so the hub forgets
-// the old affinity and places it again without that node.
+// poolFull marks the hub's own out-of-headroom 429 so a node passes it through
+// instead of retrying it as a moved account failure.
+func poolFull(w http.ResponseWriter) {
+	w.Header().Set(edge.HeaderPoolFull, "1")
+	http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
+}
+
+// route sends a relayed request to the node or hub that should serve it.
 func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -394,44 +682,208 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// peer; the peer will present its own identity at its final egress.
 	h.edge.ApplyClientIdentity(r.Header)
 	session := r.Header.Get(h.edge.SessionHeader())
-	moved := edge.Moved(r.Header)
+	if session == "" {
+		session = conversation
+	}
 	source := h.sourceOf(sess)
 
-	var target string
-	var ok bool
-	if moved {
+	// The node names the hub it believes owns this session. A request for
+	// another owner is refused rather than served or re-routed: exactly one
+	// hub owns a session.
+	if owner := r.Header.Get(edge.HeaderOwner); owner != "" && owner != h.SelfID() {
+		log.Printf("hub: wrong owner %q for session %s (this is %s)", owner, short(session), h.SelfID())
+		w.Header().Set(edge.HeaderNotServed, "1")
+		http.Error(w, "session is owned by another hub", http.StatusConflict)
+		return
+	}
+
+	// A node must not forge the hop marker; only a hub peer sets it and that
+	// path is serveDirect.
+	r.Header.Del(edge.HeaderHop)
+	newConversation := r.Header.Get(edge.HeaderNewConversation) == "1"
+	r.Header.Del(edge.HeaderNewConversation)
+	epochOK, malformed, bootChanged := h.acceptEpoch(session, r.Header.Get(edge.HeaderEpoch))
+	if malformed {
+		http.Error(w, "malformed epoch", http.StatusBadRequest)
+		return
+	}
+	if !epochOK {
+		w.Header().Set(edge.HeaderNotServed, "1")
+		http.Error(w, "stale epoch", http.StatusConflict)
+		return
+	}
+	if bootChanged {
+		// A restarted node lost its per-conversation state. Do not trust its
+		// new-conversation marker; an existing affinity must be re-summarized.
+		newConversation = false
+		log.Printf("hub: node boot changed for session %s; ignoring new-conversation marker", short(session))
+	}
+
+	hint := r.Header.Get(edge.HeaderServedBy)
+	home := r.Header.Get(edge.HeaderHome)
+	explicitMoved := edge.Moved(r.Header)
+	if explicitMoved {
+		h.markMoved(session, conversation)
+	}
+	// Once an existing conversation has changed accounts, every later turn is
+	// summarized again. A cached summary is reused; an evicted one is rebuilt,
+	// so the new account never receives a raw prefix it has not seen. A new
+	// conversation under the same affinity is still a first placement.
+	moved := explicitMoved || h.sessionMoved(session, conversation)
+
+	// A draining hub still serves existing sessions and hub egress, but a new
+	// session is told to try the other hub.
+	h.mu.Lock()
+	_, knownSession := h.affinity[session]
+	h.mu.Unlock()
+	if h.Draining() && !knownSession && hint == "" && !moved {
+		w.Header().Set("Retry-After", "30")
+		w.Header().Set(edge.HeaderNotServed, "1")
+		http.Error(w, "hub is draining", http.StatusServiceUnavailable)
+		return
+	}
+
+	if hint != "" {
+		if hint == h.SelfID() {
+			h.remember(session, "")
+			h.serveHere(w, r, session, conversation, body, moved)
+			return
+		}
+		if e, ok := h.entryOf(r.Context(), hint); ok && hint != source {
+			var handled, sent bool
+			if e.role == config.KindHub {
+				handled, sent = h.servePeer(w, r, session, conversation, body, hint, moved, true)
+			} else {
+				handled, sent = h.servePeer(w, r, session, conversation, body, hint, moved, false)
+			}
+			if handled {
+				if sent {
+					h.remember(session, hint)
+				} else {
+					h.markMoved(session, conversation)
+					h.remember(session, "")
+				}
+				return
+			}
+			// The hinted account was there a moment ago but the link just
+			// failed. Treat it as a move: invalidate the cached status and
+			// summarize before another account sees the prefix.
+			h.mu.Lock()
+			delete(h.cached, hint)
+			h.mu.Unlock()
+		}
+		// The serving account is gone: summarize before another key sees it.
+		h.markMoved(session, conversation)
 		h.forget(session)
-		target, ok = h.bestNodeExcept(r.Context(), source)
-		if ok {
+		h.placeMoved(w, r, session, conversation, body, source)
+		return
+	}
+
+	if moved || (home != "" && home != h.SelfID()) {
+		h.forget(session)
+		h.placeMoved(w, r, session, conversation, body, source)
+		return
+	}
+
+	h.mu.Lock()
+	prev, known := h.affinity[session]
+	h.mu.Unlock()
+	if known && bootChanged {
+		moved = true
+	}
+	if known {
+		target, ok := h.targetFor(r.Context(), session)
+		if !ok || target == source {
+			if !ok {
+				poolFull(w)
+				return
+			}
+			target, ok = h.bestNodeExcept(r.Context(), source)
+			if !ok {
+				poolFull(w)
+				return
+			}
 			h.remember(session, target)
 		}
-	} else {
-		target, ok = h.targetFor(r.Context(), session)
-	}
-	if !ok {
-		http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
-		return
-	}
-	if target == "" {
-		h.serveHere(w, r, session, conversation, body)
-		return
-	}
-	if h.servePeer(w, r, session, conversation, body, target) {
+		// The hub already placed this session, but the node sent no serving
+		// hint. Re-placing it on a different account is a move: summarize (or
+		// refuse) before another account sees the raw prefix.
+		// A new conversation under a known affinity is still a first placement:
+		// only the session-level target change is not enough to call it moved.
+		h.serveTarget(w, r, session, conversation, body, target, moved || (target != prev && !newConversation), newConversation && !moved)
 		return
 	}
 
-	// The peer did not answer: forget it and fall back once.
-	h.forget(session)
-	if s, ok := h.statusOf(r.Context(), ""); ok && s.Headroom > h.spillBelow {
-		h.serveHere(w, r, session, conversation, body)
+	target, ok := h.bestNodeExcept(r.Context(), source)
+	if !ok {
+		poolFull(w)
 		return
 	}
-	http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
+	h.serveTarget(w, r, session, conversation, body, target, moved, true)
 }
 
-// serveHere sends the request upstream with this hub's own key.
-func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte) {
-	moved := edge.Moved(r.Header)
+// placeMoved places an existing session that must leave its previous account.
+// The prefix is summarized first; if that is impossible the request is refused.
+func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source string) {
+	h.markMoved(session, conversation)
+	target, ok := h.bestNodeExcept(r.Context(), source)
+	if !ok {
+		poolFull(w)
+		return
+	}
+	h.serveTarget(w, r, session, conversation, body, target, true, false)
+}
+
+// serveTarget sends to the chosen account. If that peer fails, an existing
+// session is moved (compressed) and a first placement may be served by the
+// hub's own key without compaction; neither case may forward the raw prefix to
+// a different account.
+func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool) {
+	if moved {
+		h.markMoved(session, conversation)
+	}
+	if target == "" {
+		h.remember(session, "")
+		h.serveHere(w, r, session, conversation, body, moved)
+		return
+	}
+	h.mu.Lock()
+	l := h.links[target]
+	h.mu.Unlock()
+	hubPeer := l != nil && l.kind == config.KindHub
+	handled, sent := h.servePeer(w, r, session, conversation, body, target, moved, hubPeer)
+	if handled {
+		if sent {
+			// The peer wrote a response, so it is the account that served.
+			h.remember(session, target)
+		} else {
+			// prepare refused (503); nothing was sent and no account saw the
+			// body. Do not record the peer as the serving account.
+			h.markMoved(session, conversation)
+			h.remember(session, "")
+		}
+		return
+	}
+	// The peer was in the pool a moment ago but is unreachable now. Drop its
+	// cached status so a later placement does not pick it again.
+	h.mu.Lock()
+	delete(h.cached, target)
+	h.mu.Unlock()
+
+	h.remember(session, "")
+	if first && !sent && !moved {
+		// No account has seen this conversation yet: the hub's own key is a
+		// safe first placement and needs no summary.
+		h.serveHere(w, r, session, conversation, body, false)
+		return
+	}
+	// The session already has a serving account, or the peer may have received
+	// the prefix before failing (a transport error or a 429). Serving here is a
+	// move either way: prepare must summarize it or refuse with 503.
+	h.markMoved(session, conversation)
+	h.serveHere(w, r, session, conversation, body, true)
+}
+func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool) {
 	next, ok := h.prepare(w, r, conversation, body, moved)
 	if !ok {
 		return
@@ -444,48 +896,136 @@ func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, convers
 	h.edge.ServeHTTP(w, clone)
 }
 
-// servePeer hands the request to another node. A quota move is summarized so
-// the peer never receives the original prefix; a first placement is not.
-func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string) bool {
+// serveDirect serves a request that arrived over a hub peer link with this
+// hub's own key. It never routes and never compacts: the sender is terminal.
+func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string) {
+	if from := r.Header.Get(edge.HeaderFrom); from != "" && from != source {
+		log.Printf("hub: rejected hub egress from %q claiming %q", source, from)
+		http.Error(w, "sender does not match the authenticated hub", http.StatusForbidden)
+		return
+	}
+	if hop := r.Header.Get(edge.HeaderHop); hop != "" {
+		n, err := strconv.Atoi(hop)
+		if err != nil || n < 1 {
+			http.Error(w, "bad hop", http.StatusBadRequest)
+			return
+		}
+		if n >= 2 {
+			http.Error(w, "hub hop limit reached", http.StatusLoopDetected)
+			return
+		}
+	}
+	clone := r.Clone(tunnel.WithRelayed(r.Context()))
+	clone.Header = r.Header.Clone()
+	clone.Header.Del(edge.HeaderMoved)
+	clone.Header.Del(edge.LegacyHeaderMoved)
+	h.edge.ServeHTTP(w, clone)
+}
+
+// servePeer hands the request to another node or peer hub. A moved request is
+// summarized so the peer never receives the original prefix; a first placement
+// is not. handled reports that a response was written; sent reports that the
+// request may have reached the peer (so its account may have seen the prefix).
+func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool) (handled, sent bool) {
 	h.mu.Lock()
 	l := h.links[id]
 	h.mu.Unlock()
 	if l == nil {
-		return false
+		return false, false
 	}
 	h.edge.ApplyClientIdentity(r.Header)
 
-	// Only a quota move is summarized. A new session placed on a peer for the
-	// first time keeps its full prefix; no account has seen it yet.
-	next, ok := h.prepare(w, r, conversation, body, edge.Moved(r.Header))
+	next, ok := h.prepare(w, r, conversation, body, moved)
 	if !ok {
-		return true
+		return true, false
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://"+id+r.URL.RequestURI(), bytes.NewReader(next))
 	if err != nil {
-		return false
+		return false, false
 	}
 	copyHeader(req.Header, r.Header)
 	req.Header.Del(edge.HeaderMoved)
 	req.Header.Del(edge.LegacyHeaderMoved)
-	// The new peer reads the tunnel mark; the legacy header keeps an old peer
-	// from trying to move the request again.
-	req.Header.Set(edge.LegacyHeaderForwarded, "1")
+	if hubPeer {
+		// A hub peer is terminal: it serves with its own key and never routes.
+		req.Header.Set(edge.HeaderHop, "1")
+		req.Header.Set(edge.HeaderFrom, h.SelfID())
+	} else {
+		// The new peer reads the tunnel mark; the legacy header keeps an old
+		// peer from trying to move the request again.
+		req.Header.Set(edge.LegacyHeaderForwarded, "1")
+	}
 	edge.StripHopByHop(req.Header)
 
 	resp, err := l.tr.RoundTrip(req)
 	if err != nil {
-		log.Printf("hub: node %q unreachable: %v", id, err)
-		return false
+		log.Printf("hub: %s %q unreachable: %v", l.kind, id, err)
+		return false, true
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
+		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		if edge.ShortTermLimit(peek) {
+			// A burst limiter clears by waiting; passing it through avoids
+			// duplicating the request on another account. Reassemble the full
+			// body so a body over 8 KiB is not truncated.
+			orig := resp.Body
+			resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
+			log.Printf("hub: %s %q hit a burst limit; passing it through", l.kind, id)
+			writeResponse(w, resp)
+			return true, true
+		}
 		_ = resp.Body.Close()
-		log.Printf("hub: node %q is rate limited", id)
-		return false
+		log.Printf("hub: %s %q is rate limited", l.kind, id)
+		return false, true
 	}
-	log.Printf("hub: relayed to %q -> %d", id, resp.StatusCode)
+	log.Printf("hub: relayed to %s %q -> %d", l.kind, id, resp.StatusCode)
 	writeResponse(w, resp)
-	return true
+	return true, true
+}
+
+// acceptEpoch records a node's owner-change counter. Within one boot a lower
+// counter is stale; a different boot is a restarted node and resets the record.
+// A non-empty header that does not parse is malformed.
+func (h *Hub) acceptEpoch(session, header string) (ok bool, malformed bool, bootChanged bool) {
+	if header == "" {
+		return true, false, false // legacy node
+	}
+	boot, epoch, parsed := parseEpoch(header)
+	if !parsed {
+		return false, true, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rec, known := h.epochs[session]
+	if known && rec.boot == boot && epoch < rec.epoch {
+		return false, false, false
+	}
+	bootChanged = known && rec.boot != boot
+	if !known {
+		// sessions are client-supplied, so bound the table the same way the
+		// affinity table is bounded; otherwise the map grows for the life of
+		// the process.
+		h.epochOrder = append(h.epochOrder, session)
+		if len(h.epochOrder) > affinityCap {
+			oldest := h.epochOrder[0]
+			h.epochOrder = h.epochOrder[1:]
+			delete(h.epochs, oldest)
+		}
+	}
+	h.epochs[session] = epochRecord{boot: boot, epoch: epoch}
+	return true, false, bootChanged
+}
+
+func parseEpoch(v string) (boot string, epoch uint64, ok bool) {
+	i := strings.LastIndex(v, "-")
+	if i <= 0 || i == len(v)-1 {
+		return "", 0, false
+	}
+	n, err := strconv.ParseUint(v[i+1:], 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return v[:i], n, true
 }
 
 func copyHeader(dst, src http.Header) {

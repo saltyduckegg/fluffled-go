@@ -36,8 +36,9 @@ const HeaderMoved = "X-Fluffle-Moved"
 // while older nodes are connected; remove it once every node runs this build.
 const LegacyHeaderMoved = "X-Trinity-Moved"
 
-// LegacyHeaderForwarded is the pre-rename relay marker. A new node reads it so
-// an old hub can still send traffic; the new hub writes it to an old peer.
+// LegacyHeaderForwarded is the pre-rename relay marker. A hub still writes it
+// to an old peer; a new node no longer needs to read it because every relayed
+// request already carries the tunnel mark.
 const LegacyHeaderForwarded = "X-Trinity-Forwarded"
 
 // HeaderWantServedBy asks a relay to report which node served the request.
@@ -48,6 +49,37 @@ const HeaderWantServedBy = "X-Fluffle-Want-Served-By"
 // written by the serving node, passed back through the hub, and removed before
 // the response reaches the client.
 const HeaderServedBy = "X-Fluffle-Served-By"
+
+// HeaderOwner names the hub that owns a session. A hub only serves a request
+// whose owner is itself; the peer-hub egress path is the exception.
+const HeaderOwner = "X-Fluffle-Owner"
+
+// HeaderEpoch carries "<boot>-<counter>", the owner-change counter of a
+// session. A lower counter from the same boot is stale.
+const HeaderEpoch = "X-Fluffle-Epoch"
+
+// HeaderHome names the hub the session started on, or the previous owner
+// after a failover.
+const HeaderHome = "X-Fluffle-Home"
+
+// HeaderHop counts hub-to-hub hops. A hub peer egress carries 1; 2 or more is
+// refused. A node never sets it.
+const HeaderHop = "X-Fluffle-Hop"
+
+// HeaderFrom names the hub that sent a hub-peer egress request.
+const HeaderFrom = "X-Fluffle-From"
+
+// HeaderNewConversation marks a conversation that has never been served or sent
+// under this affinity, so a session-level re-placement does not summarize it.
+const HeaderNewConversation = "X-Fluffle-New-Conversation"
+
+// HeaderPoolFull marks a hub's own "every node is out of headroom" 429. A node
+// passes it through instead of retrying it as a moved account failure.
+const HeaderPoolFull = "X-Fluffle-Pool-Full"
+
+// HeaderNotServed marks a hub refusal issued before it routed the request
+// (wrong owner or draining). The request was written but no account saw it.
+const HeaderNotServed = "X-Fluffle-Not-Served"
 
 // Moved reports whether h carries the move marker, current or legacy.
 func Moved(h http.Header) bool {
@@ -84,10 +116,13 @@ type Forwarder interface {
 	// account key that a session and its subagents share; conversation is the
 	// one conversation whose context growth is being tracked. moved reports that
 	// an existing session is being moved off the account that served it.
-	Target(affinity, conversation string, tokens int) (peer string, moved bool)
+	// blocked reports that an existing session cannot continue on any account
+	// this node can reach; the edge must refuse it rather than serve the raw
+	// prefix with the local key.
+	Target(affinity, conversation string, tokens int) (peer string, moved bool, blocked bool)
 	// Failover is called after a 429 that is not the burst limiter: the plan is
 	// spent, so the session may move.
-	Failover(ctx context.Context, session string) string
+	Failover(ctx context.Context, session, conversation string) string
 	// Forward sends the request to a peer.
 	Forward(w http.ResponseWriter, r *http.Request, body []byte, peer string) bool
 }
@@ -124,6 +159,12 @@ func (e *Edge) forwarder() Forwarder {
 func (e *Edge) SessionHeader() string {
 	return e.cfg.Provider.SessionHeader
 }
+
+// ID names this process in status, pool and relay identity fields.
+func (e *Edge) ID() string { return e.cfg.ID }
+
+// KeyID names this process's credential.
+func (e *Edge) KeyID() string { return e.cfg.KeyID }
 
 func New(cfg *config.Config, key string) (*Edge, error) {
 	salt, err := session.ParseSalt(cfg.SessionSalt)
@@ -177,14 +218,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Only traffic relayed from another node is re-identified. A session this
 	// node started keeps the id the client sent. The tunnel mark is
-	// authoritative; the legacy header only keeps an old hub or peer working.
-	forwarded := tunnel.Relayed(r.Context()) || r.Header.Get(LegacyHeaderForwarded) == "1"
-	if r.Header.Get(HeaderWantServedBy) == "1" {
-		id := e.cfg.ID
-		if id == "" {
-			id = e.cfg.KeyID
+	// authoritative: every relayed request arrives over a tunnel, so a
+	// client-supplied legacy marker must not be trusted.
+	forwarded := tunnel.Relayed(r.Context())
+	if !forwarded {
+		// Internal markers are ours. A client that sends one is stripped here,
+		// before it can influence routing or reach another node.
+		stripForgedInternal(r.Header)
+	}
+	wantServedBy := r.Header.Get(HeaderWantServedBy) == "1"
+	servedByID := ""
+	if wantServedBy {
+		servedByID = e.cfg.ID
+		if servedByID == "" {
+			servedByID = e.cfg.KeyID
 		}
-		w.Header().Set(HeaderServedBy, id)
 	}
 	sid := ""
 	if h := e.cfg.Provider.SessionHeader; h != "" {
@@ -199,7 +247,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// A session that already lives elsewhere goes there, before anything else.
 	if fwd := e.forwarder(); !forwarded && fwd != nil {
-		if peer, moved := fwd.Target(sid, conversation, len(body)/4); peer != "" {
+		peer, moved, blocked := fwd.Target(sid, conversation, len(body)/4)
+		if blocked {
+			// The session's previous account is unreachable and this node
+			// cannot summarize, so the raw prefix must not be served here.
+			http.Error(w, "session account is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if peer != "" {
 			if moved {
 				SetMoved(r.Header)
 			}
@@ -258,7 +313,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 			_ = resp.Body.Close()
 			if !shortTermLimit(peek) {
-				if peer := fwd.Failover(r.Context(), sid); peer != "" {
+				if peer := fwd.Failover(r.Context(), sid, conversation); peer != "" {
 					// The plan is spent, so this is a quota move: the hub must
 					// leave this account and summarize the prefix.
 					SetMoved(r.Header)
@@ -269,6 +324,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			copyHeader(w.Header(), resp.Header)
 			StripHopByHop(w.Header())
+			stripInternal(w.Header())
+			if wantServedBy {
+				w.Header().Set(HeaderServedBy, servedByID)
+			}
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(peek)
 			return
@@ -279,6 +338,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	copyHeader(w.Header(), resp.Header)
 	StripHopByHop(w.Header())
+	stripInternal(w.Header())
+	if wantServedBy {
+		w.Header().Set(HeaderServedBy, servedByID)
+	}
 	w.WriteHeader(resp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
@@ -361,6 +424,11 @@ func shortTermLimit(body []byte) bool {
 	return strings.HasPrefix(strings.ToLower(v.Error.Message), "rate limit exceeded")
 }
 
+// ShortTermLimit reports whether a 429 body is the provider's burst limiter.
+// A router uses it to pass the burst limit back to the client rather than
+// spending another account on the same request.
+func ShortTermLimit(body []byte) bool { return shortTermLimit(body) }
+
 // stripInternal removes headers that belong to this network, not to the request.
 // Both prefixes go while old nodes are still connected.
 func stripInternal(h http.Header) {
@@ -370,6 +438,13 @@ func stripInternal(h http.Header) {
 			delete(h, k)
 		}
 	}
+}
+
+// stripForgedInternal removes every client-supplied internal marker before
+// routing. Relayed requests arrive over a tunnel and are not passed here, so
+// Want-Served-By from a relay is still honoured.
+func stripForgedInternal(h http.Header) {
+	stripInternal(h)
 }
 
 // ring keeps the last max bytes written to it.

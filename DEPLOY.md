@@ -201,8 +201,9 @@ Keep it out of version control.
 
 ```json
 {
-  "id": "hub",
+  "id": "hub-a",
   "role": "hub",
+  "cluster_id": "<same 32-byte hex on every machine>",
   "listen": "127.0.0.1:8787",
   "provider": {
     "name": "upstream",
@@ -215,7 +216,7 @@ Keep it out of version control.
     "auth_scheme": "Bearer"
   },
   "key_file": "key.txt",
-  "key_id": "hub",
+  "key_id": "hub-a-go",
   "session_salt": "<hex>",
   "spill_below": 0.15,
   "client_identity": {
@@ -229,9 +230,10 @@ Keep it out of version control.
     "refresh_hours": 24
   },
   "forward_listen": "0.0.0.0:9443",
+  "admin_token": "<optional drain token>",
   "peers": [
-    { "id": "laptop", "token": "<random>" },
-    { "id": "node-c", "token": "<random>" }
+    { "id": "laptop", "kind": "node", "token": "<random>" },
+    { "id": "node-c", "kind": "node", "token": "<random>" }
   ],
   "tls_cert": "hub-cert.pem",
   "tls_key": "hub-key.pem"
@@ -244,7 +246,8 @@ The first run creates the certificate and prints its fingerprint:
 hub certificate fingerprint: d32e52ff324a29d853461b38f5066dfa513f63fdf3656c6ddefa32ee7caae758
 ```
 
-Copy that value into each node's `hub.fingerprint`.
+Copy that value into the matching entry of each node's `hubs[].fingerprint`, and
+into the hub peer's `fingerprint` on the other hub.
 
 ### Node
 
@@ -252,6 +255,7 @@ Copy that value into each node's `hub.fingerprint`.
 {
   "id": "laptop",
   "role": "node",
+  "cluster_id": "<same 32-byte hex on every machine>",
   "listen": "127.0.0.1:8787",
   "provider": {
     "name": "upstream",
@@ -285,7 +289,9 @@ Copy that value into each node's `hub.fingerprint`.
 }
 ```
 
-An empty `fingerprint` still encrypts, but does not authenticate the hub. Set it.
+An empty `fingerprint` still encrypts, but does not authenticate the hub. A
+`hubs` list requires one; only the legacy single `hub` block is allowed to omit
+it.
 
 ### Client identity
 
@@ -379,25 +385,40 @@ schtasks /Create /TN FluffleNode /SC ONLOGON /RL LIMITED `
 Placement and transport are separate: placement picks the account that serves a
 session, transport is the path the request takes to reach it.
 
-- **New session.** The entry node scores itself and the hub's whole placement
-  pool by `pace`; the hub scores itself and every connected node the same way,
-  and hands the session to the best one. The hub remembers the choice (up to
-  8192 sessions, first in first out) and reuses it.
-- **Existing session.** It stays on its node while that node is usable. Only a
-  cold point reconsiders it: the context collapsing by more than half (the
-  client compacted) or a plan-spent `429`.
-- **Status.** The hub answers `GET /status?pool=1` with its own status and
-  each connected node's, minus the node that asked; a node caches that
-  comparison for 20 minutes. The plain `GET /status` keeps its old shape, which
-  is the fallback for an older hub.
+- **Owner.** A new session picks a reachable, non-draining hub uniformly at
+  random. The node records that hub as the owner (`X-Fluffle-Owner`), its epoch
+  and the session's home. The owner places the request by `pace` in its own
+  pool and remembers the choice (up to 8192 sessions, first in first out).
+- **Pool.** A hub's pool is itself, every node directly connected to it, and the
+  peer hub's own key. It is not recursive: every node is expected to connect to
+  both hubs, so there is no need to import the peer's downstream nodes.
+- **Existing session.** It stays on its owner hub while that link is healthy.
+  Only a cold point reconsiders it: the context collapsing by more than half
+  (the client compacted) or a plan-spent `429`.
+- **Failover.** When the owner link is down, unhealthy or draining, the node
+  promotes the other hub and increments the epoch (`<boot>-<counter>`). The
+  request carries `Home` (the old owner) and `Served-By` (the account that last
+  answered). A still reachable node key continues on that account with no
+  compaction; the dead hub's key or no hint means summarize before another
+  account sees the prefix. A lower epoch on the same boot is refused with `409`.
+- **No reclaim.** The old hub never takes an existing session back. When it
+  returns it re-enters the pool and new sessions may pick it again.
+- **Status.** The hub answers `GET /status?pool=1` with its own status, each
+  connected node's and the peer hub's, minus the node that asked; a node caches
+  that comparison for 20 minutes. `GET /status` also exposes `id`, `role`,
+  `key` and `draining`. The plain shape is the fallback for an older hub.
 - **Path.** A node behind NAT is only reachable through its hub, so the hub
   relays once. A request that arrives over a node's tunnel is identified by
   that authenticated tunnel, not by a header, and is never bounced back and
-  forth between two nodes at their limits. `X-Fluffle-Moved` marks a quota
-  move so the hub summarizes it. `X-Fluffle-Want-Served-By` asks a relay to
-  report the serving node, and `X-Fluffle-Served-By` carries its answer back
-  to the entry node, which logs it and strips it before the response reaches
-  the client. An older hub ignores both and the entry node names the gateway.
+  forth between two nodes at their limits. When the owner places a request on
+  the peer hub's key it sets `X-Fluffle-Hop: 1` and `X-Fluffle-From`; the
+  receiving hub serves with its own key and never routes or compacts again
+  (`Hop >= 2` is refused). `X-Fluffle-Moved` marks a quota move so the hub
+  summarizes it. `X-Fluffle-Want-Served-By` asks a relay to report the serving
+  node/hub, and `X-Fluffle-Served-By` carries its answer back to the entry node,
+  which logs it and strips it before the response reaches the client. A hub's
+  own pool-full `429` carries `X-Fluffle-Pool-Full` and is passed through, not
+  retried as a moved account.
 
 A session that has moved stays where it moved to; only the node serving it can
 move it again, using the same rules.
@@ -407,8 +428,10 @@ move it again, using the same rules.
 Without it, a spilled session reaches the next upstream account as exactly the
 prefix the first account saw. With it, the hub replaces the older turns with a
 summary, so the second account normally sees the summary instead of the
-original. If the summariser is low or fails, the hub forwards the original
-rather than refusing the request.
+original. Fail-closed: a moved request whose summary cannot be made (no
+`compact` block, a low `quota_floor`, an error from the summariser) is refused
+with `503`; the original prefix is never forwarded to the second account. A
+first placement and a hub-peer egress are never summarized.
 
 ```json
 "compact": {
@@ -428,27 +451,176 @@ rather than refusing the request.
   different prefix) pays for a new summary. A subagent shares its parent's
   affinity id but has its own conversation id, so its short prompt neither
   replaces the parent's summary nor triggers a move.
-- The rewrite stays on for a conversation that moved: later turns carry no move
-  marker, but the hub keeps replacing that prefix, so the original conversation
-  does not come back while the summary is cached.
+- The rewrite stays on for a conversation that moved: the node marks its later
+  turns and the hub reuses or rebuilds the summary, so the original prefix does
+  not come back even after the cache evicts it. Move state is per conversation:
+  a new subagent conversation under the same affinity is a first placement and
+  is not summarized. A legacy node, or a client without a conversation id, falls
+  back to the session id and therefore behaves session-level. Per-conversation
+  hint/move bookkeeping is bounded (64 serving hints and 256 moved/sent entries
+  per session).
 - `cache_size` bounds that cache. When it is full the least recently used
   conversation is dropped, so memory does not grow with the number of
   conversations.
 - `quota_floor` is the five-hour percentage of the summariser plan below which
-  the hub skips the summary and forwards the original request. The same fallback
-  applies when the summariser errors, so a summary problem never turns the
-  user's request into a `429`.
+  the hub refuses a moved request with `503`. The same refusal applies when the
+  summariser errors: a summary problem never lets the original prefix reach a
+  second account.
 - `max_input_tokens` keeps each summarization call under the long-context
   surcharge. Text above it is split and summarised in parts.
 - `keep_recent` messages stay verbatim; the cut never lands on a tool result.
 
 The summariser endpoint must answer the client's quota probe; if it does not,
-leave the whole `compact` block out. A move then forwards the original prefix,
-which the receiving account sees in full.
+leave the whole `compact` block out. A moved request is then refused with
+`503`; the original prefix is never forwarded.
 
 Measured on the deployment's summariser endpoint, one percent of the five-hour
 window is about 66k tokens below 512k of context, and about half that above it.
 A 260k-token session therefore costs roughly 4% of the window per compaction.
+
+## Known limitation: in-memory session state
+
+Session state is in memory, not durable. The node's session table (affinity
+owner, epoch and the per-conversation `Served`/`Sent`/`Moved` hints) and the
+hub's affinity table and compaction summary cache live in the process. They are
+lost on a node or hub restart and when the 8192-session first-in-first-out cap
+evicts a record.
+
+- **Node restart or eviction re-places a conversation raw.** A restarted node
+  rebuilds its session record, picks an owner again, and no longer remembers
+  which conversations it has served or sent. For a conversation in that gap it
+  still sets `X-Fluffle-New-Conversation: 1`, and the node's 8192-record FIFO
+  eviction produces the same marker. The owner hub trusts it and treats the
+  conversation as a first placement, so its raw prefix can reach a different
+  hub or key.
+- **The boot check covers only the first request.** The hub ignores a node's
+  new-conversation marker only when the epoch names a different boot id than the
+  one it recorded for that session: the first accepted request after the restart
+  records the new boot, and the session is re-summarized as a move. Later
+  conversations from the same restarted node carry no boot change the hub can
+  see, and an evicted record leaves no boot id at all, so their marker is
+  trusted. On a hub that restarted too, no recorded epoch survives, so the first
+  request is also placed as a new session.
+- **The guarantee is only as durable as the state.** "The raw prefix never
+  reaches a second account" holds while the serving node's and the owner hub's
+  state is live. It is not durable across a node restart, a hub restart, or an
+  eviction of the conversation's record.
+- **Strict privacy waits for the follow-up.** Do not restart a node or hub, or
+  let a session record evict, in the middle of a session. For strict privacy,
+  wait for the follow-up node-side persisted seen-affinity work before relying
+  on the guarantee across restarts. Durable or shared session state is out of
+  scope for this change.
+
+The owner-hub-key failover trade-off is fail-closed: a short conversation can be
+refused with `503`, and a longer one is summarized once, even if the old hub is
+still a live peer. There is no cross-account raw leak in that path.
+
+The bounds remain: 64 serving hints and 256 moved/sent entries per session, and
+8192 sessions per hub.
+
+## Two hubs
+
+Two hubs can peer, each with its own public `forward_listen`, certificate and Go
+key. Every node connects to both; each hub's pool is itself, all directly
+connected nodes, and the peer hub's own key.
+
+```text
+laptop ──TLS──▶ hub A ──▶ upstream
+   └────TLS──▶ hub B ──▶ upstream
+node-c ──TLS──▶ hub A
+   └────TLS──▶ hub B
+hub A ◀──── hub link (TLS pin + per-pair token) ────▶ hub B
+```
+
+Node config:
+
+```json
+"hubs": [
+  { "id": "hub-a", "addr": "a.example.com:9443", "token": "<laptop-A>", "fingerprint": "<hub A SHA-256>" },
+  { "id": "hub-b", "addr": "b.example.com:9443", "token": "<laptop-B>", "fingerprint": "<hub B SHA-256>" }
+]
+```
+
+Hub A config (`hub B` is symmetric):
+
+```json
+"peers": [
+  { "id": "laptop", "kind": "node", "token": "<laptop-A>" },
+  { "id": "node-c", "kind": "node", "token": "<node-c-A>" },
+  { "id": "hub-b", "kind": "hub", "addr": "b.example.com:9443", "token": "<A-B>", "fingerprint": "<hub B SHA-256>" }
+]
+```
+
+- `hubs` and the legacy single `hub` are mutually exclusive; `hub` is still read
+  as a one-element list.
+- `kind` defaults to `node`; `kind: hub` is only valid on a `role: hub`.
+- Of each hub pair, the lexicographically smaller `id` dials and the larger one
+  accepts. Only the dialer needs the peer's `addr` and `fingerprint`; the
+  accepter can omit them. A missing `fingerprint` on the dialing side is
+  rejected at startup.
+- Each node-hub pair gets its own token; the A-B link gets another. Do not reuse
+  `SHARED_SECRET`. `cluster_id` must be the same 32-byte hex value on every
+  machine; a hello from another cluster is refused.
+- `id` and `key_id` are globally unique. A reused `id`, `key_id`, token or
+  `session_salt` is refused at startup (tokens/ids) or at hello (`key_id`,
+  salt, cluster).
+- The client edge (`listen`) stays on loopback. Only `forward_listen` is
+  public; optionally require mTLS with `client_ca` and restrict the source IPs
+  at the firewall. A dialer presents `client_cert`/`client_key` on its `hubs[]`
+  entry or hub peer; both paths are required together. Certificates created by
+  an older build have only the server-auth EKU and are rejected as client
+  certificates: regenerate them (or issue a dedicated client certificate) for
+  mTLS.
+- `POST /admin/drain` on the loopback listener marks a hub as draining. New
+  sessions get `503` with `Retry-After`; existing sessions and hub-peer egress
+  continue. Set `admin_token` to require `X-Admin-Token`, or add `?off=1` to
+  clear the drain.
+
+Firewall:
+
+- A ↔ B: `9443/tcp` (or the configured `forward_listen`), source restricted to
+  the other hub's public address.
+- laptop → A/B: `9443/tcp` from the laptop.
+- node-c → A/B: `9443/tcp` through one reverse SSH tunnel per hub, landing on
+  each hub's loopback.
+
+### node-c's second tunnel
+
+node-c has no public address. It already reaches hub A through a reverse SSH
+tunnel; for hub B, add a second reverse tunnel that lands on B's loopback:
+
+```sh
+# on node-c
+ssh -N -R 127.0.0.1:9444:b.example.com:9443 user@hub-b
+```
+
+Then point node-c's second `hubs` entry at `127.0.0.1:9444` (and the first at
+the tunnel to A). The daemon does not create SSH tunnels; this is an ops step.
+If the second tunnel is missing, B's pool simply lacks node-c and the laptop's
+key is still shared.
+
+### Rolling update and rollback
+
+1. Upgrade the node binaries first (still on the old single-hub config). They
+   then carry `Home`/`Served-By` when the hubs restart.
+2. Upgrade hub A's binary, then hub B's, both still `role: node` or standalone
+   hubs without the peer entry.
+3. Switch B to `role: hub` with `forward_listen`, TLS and `cluster_id`; start it.
+4. Add the `kind: hub` peer entries to A and B **only when both run the new
+   build**. An old hub would route a hub egress a second time.
+5. Restart B and A, then add B to laptop's `hubs`; after node-c's second tunnel
+   exists, add B there too.
+6. For each later update: drain A, restart A, wait for its node and hub links
+   and its pool entry to return → drain B, restart B → update the nodes.
+   Overall availability is preserved but an in-flight request on the restarting
+   process may fail; the client's next request fails over.
+
+Rollback: remove B from each node's `hubs`; change B back to `role: node` with
+`hub` pointing at A; remove the hub-peer entries from A and B; restart. A
+session whose last account was B's key summarizes before moving (or returns
+`503` when no summariser is configured); it never sends the original prefix.
+Keep the previous binary next to the current one so a config rollback can be
+followed by a binary rollback.
 
 ## Third node (node-c)
 
@@ -500,12 +672,19 @@ router runs. Measured on the laptop: `upstream.example.com:443` and
 ## Security
 
 - The key file is read from disk and never leaves the machine. Use `0600`.
-- The tunnel is TLS, authenticated by a pinned certificate and a shared token.
+- The tunnel is TLS, authenticated by a pinned certificate and a per-pair token.
+  Optional mTLS (`client_ca`) adds a verified client certificate; the dialer
+  supplies it with `client_cert`/`client_key`. The client edge stays on
+  loopback; only the hub's `forward_listen` is public.
 - A relayed request is identified by the authenticated tunnel, not by a
-  client-supplied header. The move flag is stripped before anything goes
-  upstream.
-- A relayed request is never relayed again: one hop, so two nodes hitting their
-  limits at once cannot loop.
+  client-supplied header. `X-Fluffle-Owner`/`Epoch`/`Home`/`Served-By`/`Hop`/
+  `From` are stripped before anything goes upstream, and a client cannot forge
+  them to steer routing.
+- A relayed request is never relayed again from a node, and a hub-peer egress is
+  terminal (`Hop: 1`, `Hop >= 2` refused): one hop, so two nodes or two hubs at
+  their limits cannot loop.
+- A moved request that cannot be summarized is refused with `503`; the original
+  prefix never reaches a second account.
 
 ## Rotating the hub certificate
 
