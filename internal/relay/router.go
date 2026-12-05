@@ -36,7 +36,12 @@ type NodeRouter struct {
 	affinity   map[string]string
 	home       map[string]string
 	lastTokens map[string]int
+	lastOrder  []string // conversations in the order lastTokens first saw them
 }
+
+// lastTokensCap bounds the per-conversation baseline map. Subagents add one
+// conversation each, so it would otherwise grow for the life of the tunnel.
+const lastTokensCap = 8192
 
 func NewNodeRouter(local string, peers []string, target float64, policy health.Policy, sess *tunnel.Session, localStatus func(context.Context) (health.Status, bool), peerStatus func(context.Context, string) (health.Status, bool)) *NodeRouter {
 	return &NodeRouter{
@@ -152,7 +157,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		r.mu.Lock()
 		r.affinity[affinity] = best
 		r.home[affinity] = best
-		r.lastTokens[conversation] = tokens
+		r.noteTokensLocked(conversation, tokens)
 		r.mu.Unlock()
 		log.Printf("router: session %s starts on %s", short(affinity), best)
 		if best == r.Local {
@@ -168,7 +173,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		if peer, moved := r.maybeMove(ctx, affinity, cur); moved {
 			r.mu.Lock()
 			r.affinity[affinity] = peer
-			r.lastTokens[conversation] = tokens
+			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
 			log.Printf("router: session %s compacted, moves to %s", short(affinity), peer)
 			if peer == r.Local {
@@ -179,13 +184,27 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	}
 
 	r.mu.Lock()
-	r.lastTokens[conversation] = tokens
+	r.noteTokensLocked(conversation, tokens)
 	r.mu.Unlock()
 
 	if cur == r.Local {
 		return "", false
 	}
 	return cur, false
+}
+
+// noteTokensLocked records a conversation's context size and evicts the oldest
+// baseline once the map is full. The caller holds r.mu.
+func (r *NodeRouter) noteTokensLocked(conversation string, tokens int) {
+	if _, ok := r.lastTokens[conversation]; !ok {
+		r.lastOrder = append(r.lastOrder, conversation)
+		if len(r.lastOrder) > lastTokensCap {
+			oldest := r.lastOrder[0]
+			r.lastOrder = r.lastOrder[1:]
+			delete(r.lastTokens, oldest)
+		}
+	}
+	r.lastTokens[conversation] = tokens
 }
 
 // Failover is called after a 429 that is not the burst limiter: the plan is

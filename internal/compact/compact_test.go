@@ -120,6 +120,41 @@ func TestQuotaParsing(t *testing.T) {
 	}
 }
 
+func TestSummarizeChoosesThinkingPerModel(t *testing.T) {
+	for _, tc := range []struct{ model, want string }{
+		{"MiniMax-M3.1-Flash", "adaptive"},
+		{"MiniMax-M3", "disabled"},
+		{"MiniMax-M3.1-Flash-Preview", "adaptive"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Model    string `json:"model"`
+					Thinking struct {
+						Type string `json:"type"`
+					} `json:"thinking"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode: %v", err)
+					return
+				}
+				if body.Model != tc.model {
+					t.Errorf("model = %q, want %q", body.Model, tc.model)
+				}
+				if body.Thinking.Type != tc.want {
+					t.Errorf("thinking = %q, want %q", body.Thinking.Type, tc.want)
+				}
+				fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"THE SUMMARY"}}]}`)
+			}))
+			defer srv.Close()
+
+			if _, err := NewClient(srv.URL, "k", tc.model).Summarize(context.Background(), "text"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestManagerCompactsThePrefix(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -181,6 +216,21 @@ func TestManagerRefusesWhenQuotaIsLow(t *testing.T) {
 	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2}, NewClient(srv.URL, "k", "m"))
 	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d"), true); err != ErrQuota {
 		t.Fatalf("err = %v, want ErrQuota", err)
+	}
+}
+
+func TestSummarizeFallsBackToReasoningContent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"","reasoning_content":"THE SUMMARY"}}]}`)
+	}))
+	defer srv.Close()
+
+	got, err := NewClient(srv.URL, "k", "m").Summarize(context.Background(), "text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "THE SUMMARY" {
+		t.Fatalf("got %q, want the reasoning fallback", got)
 	}
 }
 

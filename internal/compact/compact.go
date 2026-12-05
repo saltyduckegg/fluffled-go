@@ -102,7 +102,7 @@ func (c *Client) Summarize(ctx context.Context, text string) (string, error) {
 	body, err := json.Marshal(map[string]any{
 		"model":      c.Model,
 		"max_tokens": 6000,
-		"thinking":   map[string]string{"type": "disabled"},
+		"thinking":   map[string]string{"type": thinkingMode(c.Model)},
 		"messages": []map[string]string{
 			{"role": "user", "content": text + "\n\n" + instruction},
 		},
@@ -130,8 +130,10 @@ func (c *Client) Summarize(ctx context.Context, text string) (string, error) {
 
 	var out struct {
 		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -141,7 +143,15 @@ func (c *Client) Summarize(ctx context.Context, text string) (string, error) {
 	if len(out.Choices) == 0 {
 		return "", fmt.Errorf("summarize: empty response")
 	}
-	return out.Choices[0].Message.Content, nil
+	msg := out.Choices[0].Message
+	if strings.TrimSpace(msg.Content) != "" {
+		return msg.Content, nil
+	}
+	// Adaptive-thinking models can put the whole answer in reasoning_content.
+	if strings.TrimSpace(msg.ReasoningContent) != "" {
+		return msg.ReasoningContent, nil
+	}
+	return "", fmt.Errorf("summarize: empty content (finish_reason %q)", out.Choices[0].FinishReason)
 }
 
 // Config tunes the manager.
@@ -152,7 +162,7 @@ type Config struct {
 	MaxInputTokens int
 	// KeepRecent is how many trailing messages stay verbatim.
 	KeepRecent int
-	// CacheSize is how many session summaries are kept before the oldest goes.
+	// CacheSize is how many conversation summaries are kept before the oldest goes.
 	CacheSize int
 }
 
@@ -207,7 +217,7 @@ type bucket struct {
 
 // keyLock serializes the summary work of one conversation.
 type keyLock struct {
-	mu   sync.Mutex
+	ch   chan struct{}
 	refs int
 }
 
@@ -220,6 +230,17 @@ func NewManager(cfg Config, c *Client) *Manager {
 		order:  list.New(),
 		locks:  map[string]*keyLock{},
 	}
+}
+
+// thinkingMode returns the value the configured model accepts. MiniMax-M3
+// rejects thinking.type=disabled on M3.1-Flash, which requires adaptive
+// thinking; M3 itself must stay disabled, or its reasoning is written into the
+// summary content as a <think> block.
+func thinkingMode(model string) string {
+	if strings.Contains(strings.ToLower(model), "m3.1") {
+		return "adaptive"
+	}
+	return "disabled"
 }
 
 // Prepare returns the body to send to the account that will serve the request.
@@ -248,7 +269,10 @@ func (m *Manager) Prepare(ctx context.Context, conversation string, body []byte,
 		return body, nil
 	}
 
-	unlock := m.lockConversation(conversation)
+	unlock, err := m.lockConversation(ctx, conversation)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 
 	// Another turn may have summarized the same prefix while this one waited.
@@ -342,27 +366,38 @@ func (m *Manager) store(conversation string, cut int, prefix []json.RawMessage, 
 }
 
 // lockConversation serializes summary work for one conversation; the last user
-// removes the lock so the map stays bounded.
-func (m *Manager) lockConversation(conversation string) func() {
+// removes the lock so the map stays bounded. Waiting respects ctx, so a client
+// that disconnects does not hold a handler behind a slow summary.
+func (m *Manager) lockConversation(ctx context.Context, conversation string) (func(), error) {
 	m.mu.Lock()
 	l := m.locks[conversation]
 	if l == nil {
-		l = &keyLock{}
+		l = &keyLock{ch: make(chan struct{}, 1)}
 		m.locks[conversation] = l
 	}
 	l.refs++
 	m.mu.Unlock()
 
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
+	select {
+	case l.ch <- struct{}{}:
+	case <-ctx.Done():
 		m.mu.Lock()
 		l.refs--
 		if l.refs == 0 {
 			delete(m.locks, conversation)
 		}
 		m.mu.Unlock()
+		return nil, ctx.Err()
 	}
+	return func() {
+		<-l.ch
+		m.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(m.locks, conversation)
+		}
+		m.mu.Unlock()
+	}, nil
 }
 
 // hashMessages fingerprints a message prefix, so a rewritten body and the one
