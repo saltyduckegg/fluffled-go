@@ -322,6 +322,38 @@ func TestForwardLogsTheServingNode(t *testing.T) {
 	}
 }
 
+// The pool lives on /status, so an old hub answers it with its usual shape
+// instead of routing the probe upstream, and the plain path still works.
+func TestStatusHandlerAnswersPoolAndFallsBack(t *testing.T) {
+	h := &Hub{
+		status:    hubStatus(0.02, 0.95),
+		targetPct: 0.90,
+		cached: map[string]statusEntry{
+			"node-c": {s: statusAt(0.10, 0.90), at: time.Now()},
+		},
+		priority: []string{"laptop", "node-c"},
+	}
+	h.Status = h.StatusHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "plain status")
+	}))
+
+	rec := httptest.NewRecorder()
+	h.Status.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status?pool=1&source=laptop", nil))
+	body := rec.Body.String()
+	if !strings.Contains(body, `"node-c"`) || !strings.Contains(body, `"hub"`) {
+		t.Fatalf("pool body = %q; want hub and node-c", body)
+	}
+	if strings.Contains(body, `"laptop"`) {
+		t.Fatalf("pool body = %q; must not include the asking node", body)
+	}
+
+	rec = httptest.NewRecorder()
+	h.Status.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if got := rec.Body.String(); got != "plain status" {
+		t.Fatalf("plain status = %q; want the wrapped handler", got)
+	}
+}
+
 // The hub tells a node about every account it can place on, except the node
 // that is asking: that node already knows its own status.
 func TestHubPoolExcludesTheAskingNode(t *testing.T) {

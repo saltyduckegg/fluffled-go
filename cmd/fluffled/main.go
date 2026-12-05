@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/compact"
@@ -119,7 +120,7 @@ func joinHub(cfg *config.Config, e *edge.Edge, handler http.Handler, localStatus
 			cfg.ID, []string{"hub"}, cfg.Target, cfg.Policy(), sess,
 			localStatus, peerStatus(sess.Transport()),
 		)
-		router.PoolStatus = poolStatus(sess.Transport())
+		router.PoolStatus = poolStatus(cfg.ID, sess.Transport())
 		e.SetForwarder(router)
 		log.Printf("joined hub %s (target %.0f%%)", cfg.Hub.Addr, cfg.Target*100)
 
@@ -173,11 +174,13 @@ func peerStatus(tr *http.Transport) func(context.Context, string) (health.Status
 }
 
 // poolStatus reads the hub's whole placement pool over the tunnel, so a node
-// compares itself against every account that may serve it. An old hub does not
-// have /pool; the router then falls back to the hub's own /status.
-func poolStatus(tr *http.Transport) func(context.Context) ([]relay.PoolNode, bool) {
+// compares itself against every account that may serve it. It asks on /status,
+// which an old hub already answers: the old hub returns its normal status, the
+// parser sees no pool, and the router falls back to the gateway alone.
+func poolStatus(source string, tr *http.Transport) func(context.Context) ([]relay.PoolNode, bool) {
 	return func(ctx context.Context) ([]relay.PoolNode, bool) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://hub/pool", nil)
+		u := "http://hub/status?pool=1&source=" + url.QueryEscape(source)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return nil, false
 		}
@@ -250,7 +253,7 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	}
 
 	hub := relay.NewHub(e, cfg.Peers, cfg.SpillBelow, localStatus, cfg.Target, compactor)
-	hub.Status = statusHandler
+	hub.Status = hub.StatusHandler(statusHandler)
 
 	ln, err := tls.Listen("tcp", cfg.ForwardListen, &tls.Config{
 		Certificates: []tls.Certificate{cert},

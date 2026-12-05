@@ -290,10 +290,10 @@ session, transport is the path the request takes to reach it.
 - **Existing session.** It stays on its node while that node is usable. Only a
   cold point reconsiders it: the context collapsing by more than half (the
   client compacted) or a plan-spent `429`.
-- **Status.** The hub answers `GET /pool` with its own status and each
-  connected node's, minus the node that asked; a node caches that comparison
-  for 20 minutes. A single peer's status is still readable with `GET /status`,
-  which is the fallback for an older hub.
+- **Status.** The hub answers `GET /status?pool=1` with its own status and
+  each connected node's, minus the node that asked; a node caches that
+  comparison for 20 minutes. The plain `GET /status` keeps its old shape, which
+  is the fallback for an older hub.
 - **Path.** A node behind NAT is only reachable through its hub, so the hub
   relays once. A request that arrives over a node's tunnel is identified by
   that authenticated tunnel, not by a header, and is never bounced back and

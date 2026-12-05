@@ -197,6 +197,21 @@ func (h *Hub) pool(w http.ResponseWriter, r *http.Request, source string) {
 	}{OK: true, Nodes: nodes})
 }
 
+// StatusHandler serves the hub's own status, and the whole placement pool
+// when the request asks for ?pool=1&source=<id>. It lives on /status so an old
+// hub, which already answers that path, never routes the probe upstream as a
+// relay request: an old hub simply returns its usual status and the node falls
+// back to comparing the gateway alone.
+func (h *Hub) StatusHandler(status http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("pool") == "1" {
+			h.pool(w, r, r.URL.Query().Get("source"))
+			return
+		}
+		status.ServeHTTP(w, r)
+	})
+}
+
 // bestNode picks the node that most needs traffic, the hub included.
 func (h *Hub) bestNode(ctx context.Context) (string, bool) {
 	return h.bestNodeExcept(ctx, "")
@@ -314,8 +329,6 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		h.hello(w, r, sess)
 	case r.URL.Path == "/status" && h.Status != nil:
 		h.Status.ServeHTTP(w, r)
-	case r.URL.Path == "/pool":
-		h.pool(w, r, h.sourceOf(sess))
 	default:
 		// Everything else that arrives over a node's tunnel is a relay request.
 		// The tunnel is the authenticated source, so no source header is needed.
