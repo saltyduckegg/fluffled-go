@@ -15,10 +15,12 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/lizz/Trinitydeepseek1017/internal/compact"
 	"github.com/lizz/Trinitydeepseek1017/internal/config"
 	"github.com/lizz/Trinitydeepseek1017/internal/edge"
+	"github.com/lizz/Trinitydeepseek1017/internal/health"
 	"github.com/lizz/Trinitydeepseek1017/internal/tunnel"
 )
 
@@ -26,15 +28,31 @@ import (
 type Hub struct {
 	edge       *edge.Edge
 	spillBelow float64
-	headroom   func(context.Context) (float64, bool)
+	status     func(context.Context) (health.Status, bool)
+	targetPct  float64
 
 	mu        sync.Mutex
 	tokens    map[string]string // token -> node id
 	links     map[string]*link  // node id -> session
 	priority  []string
+	affinity  map[string]string // session -> node id, "" is the hub
+	order     []string          // sessions in the order they were first seen
+	cached    map[string]statusEntry
 	compactor *compact.Manager
 	// Status answers a node's request for this hub's headroom.
 	Status http.Handler
+}
+
+const (
+	// statusTTL is how long a peer's status is reused.
+	statusTTL = 20 * time.Minute
+	// affinityCap bounds the session table so it cannot grow without limit.
+	affinityCap = 8192
+)
+
+type statusEntry struct {
+	s  health.Status
+	at time.Time
 }
 
 type link struct {
@@ -42,13 +60,16 @@ type link struct {
 	tr   *http.Transport
 }
 
-func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, headroom func(context.Context) (float64, bool), compactor *compact.Manager) *Hub {
+func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(context.Context) (health.Status, bool), targetPct float64, compactor *compact.Manager) *Hub {
 	h := &Hub{
 		edge:       e,
 		spillBelow: spillBelow,
-		headroom:   headroom,
+		status:     status,
+		targetPct:  targetPct,
 		tokens:     map[string]string{},
 		links:      map[string]*link{},
+		affinity:   map[string]string{},
+		cached:     map[string]statusEntry{},
 		compactor:  compactor,
 	}
 	for _, p := range peers {
@@ -56,6 +77,133 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, headroom func
 		h.priority = append(h.priority, p.ID)
 	}
 	return h
+}
+
+// statusOf reads a node's status, reusing a copy from the last twenty minutes.
+// "" means this hub.
+func (h *Hub) statusOf(ctx context.Context, id string) (health.Status, bool) {
+	h.mu.Lock()
+	e, ok := h.cached[id]
+	h.mu.Unlock()
+	if ok && time.Since(e.at) < statusTTL {
+		return e.s, true
+	}
+
+	s, ok := h.fetchStatus(ctx, id)
+	if !ok {
+		return health.Status{}, false
+	}
+	h.mu.Lock()
+	h.cached[id] = statusEntry{s: s, at: time.Now()}
+	h.mu.Unlock()
+	return s, true
+}
+
+func (h *Hub) fetchStatus(ctx context.Context, id string) (health.Status, bool) {
+	if id == "" {
+		return h.status(ctx)
+	}
+	h.mu.Lock()
+	l := h.links[id]
+	h.mu.Unlock()
+	if l == nil {
+		return health.Status{}, false
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+id+"/status", nil)
+	if err != nil {
+		return health.Status{}, false
+	}
+	resp, err := l.tr.RoundTrip(req)
+	if err != nil {
+		log.Printf("hub: status %s: %v", id, err)
+		return health.Status{}, false
+	}
+	defer resp.Body.Close()
+
+	var v struct {
+		OK       bool    `json:"ok"`
+		Headroom float64 `json:"headroom"`
+		Windows  struct {
+			Monthly struct {
+				Percent  int       `json:"percent"`
+				ResetsAt time.Time `json:"resetsAt"`
+			} `json:"monthly"`
+		} `json:"windows"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		return health.Status{}, false
+	}
+	if !v.OK {
+		return health.Status{}, false
+	}
+	return health.Status{
+		MonthlyPct: float64(v.Windows.Monthly.Percent) / 100,
+		ResetAt:    v.Windows.Monthly.ResetsAt,
+		Headroom:   v.Headroom,
+	}, true
+}
+
+// bestNode picks the node that most needs traffic, the hub included.
+func (h *Hub) bestNode(ctx context.Context) (string, bool) {
+	now := time.Now()
+	best, bestPace := "", -1.0
+
+	h.mu.Lock()
+	ids := append([]string{""}, h.priority...)
+	h.mu.Unlock()
+
+	for _, id := range ids {
+		s, ok := h.statusOf(ctx, id)
+		if !ok || !health.Usable(s, 0.02) {
+			continue
+		}
+		p := health.Pace(s, h.targetPct, now)
+		if p > bestPace {
+			best, bestPace = id, p
+		}
+	}
+	return best, bestPace >= 0
+}
+
+// targetFor keeps a session where it is while that node has room, and places a
+// new one on the node with the highest pace.
+func (h *Hub) targetFor(ctx context.Context, session string) (string, bool) {
+	h.mu.Lock()
+	cur, known := h.affinity[session]
+	h.mu.Unlock()
+	if known {
+		if s, ok := h.statusOf(ctx, cur); ok && health.Usable(s, 0.02) {
+			return cur, true
+		}
+	}
+
+	best, ok := h.bestNode(ctx)
+	if !ok {
+		return "", false
+	}
+	h.remember(session, best)
+	return best, true
+}
+
+func (h *Hub) remember(session, node string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.affinity[session]; !ok {
+		h.order = append(h.order, session)
+		if len(h.order) > affinityCap {
+			oldest := h.order[0]
+			h.order = h.order[1:]
+			delete(h.affinity, oldest)
+		}
+	}
+	h.affinity[session] = node
+}
+
+func (h *Hub) forget(session string) {
+	h.mu.Lock()
+	delete(h.affinity, session)
+	h.mu.Unlock()
 }
 
 // prepare returns the body to send to the account that will serve the request.
@@ -132,7 +280,8 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	_ = json.NewEncoder(w).Encode(map[string]string{"id": msg.ID})
 }
 
-// route sends a relayed request to the first node with room, the hub included.
+// route sends a relayed request to the node that most needs the traffic. A
+// session keeps the node it was placed on while that node has room.
 func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -143,62 +292,77 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 	r.Header.Del("Authorization")
 	session := r.Header.Get("X-Opencode-Session")
 
-	// The hub itself first: it is the lowest-latency egress for a cloud node.
-	if hr, ok := h.headroom(r.Context()); ok && hr > h.spillBelow {
-		moved := r.Header.Get(edge.HeaderMoved) == "1"
-		next, ok := h.prepare(w, r, session, body, moved)
-		if !ok {
-			return
-		}
-		clone := r.Clone(r.Context())
-		clone.Body = io.NopCloser(bytes.NewReader(next))
-		clone.Header = r.Header.Clone()
-		clone.Header.Set(edge.HeaderForwarded, "1")
-		h.edge.ServeHTTP(w, clone)
+	target, ok := h.targetFor(r.Context(), session)
+	if !ok {
+		http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
+		return
+	}
+	if target == "" {
+		h.serveHere(w, r, session, body)
+		return
+	}
+	if h.servePeer(w, r, session, body, target) {
 		return
 	}
 
-	h.mu.Lock()
-	ids := append([]string(nil), h.priority...)
-	h.mu.Unlock()
-
-	for _, id := range ids {
-		h.mu.Lock()
-		l := h.links[id]
-		h.mu.Unlock()
-		if l == nil {
-			continue
-		}
-
-		// Handing the session to a peer is a move: the peer gets a summary.
-		next, ok := h.prepare(w, r, session, body, true)
-		if !ok {
-			return
-		}
-		req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://"+id+r.URL.RequestURI(), bytes.NewReader(next))
-		if err != nil {
-			continue
-		}
-		copyHeader(req.Header, r.Header)
-		req.Header.Set(edge.HeaderForwarded, "1")
-		edge.StripHopByHop(req.Header)
-
-		resp, err := l.tr.RoundTrip(req)
-		if err != nil {
-			log.Printf("hub: node %q unreachable: %v", id, err)
-			continue
-		}
-		if resp.StatusCode == http.StatusTooManyRequests {
-			_ = resp.Body.Close()
-			log.Printf("hub: node %q is rate limited", id)
-			continue
-		}
-		log.Printf("hub: relayed to %q -> %d", id, resp.StatusCode)
-		writeResponse(w, resp)
+	// The peer did not answer: forget it and fall back once.
+	h.forget(session)
+	if s, ok := h.statusOf(r.Context(), ""); ok && s.Headroom > h.spillBelow {
+		h.serveHere(w, r, session, body)
 		return
 	}
-
 	http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
+}
+
+// serveHere sends the request upstream with this hub's own key.
+func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session string, body []byte) {
+	moved := r.Header.Get(edge.HeaderMoved) == "1"
+	next, ok := h.prepare(w, r, session, body, moved)
+	if !ok {
+		return
+	}
+	clone := r.Clone(r.Context())
+	clone.Body = io.NopCloser(bytes.NewReader(next))
+	clone.Header = r.Header.Clone()
+	clone.Header.Set(edge.HeaderForwarded, "1")
+	h.edge.ServeHTTP(w, clone)
+}
+
+// servePeer hands the request to another node. Handing a session over is a
+// move, so the peer gets a summary instead of the original prefix.
+func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session string, body []byte, id string) bool {
+	h.mu.Lock()
+	l := h.links[id]
+	h.mu.Unlock()
+	if l == nil {
+		return false
+	}
+
+	next, ok := h.prepare(w, r, session, body, true)
+	if !ok {
+		return true
+	}
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://"+id+r.URL.RequestURI(), bytes.NewReader(next))
+	if err != nil {
+		return false
+	}
+	copyHeader(req.Header, r.Header)
+	req.Header.Set(edge.HeaderForwarded, "1")
+	edge.StripHopByHop(req.Header)
+
+	resp, err := l.tr.RoundTrip(req)
+	if err != nil {
+		log.Printf("hub: node %q unreachable: %v", id, err)
+		return false
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_ = resp.Body.Close()
+		log.Printf("hub: node %q is rate limited", id)
+		return false
+	}
+	log.Printf("hub: relayed to %q -> %d", id, resp.StatusCode)
+	writeResponse(w, resp)
+	return true
 }
 
 func copyHeader(dst, src http.Header) {

@@ -77,11 +77,6 @@ func main() {
 		}, true
 	}
 
-	headroom := func(ctx context.Context) (float64, bool) {
-		s, ok := localStatus(ctx)
-		return s.Headroom, ok
-	}
-
 	// Warm the status once so /status has something to show immediately.
 	if _, ok := localStatus(context.Background()); !ok {
 		log.Printf("local status unavailable at startup")
@@ -92,12 +87,12 @@ func main() {
 	mux.Handle("/", e)
 
 	if cfg.Role == "hub" {
-		runHub(cfg, e, headroom, mux, statusHandler)
+		runHub(cfg, e, localStatus, mux, statusHandler)
 		return
 	}
 
 	if cfg.Hub != nil {
-		go joinHub(cfg, e, localStatus)
+		go joinHub(cfg, e, mux, localStatus)
 	}
 
 	log.Printf("node %s listening %s -> %s%s", cfg.ID, cfg.Listen, cfg.Upstream, cfg.PathPrefix)
@@ -108,7 +103,7 @@ func main() {
 // the node rejoins with a backoff instead of silently serving locally forever.
 // While the tunnel is down it clears the router, which makes requests use this
 // node's own key rather than fail.
-func joinHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) (health.Status, bool)) {
+func joinHub(cfg *config.Config, e *edge.Edge, handler http.Handler, localStatus func(context.Context) (health.Status, bool)) {
 	backoff := time.Second
 	for {
 		sess, err := relay.Join(context.Background(), cfg.Hub.Addr, cfg.Hub.Fingerprint, cfg.ID, cfg.Hub.Token)
@@ -127,7 +122,9 @@ func joinHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context)
 		e.SetForwarder(router)
 		log.Printf("joined hub %s (target %.0f%%)", cfg.Hub.Addr, cfg.Target*100)
 
-		_ = sess.Serve(e)
+		// Serve the whole mux, so the hub can also read this node's /status
+		// and place new sessions by pace instead of guessing.
+		_ = sess.Serve(handler)
 
 		e.SetForwarder(nil)
 		log.Printf("hub connection closed; rejoining")
@@ -174,14 +171,14 @@ func peerStatus(tr *http.Transport) func(context.Context, string) (health.Status
 	}
 }
 
-func runHub(cfg *config.Config, e *edge.Edge, headroom func(context.Context) (float64, bool), mux *http.ServeMux, statusHandler http.Handler) {
+func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) (health.Status, bool), mux *http.ServeMux, statusHandler http.Handler) {
 	cert, err := tlsutil.LoadOrCreate(cfg.TLSCert, cfg.TLSKey)
 	if err != nil {
 		log.Fatalf("tls: %v", err)
 	}
 
 	// Warm the hub's own status so peers can read it immediately.
-	if _, ok := headroom(context.Background()); !ok {
+	if _, ok := localStatus(context.Background()); !ok {
 		log.Printf("hub status unavailable at startup")
 	}
 
@@ -201,7 +198,7 @@ func runHub(cfg *config.Config, e *edge.Edge, headroom func(context.Context) (fl
 		log.Printf("compaction via %s %s on a move between accounts (floor %.0f%%)", cfg.Compact.Base, cfg.Compact.Model, cfg.Compact.QuotaFloor*100)
 	}
 
-	hub := relay.NewHub(e, cfg.Peers, cfg.SpillBelow, headroom, compactor)
+	hub := relay.NewHub(e, cfg.Peers, cfg.SpillBelow, localStatus, cfg.Target, compactor)
 	hub.Status = statusHandler
 
 	ln, err := tls.Listen("tcp", cfg.ForwardListen, &tls.Config{

@@ -77,7 +77,7 @@ func TestNewSessionGoesToTheUrgentNode(t *testing.T) {
 	defer up.srv.Close()
 
 	hub := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{{ID: "node", Token: "tok"}}, 0.15,
-		func(context.Context) (float64, bool) { return 0.80, true }, nil)
+		hubStatus(0.20, 0.80), 0.90, nil)
 	sess := startHub(t, hub)
 	defer sess.Close()
 
@@ -103,7 +103,7 @@ func TestEverythingFullReturns429(t *testing.T) {
 	defer up.srv.Close()
 
 	hub := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{{ID: "node", Token: "tok"}}, 0.15,
-		func(context.Context) (float64, bool) { return 0.0, true }, nil)
+		hubStatus(0.99, 0.01), 0.90, nil)
 	sess := startHub(t, hub)
 	defer sess.Close()
 
@@ -191,4 +191,46 @@ func startHub(t *testing.T, hub *Hub) *tunnel.Session {
 	}
 	go func() { _ = sess.Serve(http.NotFoundHandler()) }()
 	return sess
+}
+
+func hubStatus(pct, headroom float64) func(context.Context) (health.Status, bool) {
+	return func(context.Context) (health.Status, bool) { return statusAt(pct, headroom), true }
+}
+
+func TestHubPlacesNewSessionOnTheUrgentNode(t *testing.T) {
+	h := &Hub{
+		status:    hubStatus(0.10, 0.90),
+		targetPct: 0.90,
+		affinity:  map[string]string{},
+		cached:    map[string]statusEntry{"peer": {s: statusAt(0.05, 0.80), at: time.Now()}},
+		priority:  []string{"peer"},
+	}
+
+	got, ok := h.targetFor(context.Background(), "s1")
+	if !ok || got != "peer" {
+		t.Fatalf("placement = %q, %v; want peer", got, ok)
+	}
+
+	// Even when the hub later looks busier, the session stays where it is.
+	h.mu.Lock()
+	h.cached[""] = statusEntry{s: statusAt(0.0, 0.95), at: time.Now()}
+	h.mu.Unlock()
+	if got, _ := h.targetFor(context.Background(), "s1"); got != "peer" {
+		t.Fatalf("session moved to %q, want peer", got)
+	}
+}
+
+func TestHubKeepsSessionLocalWhenItIsTheUrgentOne(t *testing.T) {
+	h := &Hub{
+		status:    hubStatus(0.05, 0.90),
+		targetPct: 0.90,
+		affinity:  map[string]string{},
+		cached:    map[string]statusEntry{"peer": {s: statusAt(0.40, 0.60), at: time.Now()}},
+		priority:  []string{"peer"},
+	}
+
+	got, ok := h.targetFor(context.Background(), "s1")
+	if !ok || got != "" {
+		t.Fatalf("placement = %q, %v; want the hub", got, ok)
+	}
 }
