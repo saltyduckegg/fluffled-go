@@ -708,6 +708,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		return
 	}
 	if !epochOK {
+		w.Header().Set(edge.HeaderNotServed, "1")
 		http.Error(w, "stale epoch", http.StatusConflict)
 		return
 	}

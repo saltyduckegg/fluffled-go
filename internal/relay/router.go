@@ -847,7 +847,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 
 		resp, err := tr.RoundTrip(out)
 		wroteRequest := wrote.Load()
-		if resp != nil && resp.Header.Get(edge.HeaderNotServed) == "1" {
+		notServed := resp != nil && resp.Header.Get(edge.HeaderNotServed) == "1"
+		if notServed {
 			// The hub refused before routing; nothing was served. Do not let
 			// this attempt count as a sent conversation.
 			resp.Header.Del(edge.HeaderNotServed)
@@ -923,11 +924,12 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 					return true
 				}
 			}
-			// Only a wrong-owner 409 and a draining 503 (Retry-After) prove
-			// that no account saw this body. A non-burst 429 and a compaction
-			// 503 mean an account may have seen it, so their retry is a move.
-			first := resp.StatusCode == http.StatusConflict ||
-				(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != "")
+			// Only a marked pre-routing refusal is a proven first placement.
+			// An unmarked 409 or draining 503 may be an old hub or an upstream
+			// response, so it is treated as possibly served and retried as a
+			// move.
+			first := notServed && (resp.StatusCode == http.StatusConflict ||
+				(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != ""))
 			var next string
 			if first {
 				next = r.failoverToFirst(key, peer)

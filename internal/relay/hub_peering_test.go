@@ -2966,6 +2966,75 @@ func TestNotServedMarkerDoesNotSetSent(t *testing.T) {
 	}
 }
 
+// R6-R1: an unmarked 409 or draining 503 may be an old hub/upstream response,
+// so it is retried as a move, not a first placement.
+func TestUnmarkedFirstRefusalsRetryAsMove(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		header http.Header
+	}{
+		{"409", http.StatusConflict, nil},
+		{"draining503", http.StatusServiceUnavailable, http.Header{"Retry-After": []string{"30"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var home, moved string
+			linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				markWrote(req)
+				return &http.Response{
+					StatusCode: tc.status,
+					Header:     tc.header,
+					Body:       io.NopCloser(strings.NewReader("unmarked refusal")),
+				}, nil
+			})}
+			linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				home = req.Header.Get(edge.HeaderHome)
+				moved = req.Header.Get(edge.HeaderMoved)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+			})}
+			r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+				func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+			r.SessionHeader = "X-Opencode-Session"
+			r.Rnd = func() float64 { return 0 }
+			owner, _, _ := r.Target("s1", "s1", 100)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+			req.Header.Set("X-Opencode-Session", "s1")
+			rec := httptest.NewRecorder()
+			r.Forward(rec, req, []byte(`{}`), owner)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d; want the retry to succeed", rec.Code)
+			}
+			if home != "hub-a" || moved != "1" {
+				t.Fatalf("retry Home=%q Moved=%q; want hub-a and 1", home, moved)
+			}
+		})
+	}
+}
+
+// R6-R1: a stale-epoch 409 is a pre-routing refusal and carries the marker.
+func TestStaleEpochMarksNotServed(t *testing.T) {
+	h := newHubRig(t, "hub-a", 0.2, 0.8, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "la"}}, nil)
+	laptop := startHubSession(t, h.hub, "laptop", "la", http.NotFoundHandler())
+	defer laptop.Close()
+	if code, err := sessionStatus(laptop, "s1", "boot-2"); err != nil || code != http.StatusOK {
+		t.Fatalf("first epoch status = %d, %v; want 200", code, err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set(edge.HeaderEpoch, "boot-1")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale status = %d; want 409", resp.StatusCode)
+	}
+	if resp.Header.Get(edge.HeaderNotServed) != "1" {
+		t.Fatal("stale-epoch 409 did not carry the not-served marker")
+	}
+}
+
 func markWrote(req *http.Request) {
 	if tr := httptrace.ContextClientTrace(req.Context()); tr != nil && tr.WroteRequest != nil {
 		tr.WroteRequest(httptrace.WroteRequestInfo{})
