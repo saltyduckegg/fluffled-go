@@ -105,6 +105,18 @@ func (r *NodeRouter) link(id string) *HubLink {
 	return nil
 }
 
+// RenameLink makes the id a hub answered with authoritative. The configured
+// id is only a provisional label until /hello tells us what the hub calls
+// itself.
+func (r *NodeRouter) RenameLink(l *HubLink, id string) {
+	if l == nil || id == "" || l.ID == id {
+		return
+	}
+	r.mu.Lock()
+	l.ID = id
+	r.mu.Unlock()
+}
+
 // SetLink records a freshly dialed session for a hub.
 func (r *NodeRouter) SetLink(id string, sess *tunnel.Session, healthy bool) {
 	l := r.link(id)
@@ -169,6 +181,12 @@ func (r *NodeRouter) transportOf(id string) http.RoundTripper {
 // ProbeDraining reads a hub's drain flag over its link. It lets a node exclude
 // a hub from new owner choices before the first 503.
 func (r *NodeRouter) ProbeDraining(ctx context.Context, id string) (bool, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return r.probeDraining(ctx, id)
+}
+
+func (r *NodeRouter) probeDraining(ctx context.Context, id string) (bool, bool) {
 	tr := r.transportOf(id)
 	if tr == nil {
 		return false, false
@@ -190,6 +208,49 @@ func (r *NodeRouter) ProbeDraining(ctx context.Context, id string) (bool, bool) 
 		return false, false
 	}
 	return v.Draining, true
+}
+
+// PollLink keeps one hub's drain flag and health current. A probe is bounded
+// by timeout, so a hung hub cannot keep a dead link looking healthy; two
+// consecutive failures mark it down, and one success plus recoverAfter marks it
+// healthy again.
+func (r *NodeRouter) PollLink(ctx context.Context, id string, interval, timeout, recoverAfter time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	failures := 0
+	down := false
+	var recovering time.Time
+	for {
+		probeCtx, cancel := context.WithTimeout(ctx, timeout)
+		draining, ok := r.probeDraining(probeCtx, id)
+		cancel()
+		if ok {
+			r.SetDraining(id, draining)
+			if down {
+				if recovering.IsZero() {
+					recovering = time.Now()
+				} else if time.Since(recovering) >= recoverAfter {
+					r.SetLinkHealthy(id, true)
+					down, failures, recovering = false, 0, time.Time{}
+				}
+			} else {
+				r.SetLinkHealthy(id, true)
+				failures, recovering = 0, time.Time{}
+			}
+		} else {
+			failures++
+			recovering = time.Time{}
+			if failures >= 2 && !down {
+				r.SetLinkHealthy(id, false)
+				down = true
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // availableLinks returns the hubs a new session may pick.
@@ -384,7 +445,7 @@ func (r *NodeRouter) pickOther(except string) string {
 // conversation whose context growth is tracked. moved is true when an existing
 // session is being moved off the account that served it, the case where the
 // prompt must be summarized first.
-func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer string, moved bool) {
+func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer string, moved bool, blocked bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
@@ -410,7 +471,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
 			log.Printf("router: session %s starts locally (no hub reachable)", short(key))
-			return "", false
+			return "", false, false
 		}
 		owner := links[r.pick(len(links))].ID
 		r.store(key, &sessionRecord{
@@ -424,7 +485,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		r.noteTokensLocked(conversation, tokens)
 		r.mu.Unlock()
 		log.Printf("router: session %s starts on owner hub %q", short(key), owner)
-		return owner, false
+		return owner, false, false
 	}
 
 	// A collapse in the context is a compaction: the cache is being rebuilt
@@ -436,7 +497,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
 			log.Printf("router: session %s compacted, moves to hub %q", short(key), owner)
-			return owner, true
+			return owner, true, false
 		}
 	}
 
@@ -448,7 +509,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
 			rec.LastSeen = time.Now()
-			return "", false
+			return "", false, false
 		}
 	}
 
@@ -458,7 +519,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		r.mu.Lock()
 		r.noteTokensLocked(conversation, tokens)
 		r.mu.Unlock()
-		return rec.OwnerHub, false
+		return rec.OwnerHub, false, false
 	}
 
 	// The owner is gone: fail over to another reachable hub, keeping the
@@ -466,6 +527,22 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	old := rec.OwnerHub
 	next := r.pickOther(old)
 	if next == "" {
+		// The last account was remote, and this node cannot reach any hub to
+		// continue on it. Serving the raw prefix here would give a second
+		// account the conversation, so refuse instead.
+		if rec.ServingKey != "" && rec.ServingKey != r.Local {
+			r.update(key, func(rec *sessionRecord) {
+				rec.OwnerHub = ""
+				rec.HomeHub = old
+				rec.Epoch++
+				rec.LastSeen = time.Now()
+			})
+			r.mu.Lock()
+			r.noteTokensLocked(conversation, tokens)
+			r.mu.Unlock()
+			log.Printf("router: session %s blocked; serving account %q is unreachable and no hub remains", short(key), rec.ServingKey)
+			return "", false, true
+		}
 		r.update(key, func(rec *sessionRecord) {
 			rec.OwnerHub = ""
 			rec.HomeHub = old
@@ -476,8 +553,9 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		r.noteTokensLocked(conversation, tokens)
 		r.mu.Unlock()
 		log.Printf("router: session %s fell back local; owner %q unreachable", short(key), old)
-		return "", false
+		return "", false, false
 	}
+	var epoch uint64
 	r.update(key, func(rec *sessionRecord) {
 		// Nothing has served this session yet: the new hub is its first
 		// placement, not a move from the failed one.
@@ -488,13 +566,14 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		}
 		rec.OwnerHub = next
 		rec.Epoch++
+		epoch = rec.Epoch
 		rec.LastSeen = time.Now()
 	})
 	r.mu.Lock()
 	r.noteTokensLocked(conversation, tokens)
 	r.mu.Unlock()
-	log.Printf("router: session %s failed over %q -> %q (epoch %d)", short(key), old, next, rec.Epoch+1)
-	return next, false
+	log.Printf("router: session %s failed over %q -> %q (epoch %d)", short(key), old, next, epoch)
+	return next, false, false
 }
 
 // noteTokensLocked records a conversation's context size and evicts the oldest

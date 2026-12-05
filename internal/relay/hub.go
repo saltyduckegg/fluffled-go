@@ -469,7 +469,7 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			return
 		}
 		if h.kindOf(sess) == config.KindHub {
-			h.serveDirect(w, r)
+			h.serveDirect(w, r, h.sourceOf(sess))
 			return
 		}
 		h.route(w, r, sess)
@@ -538,6 +538,18 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 
 	h.mu.Lock()
+	if msg.KeyID != "" && msg.KeyID == h.selfKeyID() {
+		h.mu.Unlock()
+		log.Printf("hub: rejected hello from %q: key_id %q belongs to this hub", msg.ID, msg.KeyID)
+		http.Error(w, "key_id belongs to this hub", http.StatusUnauthorized)
+		return
+	}
+	if msg.SaltFP != "" && h.SaltFP != "" && msg.SaltFP == h.SaltFP {
+		h.mu.Unlock()
+		log.Printf("hub: rejected hello from %q: session salt belongs to this hub", msg.ID)
+		http.Error(w, "session salt belongs to this hub", http.StatusUnauthorized)
+		return
+	}
 	if owner, ok := h.keyIDs[msg.KeyID]; ok && msg.KeyID != "" && owner != msg.ID {
 		h.mu.Unlock()
 		log.Printf("hub: rejected hello from %q: key_id %q already used by %q", msg.ID, msg.KeyID, owner)
@@ -560,10 +572,20 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	if !configured {
 		kind = config.KindNode
 	}
+	var stale *tunnel.Session
+	if old := h.links[msg.ID]; old != nil && old.sess != sess {
+		delete(h.bySession, old.sess)
+		delete(h.kinds, old.sess)
+		stale = old.sess
+	}
 	h.links[msg.ID] = &link{sess: sess, tr: sess.Transport(), kind: kind}
 	h.bySession[sess] = msg.ID
 	h.kinds[sess] = kind
 	h.mu.Unlock()
+	if stale != nil {
+		log.Printf("hub: replaced stale link for %q", msg.ID)
+		_ = stale.Close()
+	}
 
 	switch kind {
 	case config.KindHub:
@@ -608,7 +630,12 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// A node must not forge the hop marker; only a hub peer sets it and that
 	// path is serveDirect.
 	r.Header.Del(edge.HeaderHop)
-	if !h.acceptEpoch(session, r.Header.Get(edge.HeaderEpoch)) {
+	epochOK, malformed := h.acceptEpoch(session, r.Header.Get(edge.HeaderEpoch))
+	if malformed {
+		http.Error(w, "malformed epoch", http.StatusBadRequest)
+		return
+	}
+	if !epochOK {
 		http.Error(w, "stale epoch", http.StatusConflict)
 		return
 	}
@@ -633,7 +660,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			h.serveHere(w, r, session, conversation, body, false)
 			return
 		}
-		if e, ok := h.entryOf(r.Context(), hint); ok && !e.draining && hint != source {
+		if e, ok := h.entryOf(r.Context(), hint); ok && hint != source {
 			if e.role == config.KindHub {
 				if h.servePeer(w, r, session, conversation, body, hint, false, true) {
 					return
@@ -641,8 +668,12 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			} else if h.servePeer(w, r, session, conversation, body, hint, false, false) {
 				return
 			}
-			http.Error(w, "serving node unavailable", http.StatusTooManyRequests)
-			return
+			// The hinted account was there a moment ago but the link just
+			// failed. Treat it as a move: invalidate the cached status and
+			// summarize before another account sees the prefix.
+			h.mu.Lock()
+			delete(h.cached, hint)
+			h.mu.Unlock()
 		}
 		// The serving account is gone: summarize before another key sees it.
 		h.forget(session)
@@ -673,7 +704,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			}
 			h.remember(session, target)
 		}
-		h.serveTarget(w, r, session, conversation, body, target, false)
+		h.serveTarget(w, r, session, conversation, body, target, false, false)
 		return
 	}
 
@@ -683,7 +714,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		return
 	}
 	h.remember(session, target)
-	h.serveTarget(w, r, session, conversation, body, target, false)
+	h.serveTarget(w, r, session, conversation, body, target, false, true)
 }
 
 // placeMoved places an existing session that must leave its previous account.
@@ -695,10 +726,14 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 		return
 	}
 	h.remember(session, target)
-	h.serveTarget(w, r, session, conversation, body, target, true)
+	h.serveTarget(w, r, session, conversation, body, target, true, false)
 }
 
-func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved bool) {
+// serveTarget sends to the chosen account. If that peer fails, an existing
+// session is moved (compressed) and a first placement may be served by the
+// hub's own key without compaction; neither case may forward the raw prefix to
+// a different account.
+func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool) {
 	if target == "" {
 		h.serveHere(w, r, session, conversation, body, moved)
 		return
@@ -710,7 +745,21 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	if h.servePeer(w, r, session, conversation, body, target, moved, hubPeer) {
 		return
 	}
-	http.Error(w, "serving node unavailable", http.StatusTooManyRequests)
+	// The peer was in the pool a moment ago but is unreachable now. Drop its
+	// cached status so a later placement does not pick it again.
+	h.mu.Lock()
+	delete(h.cached, target)
+	h.mu.Unlock()
+
+	if first {
+		// No account has seen this conversation yet: the hub's own key is a
+		// safe first placement and needs no summary.
+		h.serveHere(w, r, session, conversation, body, false)
+		return
+	}
+	// The session already has a serving account: serving here is a move, so
+	// prepare must summarize it or refuse with 503.
+	h.serveHere(w, r, session, conversation, body, true)
 }
 
 // serveHere sends the request upstream with this hub's own key.
@@ -729,7 +778,12 @@ func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, convers
 
 // serveDirect serves a request that arrived over a hub peer link with this
 // hub's own key. It never routes and never compacts: the sender is terminal.
-func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request) {
+func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string) {
+	if from := r.Header.Get(edge.HeaderFrom); from != "" && from != source {
+		log.Printf("hub: rejected hub egress from %q claiming %q", source, from)
+		http.Error(w, "sender does not match the authenticated hub", http.StatusForbidden)
+		return
+	}
 	if hop := r.Header.Get(edge.HeaderHop); hop != "" {
 		n, err := strconv.Atoi(hop)
 		if err != nil || n < 1 {
@@ -799,21 +853,23 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 
 // acceptEpoch records a node's owner-change counter. Within one boot a lower
 // counter is stale; a different boot is a restarted node and resets the record.
-func (h *Hub) acceptEpoch(session, header string) bool {
-	boot, epoch, ok := parseEpoch(header)
-	if !ok {
-		return true // legacy node
+// A non-empty header that does not parse is malformed.
+func (h *Hub) acceptEpoch(session, header string) (ok bool, malformed bool) {
+	if header == "" {
+		return true, false // legacy node
+	}
+	boot, epoch, parsed := parseEpoch(header)
+	if !parsed {
+		return false, true
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	rec, known := h.epochs[session]
-	if known && rec.boot == boot {
-		if epoch < rec.epoch {
-			return false
-		}
+	if known && rec.boot == boot && epoch < rec.epoch {
+		return false, false
 	}
 	h.epochs[session] = epochRecord{boot: boot, epoch: epoch}
-	return true
+	return true, false
 }
 
 func parseEpoch(v string) (boot string, epoch uint64, ok bool) {

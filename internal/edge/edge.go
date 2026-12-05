@@ -103,7 +103,10 @@ type Forwarder interface {
 	// account key that a session and its subagents share; conversation is the
 	// one conversation whose context growth is being tracked. moved reports that
 	// an existing session is being moved off the account that served it.
-	Target(affinity, conversation string, tokens int) (peer string, moved bool)
+	// blocked reports that an existing session cannot continue on any account
+	// this node can reach; the edge must refuse it rather than serve the raw
+	// prefix with the local key.
+	Target(affinity, conversation string, tokens int) (peer string, moved bool, blocked bool)
 	// Failover is called after a 429 that is not the burst limiter: the plan is
 	// spent, so the session may move.
 	Failover(ctx context.Context, session string) string
@@ -230,7 +233,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// A session that already lives elsewhere goes there, before anything else.
 	if fwd := e.forwarder(); !forwarded && fwd != nil {
-		if peer, moved := fwd.Target(sid, conversation, len(body)/4); peer != "" {
+		peer, moved, blocked := fwd.Target(sid, conversation, len(body)/4)
+		if blocked {
+			// The session's previous account is unreachable and this node
+			// cannot summarize, so the raw prefix must not be served here.
+			http.Error(w, "session account is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if peer != "" {
 			if moved {
 				SetMoved(r.Header)
 			}

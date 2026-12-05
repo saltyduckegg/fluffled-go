@@ -150,9 +150,7 @@ func startNode(cfg *config.Config, e *edge.Edge, handler http.Handler, localStat
 func joinHubLoop(ctx context.Context, router *relay.NodeRouter, base relay.HelloInfo, l *relay.HubLink, handler http.Handler) {
 	backoff := time.Second
 	for {
-		info := base
-		info.Token = l.Token
-		sess, _, err := relay.Join(ctx, l.Addr, l.Fingerprint, l.ID, info)
+		sess, err := router.JoinLink(ctx, l, base)
 		if err != nil {
 			log.Printf("join hub %q: %v (retry in %s)", l.ID, err, backoff)
 			time.Sleep(backoff)
@@ -164,7 +162,7 @@ func joinHubLoop(ctx context.Context, router *relay.NodeRouter, base relay.Hello
 		log.Printf("joined hub %q at %s (target %.0f%%)", l.ID, l.Addr, router.TargetPct*100)
 
 		linkCtx, cancelLink := context.WithCancel(ctx)
-		go pollDraining(linkCtx, router, l.ID)
+		go router.PollLink(linkCtx, l.ID, 10*time.Second, 5*time.Second, 5*time.Second)
 
 		// Serve the whole mux, so the hub can also read this node's /status
 		// and place new sessions by pace instead of guessing.
@@ -177,22 +175,8 @@ func joinHubLoop(ctx context.Context, router *relay.NodeRouter, base relay.Hello
 	}
 }
 
-// pollDraining learns a hub's drain flag over its link, so a new session does
-// not pick a hub that is about to restart.
-func pollDraining(ctx context.Context, router *relay.NodeRouter, id string) {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-	for {
-		if draining, ok := router.ProbeDraining(ctx, id); ok {
-			router.SetDraining(id, draining)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
+// pollDraining is now NodeRouter.PollLink: it bounds each probe so a hung hub
+// is marked unhealthy instead of staying a new-session candidate.
 
 func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) (health.Status, bool), mux *http.ServeMux, statusHandler http.Handler, register func(*relay.Hub)) {
 	cert, err := tlsutil.LoadOrCreate(cfg.TLSCert, cfg.TLSKey)

@@ -284,7 +284,7 @@ func TestNewSessionPicksOwnerUniformly(t *testing.T) {
 	}
 	counts := map[string]int{}
 	for i := 0; i < 1000; i++ {
-		owner, _ := r.Target(fmt.Sprintf("s%d", i), fmt.Sprintf("s%d", i), 100)
+		owner, _, _ := r.Target(fmt.Sprintf("s%d", i), fmt.Sprintf("s%d", i), 100)
 		counts[owner]++
 	}
 	if counts["hub-a"] < 400 || counts["hub-a"] > 600 || counts["hub-b"] < 400 || counts["hub-b"] > 600 {
@@ -307,7 +307,7 @@ func TestNewSessionPicksOwnerUniformly(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for n := 0; n < 10; n++ {
-		owner, _ := r2.Target(fmt.Sprintf("n%d", n), fmt.Sprintf("n%d", n), 100)
+		owner, _, _ := r2.Target(fmt.Sprintf("n%d", n), fmt.Sprintf("n%d", n), 100)
 		seen[owner] = true
 	}
 	if !seen["hub-a"] || !seen["hub-b"] {
@@ -358,14 +358,14 @@ func TestNodeRouterFailsOverAndNeverReclaims(t *testing.T) {
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 
-	owner, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100)
 	if owner != "hub-a" {
 		t.Fatalf("first owner = %q; want hub-a", owner)
 	}
 	r.update("s1", func(rec *sessionRecord) { rec.ServingKey = "node-c" })
 
 	r.SetLinkHealthy("hub-a", false)
-	owner, _ = r.Target("s1", "s1", 100)
+	owner, _, _ = r.Target("s1", "s1", 100)
 	if owner != "hub-b" {
 		t.Fatalf("failover owner = %q; want hub-b", owner)
 	}
@@ -379,13 +379,13 @@ func TestNodeRouterFailsOverAndNeverReclaims(t *testing.T) {
 
 	// A comes back but does not reclaim the session.
 	r.SetLinkHealthy("hub-a", true)
-	owner, _ = r.Target("s1", "s1", 100)
+	owner, _, _ = r.Target("s1", "s1", 100)
 	if owner != "hub-b" {
 		t.Fatalf("owner after A recovered = %q; want hub-b", owner)
 	}
 
 	// A new session may pick A again.
-	owner, _ = r.Target("s2", "s2", 100)
+	owner, _, _ = r.Target("s2", "s2", 100)
 	if owner != "hub-a" {
 		t.Fatalf("new session owner = %q; want hub-a", owner)
 	}
@@ -467,6 +467,33 @@ func TestHubLinkIsTerminalAndHopGuard(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusLoopDetected {
 		t.Fatalf("hop 2 status = %d; want 508", resp.StatusCode)
+	}
+
+	// A forged sender id is refused; the authenticated hub id is accepted.
+	forged, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(`{}`))
+	forged.Header.Set(edge.HeaderHop, "1")
+	forged.Header.Set(edge.HeaderFrom, "hub-forged")
+	forgedResp, err := l.tr.RoundTrip(forged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, forgedResp.Body)
+	_ = forgedResp.Body.Close()
+	if forgedResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("forged From status = %d; want 403", forgedResp.StatusCode)
+	}
+
+	valid, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(`{}`))
+	valid.Header.Set(edge.HeaderHop, "1")
+	valid.Header.Set(edge.HeaderFrom, "hub-a")
+	validResp, err := l.tr.RoundTrip(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, validResp.Body)
+	_ = validResp.Body.Close()
+	if validResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid From status = %d; want 200", validResp.StatusCode)
 	}
 }
 
@@ -638,6 +665,12 @@ func TestIdentityUniquenessAtHello(t *testing.T) {
 	if _, err := join("node-c", "nca", HelloInfo{ID: "node-c", Role: config.KindNode, KeyID: "node-c", ClusterID: testCluster, SaltFP: "salt-laptop"}); err == nil {
 		t.Fatal("a reused session salt was accepted")
 	}
+	if _, err := join("node-c", "nca", HelloInfo{ID: "node-c", Role: config.KindNode, KeyID: "hub-a", ClusterID: testCluster, SaltFP: "salt-c"}); err == nil {
+		t.Fatal("the hub's own key_id was accepted as a peer key_id")
+	}
+	if _, err := join("node-c", "nca", HelloInfo{ID: "node-c", Role: config.KindNode, KeyID: "node-c", ClusterID: testCluster, SaltFP: h.hub.SaltFP}); err == nil {
+		t.Fatal("the hub's own session salt was accepted as a peer salt")
+	}
 }
 
 // AC12: a draining hub refuses new sessions but keeps serving existing ones,
@@ -692,7 +725,7 @@ func TestDrainMovesNewSessions(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	if owner, _ := r.Target("fresh", "fresh", 100); owner != "hub-b" {
+	if owner, _, _ := r.Target("fresh", "fresh", 100); owner != "hub-b" {
 		t.Fatalf("new owner = %q; want hub-b while hub-a drains", owner)
 	}
 }
@@ -760,7 +793,7 @@ func TestDraining503RetriesAsFirstPlacement(t *testing.T) {
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 
-	owner, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100)
 	if owner != "hub-a" {
 		t.Fatalf("owner = %q; want hub-a", owner)
 	}
@@ -782,4 +815,338 @@ func TestDraining503RetriesAsFirstPlacement(t *testing.T) {
 func readAll(resp *http.Response) string {
 	b, _ := io.ReadAll(resp.Body)
 	return string(b)
+}
+
+// Finding 1: the id the hub answers with is authoritative; a legacy hub block
+// without an id must not put the address into the owner header.
+func TestLegacyHubIdFromHelloIsAuthoritative(t *testing.T) {
+	h := newHubRig(t, "hub-real", 0.2, 0.8, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "la"}}, nil)
+	link := &HubLink{ID: "legacy.example:9443", Addr: h.addr, Fingerprint: h.fp, Token: "la"}
+	if link.ID == h.id {
+		t.Fatal("test link already has the authoritative id")
+	}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	sess, err := r.JoinLink(context.Background(), link, HelloInfo{
+		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
+	})
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	defer sess.Close()
+	if link.ID != "hub-real" {
+		t.Fatalf("link id = %q; want the id the hub answered with", link.ID)
+	}
+	owner, _, blocked := r.Target("s1", "s1", 100)
+	if blocked || owner != "hub-real" {
+		t.Fatalf("owner = %q blocked=%v; want hub-real", owner, blocked)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	if !r.Forward(rec, req, []byte(`{}`), owner) {
+		t.Fatal("Forward did not handle the request")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200 (a legacy link must not be rejected as a wrong owner)", rec.Code)
+	}
+}
+
+// Finding 2: a duplicate hello closes the previous session; a reconnect works.
+func TestDuplicateHelloReplacesStaleLink(t *testing.T) {
+	h := newHubRig(t, "hub-a", 0.2, 0.8, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "la"}}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	join := func() *tunnel.Session {
+		sess, _, err := Join(ctx, h.addr, h.fp, "hub-a", HelloInfo{ID: "laptop", Token: "la", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop"})
+		if err != nil {
+			t.Fatalf("join: %v", err)
+		}
+		return sess
+	}
+	first := join()
+	eventually(t, func() bool {
+		h.hub.mu.Lock()
+		defer h.hub.mu.Unlock()
+		return h.hub.links["laptop"] != nil
+	})
+	h.hub.mu.Lock()
+	firstLink := h.hub.links["laptop"]
+	h.hub.mu.Unlock()
+	second := join()
+	eventually(t, func() bool {
+		h.hub.mu.Lock()
+		defer h.hub.mu.Unlock()
+		return h.hub.links["laptop"] != nil && h.hub.links["laptop"] != firstLink
+	})
+
+	// The old session must not keep serving.
+	oldReq, _ := http.NewRequest(http.MethodPost, "http://hub-a/v1/chat/completions", strings.NewReader(`{}`))
+	oldReq.Header.Set("X-Opencode-Session", "old")
+	oldCtx, oldCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer oldCancel()
+	oldReq = oldReq.WithContext(oldCtx)
+	if resp, err := first.Transport().RoundTrip(oldReq); err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			t.Fatal("the replaced session still served a request")
+		}
+	}
+
+	if code, err := sessionStatus(second, "new", ""); err != nil || code != http.StatusOK {
+		t.Fatalf("new session status = %d, %v; want 200", code, err)
+	}
+
+	// A clean reconnect also gets a working link.
+	_ = second.Close()
+	eventually(t, func() bool {
+		h.hub.mu.Lock()
+		defer h.hub.mu.Unlock()
+		return h.hub.links["laptop"] == nil
+	})
+	third := join()
+	defer third.Close()
+	if code, err := sessionStatus(third, "again", ""); err != nil || code != http.StatusOK {
+		t.Fatalf("reconnected session status = %d, %v; want 200", code, err)
+	}
+}
+
+func sessionStatus(sess *tunnel.Session, sessionID, epoch string) (int, error) {
+	req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", sessionID)
+	if epoch != "" {
+		req.Header.Set(edge.HeaderEpoch, epoch)
+	}
+	resp, err := sess.Transport().RoundTrip(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
+}
+
+// Finding 4: a serving hint whose link disappeared after its status was cached
+// is a move: summarize or refuse, never 429 and never the raw prefix.
+func TestHintedPeerUnreachableBecomesMove(t *testing.T) {
+	var calls int32
+	b := newHubRig(t, "hub-b", 0.2, 0.8, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, countingCompactor(t, &calls))
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	nodeC := startHubSession(t, b.hub, "node-c", "ncb", http.NotFoundHandler())
+
+	// The hint resolved a moment ago, then the link dropped.
+	b.hub.mu.Lock()
+	b.hub.cached["node-c"] = statusEntry{s: statusAt(0.2, 0.8), key: "node-c", role: config.KindNode, at: time.Now()}
+	b.hub.mu.Unlock()
+	_ = nodeC.Close()
+	eventually(t, func() bool {
+		b.hub.mu.Lock()
+		defer b.hub.mu.Unlock()
+		return b.hub.links["node-c"] == nil
+	})
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-a")
+	req.Header.Set(edge.HeaderServedBy, "node-c")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want the move to summarize (200)", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("compactor called %d times; want 1", got)
+	}
+	if got := string(<-b.up.bodies); strings.Contains(got, "PREFIX") || !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("upstream body = %q; want a summary without the original prefix", got)
+	}
+}
+
+// Finding 5a: a failed target on a first placement falls back to the hub's own
+// key without compaction.
+func TestFirstPlacementPeerFailureFallsBackLocally(t *testing.T) {
+	var calls int32
+	b := newHubRig(t, "hub-b", 0.95, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, countingCompactor(t, &calls))
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	b.hub.mu.Lock()
+	b.hub.cached["node-c"] = statusEntry{s: statusAt(0.01, 0.99), key: "node-c", role: config.KindNode, at: time.Now()}
+	b.hub.mu.Unlock()
+
+	body := `{"model":"m","messages":[{"role":"user","content":"first"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "fresh")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want 200 from the hub's own key", resp.StatusCode)
+	}
+	if got := string(<-b.up.bodies); got != body {
+		t.Fatalf("first-placement body = %q; want the full body", got)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor called %d times; a first placement must not compact", got)
+	}
+}
+
+// Finding 5b: a failed target on an existing session is a move: summarize, or
+// refuse when no compactor exists.
+func TestKnownSessionPeerFailureSummarizes(t *testing.T) {
+	var calls int32
+	b := newHubRig(t, "hub-b", 0.95, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, countingCompactor(t, &calls))
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	b.hub.mu.Lock()
+	b.hub.affinity["known"] = "node-c"
+	b.hub.cached["node-c"] = statusEntry{s: statusAt(0.01, 0.99), key: "node-c", role: config.KindNode, at: time.Now()}
+	b.hub.mu.Unlock()
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "known")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want 200 after a summary", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("compactor called %d times; want 1", got)
+	}
+	if got := string(<-b.up.bodies); strings.Contains(got, "PREFIX") || !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("upstream body = %q; want a summary without the original prefix", got)
+	}
+}
+
+// Finding 5b: without a compactor a failed target on an existing session is
+// refused with 503 rather than serving the raw prefix locally.
+func TestKnownSessionPeerFailureWithoutCompactorIs503(t *testing.T) {
+	b := newHubRig(t, "hub-b", 0.95, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, nil)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	b.hub.mu.Lock()
+	b.hub.affinity["known"] = "node-c"
+	b.hub.cached["node-c"] = statusEntry{s: statusAt(0.01, 0.99), key: "node-c", role: config.KindNode, at: time.Now()}
+	b.hub.mu.Unlock()
+
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"x"}]}`))
+	req.Header.Set("X-Opencode-Session", "known")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 when a move cannot be summarized", resp.StatusCode)
+	}
+	select {
+	case got := <-b.up.auth:
+		t.Fatalf("upstream was called (%q) without a summary", got)
+	default:
+	}
+}
+
+// Finding 6: a session last served remotely cannot fall back to the local key
+// when no hub is reachable; the router blocks it so the edge can return 503.
+func TestRemoteServingSessionBlocksLocalFallback(t *testing.T) {
+	linkA := &HubLink{ID: "hub-a", Healthy: false, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: false, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.sessions["remote"] = &sessionRecord{OwnerHub: "hub-a", ServingKey: "node-c", Boot: r.boot, Epoch: 1}
+	id, moved, blocked := r.Target("remote", "remote", 100)
+	if id != "" || moved || !blocked {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want a blocked local fallback", id, moved, blocked)
+	}
+
+	r.sessions["local"] = &sessionRecord{OwnerHub: "", ServingKey: "laptop", Boot: r.boot, Epoch: 1}
+	id, moved, blocked = r.Target("local", "local", 100)
+	if id != "" || moved || blocked {
+		t.Fatalf("local Target = %q moved=%v blocked=%v; want local serving", id, moved, blocked)
+	}
+}
+
+// Finding 7: a hung status probe marks the link unhealthy after two failures
+// and healthy again after one success plus the hysteresis.
+func TestHealthPollMarksHungHubUnhealthy(t *testing.T) {
+	var hang atomic.Bool
+	hang.Store(true)
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if hang.Load() {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		return statusResponse(50, 0.9), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.PollLink(ctx, "hub-a", 10*time.Millisecond, 5*time.Millisecond, 20*time.Millisecond)
+
+	eventually(t, func() bool { return !r.linkHealthy("hub-a") })
+	hang.Store(false)
+	eventually(t, func() bool { return r.linkHealthy("hub-a") })
+}
+
+// Finding 9: a malformed epoch is refused with 400, and a stale epoch with 409.
+func TestEpochRejectsStaleAndMalformed(t *testing.T) {
+	h := newHubRig(t, "hub-a", 0.2, 0.8, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "la"}}, nil)
+	laptop := startHubSession(t, h.hub, "laptop", "la", http.NotFoundHandler())
+	defer laptop.Close()
+
+	if code, err := sessionStatus(laptop, "s1", "boot-2"); err != nil || code != http.StatusOK {
+		t.Fatalf("first epoch status = %d, %v; want 200", code, err)
+	}
+	if code, err := sessionStatus(laptop, "s1", "boot-1"); err != nil || code != http.StatusConflict {
+		t.Fatalf("stale epoch status = %d, %v; want 409", code, err)
+	}
+	if code, err := sessionStatus(laptop, "s1", "nonsense"); err != nil || code != http.StatusBadRequest {
+		t.Fatalf("malformed epoch status = %d, %v; want 400", code, err)
+	}
+	if code, err := sessionStatus(laptop, "s1", "boot-3"); err != nil || code != http.StatusOK {
+		t.Fatalf("newer epoch status = %d, %v; want 200", code, err)
+	}
 }

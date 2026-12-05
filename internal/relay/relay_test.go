@@ -275,7 +275,7 @@ func TestForwardedRequestNeverMovesAgain(t *testing.T) {
 
 type fakeFwd struct{ moved *bool }
 
-func (f fakeFwd) Target(string, string, int) (string, bool) { return "hub", false }
+func (f fakeFwd) Target(string, string, int) (string, bool, bool) { return "hub", false, false }
 func (f fakeFwd) Failover(context.Context, string) string {
 	*f.moved = true
 	return "hub"
@@ -394,14 +394,14 @@ func TestSubagentDoesNotResetTheParentContext(t *testing.T) {
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["aff"] = &sessionRecord{OwnerHub: "node", ServingKey: "node", Boot: r.boot, Epoch: 1}
 
-	if _, moved := r.Target("aff", "parent", 4000); moved {
+	if _, moved, _ := r.Target("aff", "parent", 4000); moved {
 		t.Fatal("a new conversation moved")
 	}
-	if _, moved := r.Target("aff", "child", 150); moved {
+	if _, moved, _ := r.Target("aff", "child", 150); moved {
 		t.Fatal("a subagent looked like a parent compaction")
 	}
 	// A real collapse of the parent must still move the session.
-	if _, moved := r.Target("aff", "parent", 200); !moved {
+	if _, moved, _ := r.Target("aff", "parent", 200); !moved {
 		t.Fatal("a real compaction did not move")
 	}
 

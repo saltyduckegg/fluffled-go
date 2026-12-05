@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 
 	"github.com/saltyduckegg/fluffled-go/internal/config"
@@ -72,6 +73,24 @@ func Join(ctx context.Context, addr, fingerprint, host string, info HelloInfo) (
 	return sess, out.ID, nil
 }
 
+// JoinLink dials one configured hub, lets the id it answers with in /hello
+// become authoritative, and records the live session on the link. The
+// configured id is only a provisional label: a legacy "hub" block has no id at
+// all, and the hub may call itself something else.
+func (r *NodeRouter) JoinLink(ctx context.Context, l *HubLink, info HelloInfo) (*tunnel.Session, error) {
+	info.Token = l.Token
+	sess, peerID, err := Join(ctx, l.Addr, l.Fingerprint, l.ID, info)
+	if err != nil {
+		return nil, err
+	}
+	if peerID == "" {
+		peerID = l.ID
+	}
+	r.RenameLink(l, peerID)
+	r.SetLink(peerID, sess, true)
+	return sess, nil
+}
+
 // DialPeer dials a kind-hub peer, registers it as a terminal link, and returns
 // the session so the caller can serve reverse requests on it.
 func (h *Hub) DialPeer(ctx context.Context, p config.Peer) (*tunnel.Session, error) {
@@ -95,9 +114,19 @@ func (h *Hub) DialPeer(ctx context.Context, p config.Peer) (*tunnel.Session, err
 		return nil, fmt.Errorf("hub peer %q answered as %q", p.ID, peerID)
 	}
 	h.mu.Lock()
+	var stale *tunnel.Session
+	if old := h.links[peerID]; old != nil && old.sess != sess {
+		delete(h.bySession, old.sess)
+		delete(h.kinds, old.sess)
+		stale = old.sess
+	}
 	h.links[peerID] = &link{sess: sess, tr: sess.Transport(), kind: config.KindHub}
 	h.bySession[sess] = peerID
 	h.kinds[sess] = config.KindHub
 	h.mu.Unlock()
+	if stale != nil {
+		log.Printf("hub: replaced stale link for %q", peerID)
+		_ = stale.Close()
+	}
 	return sess, nil
 }

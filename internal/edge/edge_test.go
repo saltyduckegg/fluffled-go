@@ -17,6 +17,7 @@ const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddee
 
 type recordingFwd struct {
 	moved        bool
+	blocked      bool
 	peer         string
 	failoverTo   string
 	called       bool
@@ -28,10 +29,10 @@ type recordingFwd struct {
 	conversation string
 }
 
-func (f *recordingFwd) Target(affinity, conversation string, tokens int) (string, bool) {
+func (f *recordingFwd) Target(affinity, conversation string, tokens int) (string, bool, bool) {
 	f.affinity = affinity
 	f.conversation = conversation
-	return f.peer, f.moved
+	return f.peer, f.moved, f.blocked
 }
 func (f *recordingFwd) Failover(context.Context, string) string {
 	f.failover = true
@@ -173,6 +174,32 @@ func TestForgedInternalHeadersAreStripped(t *testing.T) {
 		if v := got.Get(h); v != "" {
 			t.Fatalf("upstream saw forged %s = %q", h, v)
 		}
+	}
+}
+
+func TestBlockedTargetReturns503(t *testing.T) {
+	fwd := &recordingFwd{blocked: true}
+	e, err := New(&config.Config{
+		ID:          "n",
+		KeyID:       "n",
+		Provider:    config.Provider{BaseURL: "http://127.0.0.1:1", SessionHeader: "X-Session-Id"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Fwd = fwd
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Session-Id", "s1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 when the session is blocked", rec.Code)
+	}
+	if fwd.called {
+		t.Fatal("a blocked session was forwarded")
 	}
 }
 
