@@ -83,7 +83,10 @@ func (r *NodeRouter) JoinLink(ctx context.Context, l *HubLink, info HelloInfo) (
 	if err != nil {
 		return nil, err
 	}
-	if peerID == "" {
+	if peerID == "" || peerID == info.ID {
+		// An old hub echoes the node's id in /hello instead of its own. Keep
+		// the configured/provisional label so the owner id never becomes this
+		// node's id (which would turn follow-up requests into local serving).
 		peerID = l.ID
 	}
 	r.RenameLink(l, peerID)

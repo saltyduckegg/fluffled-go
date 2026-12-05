@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -851,6 +852,133 @@ func TestLegacyHubIdFromHelloIsAuthoritative(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d; want 200 (a legacy link must not be rejected as a wrong owner)", rec.Code)
 	}
+}
+
+// Finding: an old hub echoes the node id in /hello. That must not rename the
+// link to the node's own id, or follow-up requests are served locally.
+func TestLegacyHubEchoDoesNotBecomeOwnerID(t *testing.T) {
+	oldUp := newUpstream(http.StatusOK)
+	localUp := newUpstream(http.StatusOK)
+	addr, fp := startFakeOldHub(t, oldUp)
+
+	dir := t.TempDir()
+	keyFile := dir + "/key.txt"
+	if err := os.WriteFile(keyFile, []byte("node-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := dir + "/config.json"
+	cfgBody := fmt.Sprintf(`{
+		"id": "laptop",
+		"role": "node",
+		"listen": "127.0.0.1:0",
+		"provider": {"base_url": "http://127.0.0.1:1", "session_header": "X-Opencode-Session"},
+		"key_file": %q,
+		"key_id": "laptop",
+		"session_salt": %q,
+		"hub": {"addr": %q, "token": "legacy-token", "fingerprint": %q}
+	}`, keyFile, testSalt, addr, fp)
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load legacy config: %v", err)
+	}
+	hubs := cfg.HubList()
+	if len(hubs) != 1 {
+		t.Fatalf("legacy HubList = %d hubs; want 1", len(hubs))
+	}
+	// The legacy block has no id, so the address is its provisional label.
+	if hubs[0].ID != addr {
+		t.Fatalf("provisional hub id = %q; want %q", hubs[0].ID, addr)
+	}
+
+	link := &HubLink{ID: hubs[0].ID, Addr: hubs[0].Addr, Token: hubs[0].Token, Fingerprint: hubs[0].Fingerprint}
+	router := NewNodeRouter(cfg.ID, []*HubLink{link}, cfg.Target, cfg.Policy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	router.SessionHeader = cfg.Provider.SessionHeader
+	sess, err := router.JoinLink(context.Background(), link, HelloInfo{
+		ID: cfg.ID, Role: config.KindNode, KeyID: cfg.KeyID, ClusterID: cfg.ClusterID,
+		SaltFP: SaltFingerprint(cfg.SessionSalt),
+	})
+	if err != nil {
+		t.Fatalf("join legacy hub: %v", err)
+	}
+	defer sess.Close()
+	if link.ID != hubs[0].ID {
+		t.Fatalf("link id = %q; an old hub's echo must not override the configured id", link.ID)
+	}
+
+	nodeEdge := newEdge(t, "laptop", localUp.srv.URL)
+	nodeEdge.SetForwarder(router)
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("X-Opencode-Session", "s1")
+		nodeEdge.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d status = %d; want 200", i+1, rec.Code)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case got := <-oldUp.auth:
+			if got != "Bearer old-hub-key" {
+				t.Fatalf("old hub upstream saw %q", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("request %d was not forwarded to the old hub", i+1)
+		}
+	}
+	select {
+	case got := <-localUp.auth:
+		t.Fatalf("a request was served locally with the node key (%q)", got)
+	default:
+	}
+}
+
+// startFakeOldHub speaks the pre-dual-hub /hello contract: it answers with the
+// node's id and serves relayed requests with its own key.
+func startFakeOldHub(t *testing.T, up *upstream) (addr, fingerprint string) {
+	t.Helper()
+	dir := t.TempDir()
+	cert, err := tlsutil.LoadOrCreate(dir+"/cert.pem", dir+"/key.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	hubEdge := newEdge(t, "old-hub", up.srv.URL)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				s, err := tunnel.Wrap(conn)
+				if err != nil {
+					return
+				}
+				_ = s.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/hello" {
+						hubEdge.ServeHTTP(w, r)
+						return
+					}
+					var msg struct {
+						ID string `json:"id"`
+					}
+					_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&msg)
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]string{"id": msg.ID})
+				}))
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), tlsutil.Fingerprint(cert)
 }
 
 // Finding 2: a duplicate hello closes the previous session; a reconnect works.
