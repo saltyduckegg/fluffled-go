@@ -1,45 +1,90 @@
-# Trinitydeepseek1017
+# Fluffle
 
-A multi-node router for OpenCode Go, built so that every request leaves from the
-machine that owns the key it uses.
+A router for OpenCode Go that lets several accounts on several machines share
+traffic without any key leaving the machine that owns it. Each request is served
+by a node using its own credential, so an account never sees another account's
+egress address.
 
-## The idea
-
-Each machine (a *node*) holds exactly one OpenCode Go key and has its own public
-egress IP. A request starts on the node where OpenCode runs and is served by that
-node's key. Only when that key reaches its limit does the request travel to
-another node, which then sends it upstream with its own key and its own IP.
-
-No key ever leaves the machine that owns it.
+Fluffle is the project name; new builds are `fluffled`. The already-deployed
+service names and a few legacy wire identifiers are unchanged for now, because
+renaming them would force a coordinated redeploy (see
+[Compatibility](#compatibility)).
 
 ```
-node-1 (local PC)  ──▶ opencode.ai          local key, local IP
-node-2 (cloud hub) ──▶ opencode.ai          cloud key, cloud IP
-node-3 (other)     ──▶ opencode.ai          its key, its IP
+laptop ──TLS──▶ hub (public) ──▶ opencode.ai
+node-c ──TLS──▶ hub
 ```
 
-## Rules
+## How it behaves
 
-| Moment | Action |
+| Moment | What happens |
 |---|---|
-| New session | start on the local node |
-| Session in progress, home node has headroom | stay put |
-| Home node below threshold | force a move |
-| Context collapses (compaction) | move home to local, if it has room |
-| Every node below threshold | fail with a detailed error |
+| New session | placed on the node with the highest deadline pressure (see below) |
+| Same session later | stays on that node; only a cold point moves it |
+| Context collapses (>50%) | the client compacted, so the session may move |
+| A plan is spent (`429`) | the session may move to another account |
+| Burst rate limit (`rate_limit_error`) | passed through unchanged; waiting clears it |
+| A session moves | the receiving account gets a summary, not the original prefix |
 
-A session sticks to the node whose prompt cache is warm. Moving it mid-session
-rebuilds that cache, which costs far more than the request itself.
+Deadline pressure is `pace = (target − monthly used) / days until reset`. A node
+that must spend to reach `target` before its reset attracts traffic; one that is
+already there does not. The hub applies the same score to itself and to every
+node connected to it, so a request arriving from a node is placed globally, not
+just locally.
 
-## Status
+The summary that stands in for a moved session is cached per session (cut plus a
+prefix hash, LRU bounded by `compact.cache_size`), so later turns of a
+session that already moved reuse it instead of calling the summariser again.
 
-Milestone 0: the probe. `cmd/probe` is a pass-through that records the exact
-request headers and the tail of the streamed response, so we can confirm where
-`opencode.allowance` appears before building the router around it.
+A node rejoins its hub on its own after a drop, with a backoff, and serves
+locally with its own key while the tunnel is down.
 
 ## Layout
 
 ```
-cmd/probe/     M0 traffic probe (pass-through, logs headers and stream tail)
-internal/      router packages (added from M1 on)
+cmd/fluffled/     the daemon; the config's role selects hub or node
+cmd/keytool/      seals a credential file with a passphrase
+cmd/probe/        M0 traffic probe, kept for diagnosing the upstream
+cmd/sim/          routing simulation
+internal/edge/    OpenAI-compatible entry, key injection, session rewrite, 429 split
+internal/meter/   allowance parsing and the three windows
+internal/usage/   /v1/usage client
+internal/tunnel/  yamux link, HTTP over streams
+internal/relay/   hub routing, node-side placement, affinity
+internal/health/  pace, usability, the move policy
+internal/compact/ MiniMax summariser and its cache
+internal/secret/  AES-GCM credential files
+internal/tlsutil/ self-signed certificate and fingerprint pinning
 ```
+
+## Run
+
+See [DEPLOY.md](DEPLOY.md) for the topology and the deployed builds, and
+[CLIENT.md](CLIENT.md) for pointing an OpenCode client at a node.
+
+```sh
+go build -o bin/fluffled ./cmd/fluffled
+./bin/fluffled -config config.json
+curl http://127.0.0.1:8787/status
+```
+
+## Test
+
+```sh
+go vet ./...
+go test ./...
+```
+
+## Compatibility
+
+The rename is deliberately partial. The running deployment still uses the
+pre-rename `noded` binaries, the `TrinityNode` scheduled task, the
+`trinity-node` systemd unit, and the `/home/trinity` paths on node-c. Sealed key
+files still start with `trinity-key-v1`, and the passphrase variable is still
+`TRINITY_KEY_PASSPHRASE`.
+
+On the wire, a relayed request is now identified by the authenticated tunnel
+rather than by a synthetic header. The only internal header left is
+`X-Fluffle-Moved`, which marks a quota move; the old `X-Trinity-Moved` is still
+read and written while older nodes are connected. Remove the legacy names once
+every node runs this build.

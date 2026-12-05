@@ -1,0 +1,356 @@
+package compact
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func body(msgs ...string) []byte {
+	var out []map[string]any
+	for i, s := range msgs {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		out = append(out, map[string]any{"role": role, "content": s})
+	}
+	b, _ := json.Marshal(map[string]any{"model": "m", "messages": out, "tools": []any{}})
+	return b
+}
+
+func TestRewriteKeepsSystemAndTail(t *testing.T) {
+	b, _ := json.Marshal(map[string]any{
+		"model": "m",
+		"messages": []map[string]any{
+			{"role": "system", "content": "you are a bot"},
+			{"role": "user", "content": "one"},
+			{"role": "assistant", "content": "two"},
+			{"role": "user", "content": "three"},
+			{"role": "assistant", "content": "four"},
+		},
+	})
+	p, err := Parse(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := p.PlanCut(2)
+	if cut != 3 {
+		t.Fatalf("cut = %d, want 3", cut)
+	}
+	out, err := p.Rewrite("SUMMARY", cut)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got struct {
+		Model    string `json:"model"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Model != "m" {
+		t.Fatalf("model field lost: %q", got.Model)
+	}
+	if len(got.Messages) != 4 {
+		t.Fatalf("got %d messages, want system + summary + 2", len(got.Messages))
+	}
+	if got.Messages[0].Role != "system" {
+		t.Fatalf("first is %q", got.Messages[0].Role)
+	}
+	if !strings.Contains(got.Messages[1].Content, "SUMMARY") {
+		t.Fatalf("summary missing: %q", got.Messages[1].Content)
+	}
+	if got.Messages[3].Content != "four" {
+		t.Fatalf("tail lost: %+v", got.Messages)
+	}
+}
+
+func TestCutNeverStartsOnToolResult(t *testing.T) {
+	var msgs []map[string]any
+	msgs = append(msgs, map[string]any{"role": "system", "content": "s"})
+	for i := 0; i < 6; i++ {
+		msgs = append(msgs, map[string]any{"role": "user", "content": fmt.Sprintf("u%d", i)})
+		msgs = append(msgs, map[string]any{"role": "assistant", "content": "", "tool_calls": []any{
+			map[string]any{"id": fmt.Sprintf("c%d", i), "type": "function"},
+		}})
+		msgs = append(msgs, map[string]any{"role": "tool", "tool_call_id": fmt.Sprintf("c%d", i), "content": "r"})
+	}
+	b, _ := json.Marshal(map[string]any{"model": "m", "messages": msgs})
+	p, _ := Parse(b)
+
+	for _, keep := range []int{1, 2, 3, 4, 5} {
+		cut := p.PlanCut(keep)
+		if cut > 0 && roleOf(p.Messages[cut]) == "tool" {
+			t.Fatalf("keep=%d cut=%d lands on a tool result", keep, cut)
+		}
+	}
+}
+
+func TestQuotaParsing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/token_plan/remains" {
+			t.Errorf("path %q", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer k" {
+			t.Errorf("auth %q", r.Header.Get("Authorization"))
+		}
+		fmt.Fprint(w, `{"model_remains":[{"model_name":"video","current_interval_remaining_percent":100},{"model_name":"general","current_interval_remaining_percent":42,"current_weekly_remaining_percent":100}]}`)
+	}))
+	defer srv.Close()
+
+	q, err := NewClient(srv.URL, "k", "m").Quota(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Percent != 42 || q.Weekly != 100 {
+		t.Fatalf("quota = %+v", q)
+	}
+}
+
+func TestManagerCompactsThePrefix(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	out, err := m.Prepare(context.Background(), "s1", body("sys", "a", "b", "c", "d"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "THE SUMMARY") {
+		t.Fatalf("rewrite missing summary: %s", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("summarize called %d times, want 1", got)
+	}
+}
+
+func TestManagerLeavesShortConversationAlone(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			atomic.AddInt32(&calls, 1)
+		}
+		fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 4}, NewClient(srv.URL, "k", "m"))
+	in := body("sys", "a", "b")
+	out, err := m.Prepare(context.Background(), "s1", in, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != string(in) {
+		t.Fatalf("short conversation rewritten")
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("summarize called %d times, want 0", got)
+	}
+}
+
+func TestManagerRefusesWhenQuotaIsLow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":10}]}`)
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2}, NewClient(srv.URL, "k", "m"))
+	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d"), true); err != ErrQuota {
+		t.Fatalf("err = %v, want ErrQuota", err)
+	}
+}
+
+func TestLongTextIsSplit(t *testing.T) {
+	parts := splitEven(strings.Repeat("x", 1000), 100) // 100 tokens = 400 chars
+	if len(parts) < 3 {
+		t.Fatalf("split into %d parts", len(parts))
+	}
+	var total int
+	for _, p := range parts {
+		total += len(p)
+	}
+	if total != 1000 {
+		t.Fatalf("lost %d chars", 1000-total)
+	}
+}
+
+func TestParseRejectsMalformed(t *testing.T) {
+	for _, in := range []string{`{`, `{"model":"m"}`, `{"messages":"nope"}`} {
+		if _, err := Parse([]byte(in)); !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("Parse(%q) = %v, want ErrBadRequest", in, err)
+		}
+	}
+}
+
+func TestManagerReusesSummaryAcrossTurns(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	first := body("a", "b", "c", "d", "e", "f")
+	if _, err := m.Prepare(context.Background(), "s1", first, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// The next turn resends the same history plus one exchange.
+	second := body("a", "b", "c", "d", "e", "f", "g", "h")
+	out, err := m.Prepare(context.Background(), "s1", second, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "THE SUMMARY") {
+		t.Fatalf("reused body missing summary: %s", out)
+	}
+	if !strings.Contains(string(out), `"h"`) {
+		t.Fatalf("new turn missing from reused body: %s", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("summarize called %d times, want 1", got)
+	}
+}
+
+func TestManagerRecompactsWhenPrefixChanges(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f"), true); err != nil {
+		t.Fatal(err)
+	}
+	// A client-side compaction hands over a different, shorter prefix.
+	if _, err := m.Prepare(context.Background(), "s1", body("x", "y", "z", "p", "q", "r"), true); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("summarize called %d times, want 2", got)
+	}
+}
+
+func TestManagerEvictsOldestSummary(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000, CacheSize: 2}, NewClient(srv.URL, "k", "m"))
+	msg := body("a", "b", "c", "d", "e", "f")
+	for _, s := range []string{"s1", "s2", "s3"} {
+		if _, err := m.Prepare(context.Background(), s, msg, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(m.cached); got != 2 {
+		t.Fatalf("cache holds %d entries, want 2", got)
+	}
+	// s1 was the oldest, so it has to be summarized again.
+	if _, err := m.Prepare(context.Background(), "s1", msg, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 4 {
+		t.Fatalf("summarize called %d times, want 4", got)
+	}
+	if got := len(m.cached); got != 2 {
+		t.Fatalf("cache grew to %d entries after eviction", got)
+	}
+}
+
+func TestManagerKeepsRewritingAfterTheMove(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f"), true); err != nil {
+		t.Fatal(err)
+	}
+	// Later turns carry no move marker, but the session already moved here.
+	out, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f", "g", "h"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "THE SUMMARY") {
+		t.Fatalf("later turn lost the summary: %s", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("summarize called %d times, want 1", got)
+	}
+}
+
+func TestManagerLeavesUnmovedSessionAlone(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			atomic.AddInt32(&calls, 1)
+		}
+		fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2}, NewClient(srv.URL, "k", "m"))
+	in := body("a", "b", "c", "d", "e", "f")
+	out, err := m.Prepare(context.Background(), "s1", in, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != string(in) {
+		t.Fatalf("unmoved session was rewritten: %s", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("summarize called %d times, want 0", got)
+	}
+}

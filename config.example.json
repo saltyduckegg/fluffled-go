@@ -1,8 +1,21 @@
 {
+  "id": "laptop",
+  "role": "node",
   "listen": "127.0.0.1:8787",
   "upstream": "https://opencode.ai",
   "path_prefix": "/inference/go/openai",
   "key_file": "key.txt",
-  "key_id": "node-1",
-  "session_salt": "REPLACE_WITH_32_RANDOM_BYTES_AS_HEX"
+  "key_id": "laptop",
+  "session_salt": "REPLACE_WITH_32_RANDOM_BYTES_AS_HEX",
+  "spill_below": 0.15,
+  "target": 0.9,
+  "stay_bonus": 0.15,
+  "home_bonus": 0.05,
+  "move_slope": 2.0,
+  "move_cap": 0.85,
+  "hub": {
+    "addr": "hub.example.com:9443",
+    "token": "SHARED_SECRET",
+    "fingerprint": "HUB_CERT_SHA256_HEX"
+  }
 }

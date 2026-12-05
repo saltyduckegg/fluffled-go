@@ -9,22 +9,60 @@ package edge
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/config"
-	"github.com/lizz/Trinitydeepseek1017/internal/meter"
-	"github.com/lizz/Trinitydeepseek1017/internal/session"
+	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/meter"
+	"github.com/saltyduckegg/fluffled-go/internal/session"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
 const tailLimit = 256 * 1024
 
-// HeaderForwarded marks a request that arrived from another node. It is removed
-// before the request goes upstream.
-const HeaderForwarded = "X-Trinity-Forwarded"
+// HeaderMoved marks a request whose session the router moved off the account
+// that was serving it because that account ran low. A manual model switch never
+// carries it, so that kind of arrival keeps its full prefix.
+const HeaderMoved = "X-Fluffle-Moved"
+
+// LegacyHeaderMoved is the pre-rename move marker. It is still read and written
+// while older nodes are connected; remove it once every node runs this build.
+const LegacyHeaderMoved = "X-Trinity-Moved"
+
+// LegacyHeaderForwarded is the pre-rename relay marker. A new node reads it so
+// an old hub can still send traffic; the new hub writes it to an old peer.
+const LegacyHeaderForwarded = "X-Trinity-Forwarded"
+
+// Moved reports whether h carries the move marker, current or legacy.
+func Moved(h http.Header) bool {
+	return h.Get(HeaderMoved) == "1" || h.Get(LegacyHeaderMoved) == "1"
+}
+
+// SetMoved marks h as a quota move. Both names are set so a node on the old
+// build understands it during a rolling upgrade.
+func SetMoved(h http.Header) {
+	h.Set(HeaderMoved, "1")
+	h.Set(LegacyHeaderMoved, "1")
+}
+
+// Forwarder moves a session to another node.
+
+type Forwarder interface {
+	// Target is where the session belongs; "" means here. moved reports that an
+	// existing session is being moved off the account that served it.
+	Target(session string, tokens int) (peer string, moved bool)
+	// Failover is called after a 429 that is not the burst limiter: the plan is
+	// spent, so the session may move.
+	Failover(ctx context.Context, session string) string
+	// Forward sends the request to a peer.
+	Forward(w http.ResponseWriter, r *http.Request, body []byte, peer string) bool
+}
 
 type Edge struct {
 	cfg    *config.Config
@@ -33,6 +71,24 @@ type Edge struct {
 	client *http.Client
 	// OnReport is called once per request that reported its usage.
 	OnReport func(meter.Report)
+	// Fwd, when set, decides whether this session runs elsewhere and moves it.
+	// Set it through SetForwarder: a node replaces it whenever it rejoins its hub.
+	Fwd   Forwarder
+	fwdMu sync.RWMutex
+}
+
+// SetForwarder swaps the router, or clears it while the tunnel is down so
+// requests are served locally instead of failing.
+func (e *Edge) SetForwarder(f Forwarder) {
+	e.fwdMu.Lock()
+	e.Fwd = f
+	e.fwdMu.Unlock()
+}
+
+func (e *Edge) forwarder() Forwarder {
+	e.fwdMu.RLock()
+	defer e.fwdMu.RUnlock()
+	return e.Fwd
 }
 
 func New(cfg *config.Config, key string) (*Edge, error) {
@@ -69,9 +125,24 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Only traffic relayed from another node is re-identified. A session this
-	// node started keeps the id OpenCode sent.
-	forwarded := r.Header.Get(HeaderForwarded) == "1"
-	if sid := r.Header.Get("X-Opencode-Session"); sid != "" {
+	// node started keeps the id OpenCode sent. The tunnel mark is authoritative;
+	// the legacy header only keeps an old hub or peer working.
+	forwarded := tunnel.Relayed(r.Context()) || r.Header.Get(LegacyHeaderForwarded) == "1"
+	sid := r.Header.Get("X-Opencode-Session")
+
+	// A session that already lives elsewhere goes there, before anything else.
+	if fwd := e.forwarder(); !forwarded && fwd != nil {
+		if peer, moved := fwd.Target(sid, len(body)/4); peer != "" {
+			if moved {
+				SetMoved(r.Header)
+			}
+			if fwd.Forward(w, r, body, peer) {
+				return
+			}
+		}
+	}
+
+	if sid != "" {
 		if next := e.upstreamSession(sid, forwarded); next != sid {
 			r.Header.Set("X-Opencode-Session", next)
 		}
@@ -91,6 +162,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeader(req.Header, r.Header)
 	req.Header.Del("Host")
 	req.Header.Del("Content-Length")
+	StripHopByHop(req.Header)
 	stripInternal(req.Header)
 
 	resp, err := e.client.Do(req)
@@ -101,9 +173,35 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	// A 429 is either the burst limiter or a spent plan. The first clears by
+	// waiting, so it goes back untouched; the second needs another account.
+	if resp.StatusCode == http.StatusTooManyRequests && !forwarded {
+		fwd := e.forwarder()
+		if fwd != nil {
+			peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+			_ = resp.Body.Close()
+			if !shortTermLimit(peek) {
+				if peer := fwd.Failover(r.Context(), sid); peer != "" {
+					// The plan is spent, so this is a quota move: the hub must
+					// leave this account and summarize the prefix.
+					SetMoved(r.Header)
+					if fwd.Forward(w, r, body, peer) {
+						return
+					}
+				}
+			}
+			copyHeader(w.Header(), resp.Header)
+			StripHopByHop(w.Header())
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(peek)
+			return
+		}
+	}
+
 	log.Printf("%s %s -> %d in %s (forwarded=%v)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded)
 
 	copyHeader(w.Header(), resp.Header)
+	StripHopByHop(w.Header())
 	w.WriteHeader(resp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
@@ -142,6 +240,23 @@ func (e *Edge) upstreamSession(sid string, forwarded bool) string {
 	return session.Derive(e.salt, sid, e.cfg.KeyID)
 }
 
+// StripHopByHop removes headers that belong to one connection, not to the
+// request. HTTP/2 rejects a forwarded Connection header outright.
+func StripHopByHop(h http.Header) {
+	for _, name := range strings.Split(h.Get("Connection"), ",") {
+		if v := strings.TrimSpace(name); v != "" {
+			h.Del(v)
+		}
+	}
+	for _, name := range []string{
+		"Connection", "Keep-Alive", "Proxy-Connection",
+		"Transfer-Encoding", "Upgrade", "TE", "Trailer",
+	} {
+		h.Del(name)
+	}
+}
+
+// copyHeader copies all header values.
 func copyHeader(dst, src http.Header) {
 	for k, vv := range src {
 		for _, v := range vv {
@@ -150,10 +265,31 @@ func copyHeader(dst, src http.Header) {
 	}
 }
 
+// shortTermLimit reports whether a 429 is the provider's burst limiter rather
+// than a spent plan. Only the burst limiter is passed through: waiting clears
+// it, while a spent plan needs another account.
+func shortTermLimit(body []byte) bool {
+	var v struct {
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return false
+	}
+	if v.Error.Type == "rate_limit_error" {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(v.Error.Message), "rate limit exceeded")
+}
+
 // stripInternal removes headers that belong to this network, not to the request.
+// Both prefixes go while old nodes are still connected.
 func stripInternal(h http.Header) {
 	for k := range h {
-		if strings.HasPrefix(strings.ToLower(k), "x-trinity-") {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-fluffle-") || strings.HasPrefix(lk, "x-trinity-") {
 			delete(h, k)
 		}
 	}

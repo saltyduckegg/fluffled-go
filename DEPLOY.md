@@ -1,0 +1,402 @@
+# Fluffle deployment
+
+Fluffle is the project name. The running deployment still uses the pre-rename
+`noded` binaries and the `TrinityNode` / `trinity-node` service names; those
+operational names are unchanged for now. New builds are `fluffled`, and the
+commands below use the new name.
+
+## Current deployment
+
+Deployed 2026-12-05 11:14 from `f6228a3` (sealed keys, move-only compaction with
+a bounded per-session summary cache, 429 classification, routing parameters in
+configuration, automatic rejoin after a hub restart, and hub-side placement by
+pace across itself and every connected node).
+
+| Where | Binary | SHA256 | Started by |
+|---|---|---|---|
+| laptop | `bin\noded.exe` | `f2c3a6cf…201d06` | scheduled task `TrinityNode`, config `tmp\node-live.json` |
+| hub, 101.200.36.237 | `~/trinity/noded-linux-amd64` | `271d4358…a849fa` | cron `@reboot` with `setsid`, log `~/trinity/hub.log` |
+| node-c, intranet | `/home/trinity/trinity/noded-linux-amd64` | `271d4358…a849fa` | user unit `trinity-node.service`, linger on |
+
+The hub and node-c run the same Linux build. Each node keeps its own key on its
+own disk; the tunnel only carries requests.
+
+A node rejoins its hub on its own: when the tunnel ends it retries with a
+backoff (1s doubling to 30s) and swaps in a fresh router. While the tunnel is
+down it serves locally with its own key instead of failing. A hub restart is
+therefore invisible after about half a second.
+
+Rollback: the previous builds are kept as `bin\noded.exe.prev` on the laptop
+(`f9696d5e…`), `~/trinity/noded-linux-amd64.prev` on the hub (`fc00a244…`) and
+`/home/trinity/trinity/noded-linux-amd64.prev` on node-c (`de8e82e8…`). Stop the
+process, move the `.prev` file back over the live name, start it the same way.
+
+Verified on the deployed set: a first-seen session keeps its full prefix (1377
+prompt tokens), a request carrying the moved marker drops the old prefix to a
+summary (559), later turns of that session keep the cached summary (559, no
+second MiniMax call), another session stays at 1377, and a new session arriving
+from the laptop is relayed by the hub to node-c. Restarting the hub reconnected
+the laptop node in 0.5 s without touching it. 24 parallel requests all returned
+200.
+
+Rebuild and redeploy:
+
+```sh
+go build -o bin/fluffled.exe ./cmd/fluffled                                  # laptop
+GOOS=linux GOARCH=amd64 go build -o bin/fluffled-linux-amd64 ./cmd/fluffled  # hub, node-c
+```
+
+The build target is `fluffled`. The running services still look for `noded`, so
+until the unit and task names are renamed together, deploy the new build under
+the existing `noded` file name:
+
+```sh
+scp bin/fluffled-linux-amd64 zhangyz@101.200.36.237:trinity/noded-linux-amd64.new
+ssh zhangyz@101.200.36.237 'cd ~/trinity && chmod +x noded-linux-amd64.new && \
+  mv noded-linux-amd64 noded-linux-amd64.prev && mv noded-linux-amd64.new noded-linux-amd64 && \
+  pkill -f "noded-linux-amd64 -config" && \
+  setsid ./noded-linux-amd64 -config config.json >> hub.log 2>&1 &'
+```
+
+On the laptop, stop `TrinityNode`, copy `bin\fluffled.exe` over `bin\noded.exe`,
+and start the task again. For node-c, copy the same binary through the hub and
+swap it the same way, then `systemctl --user restart trinity-node`.
+
+## Sealed keys
+
+A credential file may stay plain, or be sealed with a passphrase. Seal it once:
+
+```sh
+TRINITY_KEY_PASSPHRASE='...' go run ./cmd/keytool -in key.txt -out key.enc
+```
+
+Point `key_file` (and `compact.key_file`) at the sealed file and give the node
+the same passphrase in `TRINITY_KEY_PASSPHRASE`. Windows:
+
+```powershell
+schtasks /Change /TN "TrinityNode" ...   # set the variable for the task
+```
+
+The file holds a `trinity-key-v1` header, a PBKDF2 salt, an AES-GCM nonce and
+the sealed key; the passphrase itself is never written to disk. The header and
+the `TRINITY_KEY_PASSPHRASE` variable keep their old names so existing sealed
+files and scheduled tasks keep working. A plain file is still accepted, so
+sealing is opt-in per node.
+
+## Where sessions run
+
+Routing scores an account by how fast it must spend to reach `target` before its
+monthly reset, not by raw headroom:
+
+```json
+"target": 0.9,
+"stay_bonus": 0.15,
+"home_bonus": 0.05,
+"move_slope": 2.0,
+"move_cap": 0.85
+```
+
+`stay_bonus` is subtracted from a peer's advantage and `home_bonus` added when
+the peer is the session's home node, so a session stays put unless the peer is
+clearly further behind. `move_slope` turns the pace difference into a
+probability, capped at `move_cap`. A new session goes to the node with the
+highest pace; an existing one is only reconsidered when its context collapses.
+
+A request that reaches the hub from a node is placed there too: the hub scores
+itself and every connected peer by pace and hands the session to the best one,
+remembering the choice (up to 8192 sessions). A peer's status is read over its
+own tunnel with `GET /status`, so a node serves its whole mux over the tunnel,
+not only the proxy.
+
+## When a move is summarized
+A session keeps its full prefix while it stays on the account serving it. When
+the router moves an existing session to another account because that account ran
+low, the next account gets a summary plus the recent turns instead.
+
+A model switched by hand in the client is not a move: the session arrives at the
+router for the first time and keeps its full conversation.
+
+```json
+"compact": {
+  "base": "https://api.minimaxi.com/v1",
+  "model": "MiniMax-M3",
+  "key_file": "minimax.txt",
+  "quota_floor": 0.2,
+  "max_input_tokens": 500000,
+  "keep_recent": 8,
+  "cache_size": 256
+}
+```
+
+Three fixed nodes: one hub (the cloud server) and the clients that spill to it.
+
+```
+laptop ──TLS──▶ hub (cloud) ──▶ opencode.ai
+node-c ──TLS──▶ hub
+```
+
+Each node holds its own Go key. A node only sends traffic elsewhere when its
+own allowance falls under `spill_below`; the hub then uses its own key or hands
+the request to the next peer.
+
+## 1. Build
+
+```sh
+go build -o bin/fluffled ./cmd/fluffled
+```
+
+Copy `bin/fluffled` to every machine. Only the daemon binary is needed at
+runtime. The standing deployment still installs it as `noded` so the existing
+unit and task keep working.
+
+## 2. Config
+
+Every node needs a `session_salt`: 32 random bytes as hex. It must never change,
+or every spilled session loses its prompt cache.
+
+```sh
+# Linux
+openssl rand -hex 32
+# Windows PowerShell
+-join ((1..32) | % { '{0:x2}' -f (Get-Random -Maximum 256) })
+```
+
+`key.txt` holds the node's own Go credential, one line, nothing else. Keep it
+out of version control.
+
+### Hub
+
+```json
+{
+  "id": "hub",
+  "role": "hub",
+  "listen": "127.0.0.1:8787",
+  "upstream": "https://opencode.ai",
+  "path_prefix": "/inference/go/openai",
+  "key_file": "key.txt",
+  "key_id": "hub",
+  "session_salt": "<hex>",
+  "spill_below": 0.15,
+  "forward_listen": "0.0.0.0:9443",
+  "peers": [
+    { "id": "laptop", "token": "<random>" },
+    { "id": "node-c", "token": "<random>" }
+  ],
+  "tls_cert": "hub-cert.pem",
+  "tls_key": "hub-key.pem"
+}
+```
+
+The first run creates the certificate and prints its fingerprint:
+
+```
+hub certificate fingerprint: d32e52ff324a29d853461b38f5066dfa513f63fdf3656c6ddefa32ee7caae758
+```
+
+Copy that value into each node's `hub.fingerprint`.
+
+### Node
+
+```json
+{
+  "id": "laptop",
+  "role": "node",
+  "listen": "127.0.0.1:8787",
+  "upstream": "https://opencode.ai",
+  "path_prefix": "/inference/go/openai",
+  "key_file": "key.txt",
+  "key_id": "laptop",
+  "session_salt": "<hex>",
+  "spill_below": 0.15,
+  "hub": {
+    "addr": "hub.example.com:9443",
+    "token": "<same token the hub lists for this id>",
+    "fingerprint": "<hub fingerprint>"
+  }
+}
+```
+
+An empty `fingerprint` still encrypts, but does not authenticate the hub. Set it.
+
+## 3. Point OpenCode at the node
+
+```jsonc
+{
+  "provider": {
+    "fluffle": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:8787/v1", "apiKey": "local" },
+      "models": { "deepseek-v4.1-flash": {} }
+    }
+  }
+}
+```
+
+`apiKey` is a placeholder: the node replaces it with its own key. The provider
+key is a local label, so an existing client using `trinity` keeps working.
+
+## 4. Check it
+
+```sh
+curl http://127.0.0.1:8787/status
+```
+
+```json
+{"key":"laptop","ok":true,"headroom":0.44,"binding":"monthly",
+ "windows":{"rolling":{"percent":0},"weekly":{"percent":4},"monthly":{"percent":56}},
+ "spend":{"requests":12,"allowance":0.0003}}
+```
+
+`headroom` under `spill_below` means the node is spilling.
+
+## 5. Run as a service
+
+systemd, on each Linux machine:
+
+```ini
+[Unit]
+Description=Fluffle node
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/fluffle
+ExecStart=/opt/fluffle/bin/fluffled -config /opt/fluffle/config.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The standing deployment keeps the pre-rename `trinity-node` unit and the
+`/home/trinity` paths; the block above is for a fresh install.
+
+Windows, as a scheduled task at logon:
+
+```powershell
+schtasks /Create /TN FluffleNode /SC ONLOGON /RL LIMITED `
+  /TR "C:\fluffle\bin\fluffled.exe -config C:\fluffle\config.json"
+```
+
+## Routing
+
+Placement and transport are separate: placement picks the account that serves a
+session, transport is the path the request takes to reach it.
+
+- **New session.** The entry node scores itself and its hub by `pace`; the hub
+  scores itself and every connected node the same way, and hands the session to
+  the best one. The hub remembers the choice (up to 8192 sessions, first in
+  first out) and reuses it.
+- **Existing session.** It stays on its node while that node is usable. Only a
+  cold point reconsiders it: the context collapsing by more than half (the
+  client compacted) or a plan-spent `429`.
+- **Status.** A peer's status is read over its own tunnel with `GET /status`,
+  cached for 20 minutes.
+- **Path.** A node behind NAT is only reachable through its hub, so the hub
+  relays once. A request that arrives over a node's tunnel is identified by
+  that authenticated tunnel, not by a header, and is never bounced back and
+  forth between two nodes at their limits. The only internal header is
+  `X-Fluffle-Moved`, which marks a quota move so the hub summarizes it.
+
+A session that has moved stays where it moved to; only the node serving it can
+move it again, using the same rules.
+
+## Compaction
+
+Without it, a spilled session reaches the next Go account as exactly the prefix
+the first account saw. With it, the hub replaces the older turns with a summary,
+so the second account never sees the original.
+
+```json
+"compact": {
+  "base": "https://api.minimaxi.com/v1",
+  "model": "MiniMax-M3",
+  "key_file": "minimax.txt",
+  "quota_floor": 0.2,
+  "max_input_tokens": 500000,
+  "keep_recent": 8,
+  "cache_size": 256
+}
+```
+
+- The summary covers a fixed cut and is cached per session. Later turns resend
+  the same prefix plus new messages, so the cached summary is reused as long as
+  that prefix is byte-identical; only a client-side compaction (a different
+  prefix) pays for a new summary.
+- The rewrite stays on for a session that moved: later turns carry no move
+  marker, but the hub keeps replacing that prefix, so the original conversation
+  does not come back.
+- `cache_size` bounds that cache. When it is full the least recently used
+  session is dropped, so memory does not grow with the number of sessions.
+- `quota_floor` is the five-hour percentage of the MiniMax plan below which the
+  hub refuses to compact and returns `429` instead. This protects the plan.
+- `max_input_tokens` keeps each summarization call under the long-context
+  surcharge. Text above it is split and summarised in parts.
+- `keep_recent` messages stay verbatim; the cut never lands on a tool result.
+
+Measured on the China endpoint (`api.minimaxi.com`, `MiniMax-M3`), one percent of
+the five-hour window is about 66k tokens below 512k of context, and about half
+that above it. A 260k-token session therefore costs roughly 4% of the window per
+compaction.
+
+## Third node (node-c)
+
+An intranet Ubuntu 20.04 host with no public address, reached through a reverse
+SSH tunnel that lands on the hub's loopback:
+
+```sh
+# on node-c, keep it up with systemd or autossh
+ssh -N -R 127.0.0.1:22022:127.0.0.1:22 zhangyz@101.200.36.237
+```
+
+The hub's key `~/.ssh/id_intranet` is authorised there with `from="127.0.0.1"`,
+so it only works through that tunnel. From the hub: `ssh -p 22022 trinity@127.0.0.1`.
+
+- binary: `/home/trinity/trinity/noded-linux-amd64`
+- config: `/home/trinity/trinity/config.json` (`"id": "node-c"`)
+- key: `/home/trinity/trinity/key.txt`, mode 600, owned by `trinity`
+- service: user unit `trinity-node.service`; linger is on, so it survives logout
+- listen: `127.0.0.1:18787` — 8787 is taken by RStudio Server on that host
+- the OpenCode client there points at `http://127.0.0.1:18787/v1`
+
+The hub only needs a peer entry:
+
+```json
+{ "id": "node-c", "token": "<random>" }
+```
+
+Verified: `hub: node "node-c" connected`, `/status` ok, and a request through it
+was served locally with its own key (`forwarded=false`).
+
+## Local proxy
+
+The HTTP clients here honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` and
+nothing else; the Windows system-proxy setting is ignored, so Clash's "system
+proxy" switch alone does not affect a node. A TUN device is different: it
+changes the routing table, so every outbound socket lands in it even though the
+code never asks for a proxy. What happens next is up to Clash — in direct mode
+the traffic leaves from the machine's own address; in rule or global mode it can
+leave from a proxy node, which changes the egress address the Go account sees.
+The tunnel to the hub is a plain TLS dial, so TUN is the only thing that can
+route it.
+
+If the accounts rely on a stable egress address, keep a DIRECT rule for
+`opencode.ai` and the hub's IP, or leave Clash in direct mode while the router
+runs. Measured on the laptop: `opencode.ai:443` and `101.200.36.237:9443` both
+showed `DIRECT` in Clash's connection list.
+
+## Security
+
+- The key file is read from disk and never leaves the machine. Use `0600`.
+- The tunnel is TLS, authenticated by a pinned certificate and a shared token.
+- A relayed request is identified by the authenticated tunnel, not by a
+  client-supplied header. The move flag is stripped before anything goes
+  upstream.
+- A relayed request is never relayed again: one hop, so two nodes hitting their
+  limits at once cannot loop.
+
+## Rotating the hub certificate
+
+Delete `hub-cert.pem` and `hub-key.pem`, restart the hub, and put the new
+fingerprint into every node. Old nodes stop connecting until updated, which is
+the intended effect.
