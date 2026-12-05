@@ -98,6 +98,42 @@ func TestSpentPlanFailsOver(t *testing.T) {
 	}
 }
 
+// The serving node marks a relayed response with its own id, and the request
+// marker that asked for it never reaches the upstream.
+func TestServedByHeaderIsSetAndTheMarkerIsStripped(t *testing.T) {
+	var sawWant string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawWant = r.Header.Get(HeaderWantServedBy)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		ID:    "node-c",
+		KeyID: "node-c",
+		Provider: config.Provider{
+			BaseURL:       up.URL,
+			SessionHeader: "X-Opencode-Session",
+		},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set(HeaderWantServedBy, "1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(HeaderServedBy); got != "node-c" {
+		t.Fatalf("served-by = %q; want node-c", got)
+	}
+	if sawWant != "" {
+		t.Fatalf("upstream saw the internal marker %q", sawWant)
+	}
+}
+
 func TestShortTermLimitClassification(t *testing.T) {
 	cases := []struct {
 		name string
