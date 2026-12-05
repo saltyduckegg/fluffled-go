@@ -2,22 +2,31 @@
 
 ## Current deployment
 
-Deployed 2026-12-04 20:36 from `44ebf8a` (sealed keys, move-only compaction,
-429 classification, routing parameters in configuration).
+Deployed 2026-12-05 09:19 from `2a048c1` (sealed keys, move-only compaction with
+a bounded per-session summary cache, 429 classification, routing parameters in
+configuration, automatic rejoin after a hub restart).
 
 | Where | Binary | SHA256 | Started by |
 |---|---|---|---|
-| laptop | `bin\noded.exe` | `e462c228…c127c809` | scheduled task `TrinityNode`, config `tmp\node-live.json` |
-| hub, 101.200.36.237 | `~/trinity/noded-linux-amd64` | `05c90e9e…993d6eb8f` | cron `@reboot` with `setsid`, log `~/trinity/hub.log` |
+| laptop | `bin\noded.exe` | `c4f7029c…391424` | scheduled task `TrinityNode`, config `tmp\node-live.json` |
+| hub, 101.200.36.237 | `~/trinity/noded-linux-amd64` | `fc00a244…cadf5c` | cron `@reboot` with `setsid`, log `~/trinity/hub.log` |
 
-Rollback: the previous builds are kept as `bin\noded.exe.prev` on the laptop and
-`~/trinity/noded-linux-amd64.prev` on the hub (`c6902b1d…`). Stop the process,
-move the `.prev` file back over the live name, start it the same way.
+A node rejoins its hub on its own: when the tunnel ends it retries with a
+backoff (1s doubling to 30s) and swaps in a fresh router. While the tunnel is
+down it serves locally with its own key instead of failing. A hub restart is
+therefore invisible after about half a second.
 
-Verified on the deployed pair: a first-seen session keeps its full prefix
-(prompt tokens unchanged), a request carrying the moved marker drops the old
-prefix to a summary (1537 → 565 prompt tokens, one MiniMax call), and 24 parallel
-requests all returned 200.
+Rollback: the previous builds are kept as `bin\noded.exe.prev` on the laptop
+(`f9696d5e…`) and `~/trinity/noded-linux-amd64.prev` on the hub (`b88bd3b8…`).
+Stop the process, move the `.prev` file back over the live name, start it the
+same way.
+
+Verified on the deployed pair: a first-seen session keeps its full prefix (1377
+prompt tokens), a request carrying the moved marker drops the old prefix to a
+summary (559), later turns of that session keep the cached summary (559, no
+second MiniMax call), another session stays at 1377. Restarting the hub
+reconnected the laptop node in 0.5 s without touching it. 24 parallel requests
+all returned 200.
 
 Rebuild and redeploy:
 
@@ -25,8 +34,9 @@ Rebuild and redeploy:
 go build -o bin/noded.exe ./cmd/noded                                  # laptop
 GOOS=linux GOARCH=amd64 go build -o bin/noded-linux-amd64 ./cmd/noded  # hub
 scp bin/noded-linux-amd64 zhangyz@101.200.36.237:trinity/noded-linux-amd64.new
-ssh zhangyz@101.200.36.237 'cd ~/trinity && mv noded-linux-amd64 noded-linux-amd64.prev && \
-  mv noded-linux-amd64.new noded-linux-amd64 && pkill -f "noded-linux-amd64 -config" && \
+ssh zhangyz@101.200.36.237 'cd ~/trinity && chmod +x noded-linux-amd64.new && \
+  mv noded-linux-amd64 noded-linux-amd64.prev && mv noded-linux-amd64.new noded-linux-amd64 && \
+  pkill -f "noded-linux-amd64 -config" && \
   setsid ./noded-linux-amd64 -config config.json >> hub.log 2>&1 &'
 ```
 
@@ -297,6 +307,23 @@ Measured on the China endpoint (`api.minimaxi.com`, `MiniMax-M3`), one percent o
 the five-hour window is about 66k tokens below 512k of context, and about half
 that above it. A 260k-token session therefore costs roughly 4% of the window per
 compaction.
+
+## Local proxy
+
+The HTTP clients here honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` and
+nothing else; the Windows system-proxy setting is ignored, so Clash's "system
+proxy" switch alone does not affect a node. A TUN device is different: it
+changes the routing table, so every outbound socket lands in it even though the
+code never asks for a proxy. What happens next is up to Clash — in direct mode
+the traffic leaves from the machine's own address; in rule or global mode it can
+leave from a proxy node, which changes the egress address the Go account sees.
+The tunnel to the hub is a plain TLS dial, so TUN is the only thing that can
+route it.
+
+If the accounts rely on a stable egress address, keep a DIRECT rule for
+`opencode.ai` and the hub's IP, or leave Clash in direct mode while the router
+runs. Measured on the laptop: `opencode.ai:443` and `101.200.36.237:9443` both
+showed `DIRECT` in Clash's connection list.
 
 ## Security
 
