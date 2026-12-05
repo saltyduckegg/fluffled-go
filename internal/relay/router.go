@@ -609,10 +609,16 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		return "", false, false
 	}
 	var epoch uint64
+	movedToNewHub := serving == "" && old != "" && old != r.Local
 	r.update(key, func(rec *sessionRecord) {
-		// Nothing has served this conversation yet: the new hub is its first
-		// placement, not a move from the failed one.
-		if serving == "" {
+		// An existing record whose owner was a hub may already have sent the
+		// previous request even when no serving key came back. That is a move,
+		// not a first placement. Only a session that never had a hub owner is a
+		// first placement here.
+		if movedToNewHub {
+			rec.HomeHub = old
+			rec.Moved = true
+		} else if serving == "" {
 			rec.HomeHub = next
 		} else {
 			rec.HomeHub = old
@@ -626,7 +632,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	r.noteTokensLocked(conversation, tokens)
 	r.mu.Unlock()
 	log.Printf("router: session %s failed over %q -> %q (epoch %d)", short(key), old, next, epoch)
-	return next, false, false
+	return next, movedToNewHub, false
 }
 
 // noteTokensLocked records a conversation's context size and evicts the oldest
@@ -734,7 +740,11 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		if err != nil {
 			log.Printf("router: hub %q unreachable: %v", peer, err)
 			r.SetLinkHealthy(peer, false)
-			next := r.failoverTo(key, peer)
+			// The request may have reached the hub before the response was
+			// lost; retry as a move so a second hub summarizes rather than
+			// sending the raw prefix. A dial failure also over-summarizes,
+			// which is the accepted privacy trade-off.
+			next := r.failoverToMoved(key, peer)
 			if next == "" {
 				http.Error(w, "hub unreachable", http.StatusBadGateway)
 				return true
@@ -789,11 +799,11 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				}
 			}
 			_ = resp.Body.Close()
-			// A 503 without Retry-After is a fail-closed compaction refusal
-			// for a session that already has a serving account: retrying it is
-			// a move, not a first placement. A draining hub sets Retry-After
-			// and has served nothing, so that retry may stay a first placement.
-			first := resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != ""
+			// Only a wrong-owner 409 and a draining 503 (Retry-After) prove
+			// that no account saw this body. A non-burst 429 and a compaction
+			// 503 mean an account may have seen it, so their retry is a move.
+			first := resp.StatusCode == http.StatusConflict ||
+				(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != "")
 			var next string
 			if first {
 				next = r.failoverTo(key, peer)

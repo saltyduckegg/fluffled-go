@@ -2048,6 +2048,115 @@ func TestMovedSetIsBounded(t *testing.T) {
 	}
 }
 
+// Finding: a non-burst 429 means an account may have seen the body; the retry
+// is a move, not a first placement.
+func TestNonBurst429RetriesAsMove(t *testing.T) {
+	var home, moved string
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"quota_exceeded","message":"No allowance left."}}`)),
+		}, nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		home = req.Header.Get(edge.HeaderHome)
+		moved = req.Header.Get(edge.HeaderMoved)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	owner, _, _ := r.Target("s1", "s1", 100)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	rec := httptest.NewRecorder()
+	r.Forward(rec, req, []byte(`{}`), owner)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want the retry to succeed", rec.Code)
+	}
+	if home != "hub-a" || moved != "1" {
+		t.Fatalf("retry Home=%q Moved=%q; want hub-a and 1", home, moved)
+	}
+}
+
+// Finding: a transport error may have lost a response, so the retry is a move.
+func TestTransportErrorRetriesAsMove(t *testing.T) {
+	var home, moved string
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("connection reset")
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		home = req.Header.Get(edge.HeaderHome)
+		moved = req.Header.Get(edge.HeaderMoved)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	owner, _, _ := r.Target("s1", "s1", 100)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	rec := httptest.NewRecorder()
+	r.Forward(rec, req, []byte(`{}`), owner)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want the retry to succeed", rec.Code)
+	}
+	if home != "hub-a" || moved != "1" {
+		t.Fatalf("retry Home=%q Moved=%q; want hub-a and 1", home, moved)
+	}
+}
+
+// Finding: an existing record whose hub owner is down is a move even when no
+// serving key came back from the previous request.
+func TestOwnerFailoverWithEmptyServingKeyIsMoved(t *testing.T) {
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", Boot: r.boot, Epoch: 1}
+	r.SetLinkHealthy("hub-a", false)
+
+	owner, moved, blocked := r.Target("s1", "s1", 100)
+	if blocked || owner != "hub-b" || !moved {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-b moved", owner, moved, blocked)
+	}
+	rec, ok := r.snapshot("s1")
+	if !ok || rec.HomeHub != "hub-a" || !rec.Moved {
+		t.Fatalf("record = %+v; want Home hub-a and Moved", rec)
+	}
+}
+
+// Finding: a brand-new session still gets a normal first placement.
+func TestNewSessionStillFirstPlacement(t *testing.T) {
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	owner, moved, blocked := r.Target("fresh", "fresh", 100)
+	if blocked || owner != "hub-a" || moved {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want a plain first placement", owner, moved, blocked)
+	}
+	rec, ok := r.snapshot("fresh")
+	if !ok || rec.Moved || rec.HomeHub != "hub-a" {
+		t.Fatalf("record = %+v; want first placement on hub-a", rec)
+	}
+}
+
 func readAll(resp *http.Response) string {
 	b, _ := io.ReadAll(resp.Body)
 	return string(b)
