@@ -58,7 +58,17 @@ type statusEntry struct {
 
 type link struct {
 	sess *tunnel.Session
-	tr   *http.Transport
+	tr   http.RoundTripper
+}
+
+// poolNode is one account's status in the hub's placement pool.
+type poolNode struct {
+	ID       string    `json:"id"`
+	Monthly  int       `json:"monthlyPct"`
+	ResetsAt time.Time `json:"resetsAt"`
+	Headroom float64   `json:"headroom"`
+	Pace     float64   `json:"pace"`
+	Usable   bool      `json:"usable"`
 }
 
 func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(context.Context) (health.Status, bool), targetPct float64, compactor *compact.Manager) *Hub {
@@ -144,6 +154,47 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (health.Status, bool) 
 		ResetAt:    v.Windows.Monthly.ResetsAt,
 		Headroom:   v.Headroom,
 	}, true
+}
+
+// pool answers a node with every account this hub can place a request on,
+// the hub's own key included and the asking node left out: it already knows
+// its own status. A node uses this to compare itself with the accounts that
+// may really serve it, not with the hub's key alone.
+func (h *Hub) pool(w http.ResponseWriter, r *http.Request, source string) {
+	now := time.Now()
+
+	h.mu.Lock()
+	ids := append([]string{""}, h.priority...)
+	h.mu.Unlock()
+
+	nodes := make([]poolNode, 0, len(ids))
+	for _, id := range ids {
+		if source != "" && id == source {
+			continue
+		}
+		s, ok := h.statusOf(r.Context(), id)
+		if !ok {
+			continue
+		}
+		name := id
+		if name == "" {
+			name = "hub"
+		}
+		nodes = append(nodes, poolNode{
+			ID:       name,
+			Monthly:  int(s.MonthlyPct * 100),
+			ResetsAt: s.ResetAt,
+			Headroom: s.Headroom,
+			Pace:     health.Pace(s, h.targetPct, now),
+			Usable:   health.Usable(s, 0.02),
+		})
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		OK    bool       `json:"ok"`
+		Nodes []poolNode `json:"nodes"`
+	}{OK: true, Nodes: nodes})
 }
 
 // bestNode picks the node that most needs traffic, the hub included.
@@ -263,6 +314,8 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		h.hello(w, r, sess)
 	case r.URL.Path == "/status" && h.Status != nil:
 		h.Status.ServeHTTP(w, r)
+	case r.URL.Path == "/pool":
+		h.pool(w, r, h.sourceOf(sess))
 	default:
 		// Everything else that arrives over a node's tunnel is a relay request.
 		// The tunnel is the authenticated source, so no source header is needed.

@@ -32,6 +32,13 @@ already there does not. The hub applies the same score to itself and to every
 node connected to it, so a request arriving from a node is placed globally, not
 just locally.
 
+A node compares itself with every account its hub can place on, not with the
+hub's own key: the hub answers `GET /pool` with its own status and each
+connected node's. A relayed request also comes back marked with the node that
+really served it, so the entry node logs `router: laptop -> hub -> node-c
+answered 200` rather than naming the gateway that only forwarded it. An older
+hub without `/pool` still works: the node falls back to the hub's `/status`.
+
 The summary that stands in for a moved session is cached per session (cut plus a
 prefix hash, LRU bounded by `compact.cache_size`), so later turns of a
 session that already moved reuse it instead of calling the summariser again.

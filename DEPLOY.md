@@ -283,20 +283,25 @@ schtasks /Create /TN FluffleNode /SC ONLOGON /RL LIMITED `
 Placement and transport are separate: placement picks the account that serves a
 session, transport is the path the request takes to reach it.
 
-- **New session.** The entry node scores itself and its hub by `pace`; the hub
-  scores itself and every connected node the same way, and hands the session to
-  the best one. The hub remembers the choice (up to 8192 sessions, first in
-  first out) and reuses it.
+- **New session.** The entry node scores itself and the hub's whole placement
+  pool by `pace`; the hub scores itself and every connected node the same way,
+  and hands the session to the best one. The hub remembers the choice (up to
+  8192 sessions, first in first out) and reuses it.
 - **Existing session.** It stays on its node while that node is usable. Only a
   cold point reconsiders it: the context collapsing by more than half (the
   client compacted) or a plan-spent `429`.
-- **Status.** A peer's status is read over its own tunnel with `GET /status`,
-  cached for 20 minutes.
+- **Status.** The hub answers `GET /pool` with its own status and each
+  connected node's, minus the node that asked; a node caches that comparison
+  for 20 minutes. A single peer's status is still readable with `GET /status`,
+  which is the fallback for an older hub.
 - **Path.** A node behind NAT is only reachable through its hub, so the hub
   relays once. A request that arrives over a node's tunnel is identified by
   that authenticated tunnel, not by a header, and is never bounced back and
-  forth between two nodes at their limits. The only internal header is
-  `X-Fluffle-Moved`, which marks a quota move so the hub summarizes it.
+  forth between two nodes at their limits. `X-Fluffle-Moved` marks a quota
+  move so the hub summarizes it. `X-Fluffle-Want-Served-By` asks a relay to
+  report the serving node, and `X-Fluffle-Served-By` carries its answer back
+  to the entry node, which logs it and strips it before the response reaches
+  the client. An older hub ignores both and the entry node names the gateway.
 
 A session that has moved stays where it moved to; only the node serving it can
 move it again, using the same rules.

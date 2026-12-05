@@ -1,9 +1,12 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -238,6 +241,131 @@ func TestBestNodeExceptSkipsTheMovingNode(t *testing.T) {
 		t.Fatalf("placement = %q, %v; want b", got, ok)
 	}
 }
+
+// A node compares itself with the hub's whole pool, so the log names the
+// account that will really serve it instead of the hub gateway.
+func TestPoolPicksTheNodeThatWillServe(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	r := NewNodeRouter("laptop", []string{"hub"}, 0.90, health.DefaultPolicy(), nil,
+		func(context.Context) (health.Status, bool) { return statusAt(0.80, 0.04), true },
+		func(context.Context, string) (health.Status, bool) {
+			t.Fatal("the legacy peer status must not be read when the pool answers")
+			return health.Status{}, false
+		},
+	)
+	r.PoolStatus = func(context.Context) ([]PoolNode, bool) {
+		return []PoolNode{
+			{ID: "hub", Status: statusAt(0.02, 0.95)},
+			{ID: "node-c", Status: statusAt(0.00, 0.90)},
+		}, true
+	}
+
+	peer, moved := r.Target("s1", 100)
+	if peer != "hub" || moved {
+		t.Fatalf("Target = %q, %v; want the hub gateway", peer, moved)
+	}
+	r.mu.Lock()
+	got := r.affinity["s1"]
+	r.mu.Unlock()
+	if got != "hub" {
+		t.Fatalf("affinity = %q; want the hub gateway", got)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "pool node-c") {
+		t.Fatalf("log does not show the pool: %q", logged)
+	}
+	if !strings.Contains(logged, "starts on hub -> node-c") {
+		t.Fatalf("log does not name the serving node: %q", logged)
+	}
+}
+
+// The forwarded request must name the node that served it, not the hub, and
+// the internal marker must not reach the client.
+func TestForwardLogsTheServingNode(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	r := &NodeRouter{
+		Local: "laptop",
+		Peers: []string{"hub"},
+		tr: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if got := req.Header.Get(edge.HeaderWantServedBy); got != "1" {
+				t.Fatalf("want marker = %q; want 1", got)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{edge.HeaderServedBy: []string{"node-c"}},
+				Body:       io.NopCloser(strings.NewReader("ok")),
+			}, nil
+		}),
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	if !r.Forward(rec, req, []byte(`{}`), "hub") {
+		t.Fatal("Forward did not handle the request")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200", rec.Code)
+	}
+	if got := rec.Header().Get(edge.HeaderServedBy); got != "" {
+		t.Fatalf("client saw the internal marker %q", got)
+	}
+	if !strings.Contains(buf.String(), "router: laptop -> hub -> node-c answered 200") {
+		t.Fatalf("log = %q; want the serving node", buf.String())
+	}
+}
+
+// The hub tells a node about every account it can place on, except the node
+// that is asking: that node already knows its own status.
+func TestHubPoolExcludesTheAskingNode(t *testing.T) {
+	h := &Hub{
+		status:    hubStatus(0.02, 0.95),
+		targetPct: 0.90,
+		cached: map[string]statusEntry{
+			"laptop": {s: statusAt(0.80, 0.04), at: time.Now()},
+			"node-c": {s: statusAt(0.10, 0.90), at: time.Now()},
+		},
+		priority: []string{"laptop", "node-c"},
+	}
+
+	rec := httptest.NewRecorder()
+	h.pool(rec, httptest.NewRequest(http.MethodGet, "/pool", nil), "laptop")
+
+	var v struct {
+		OK    bool `json:"ok"`
+		Nodes []struct {
+			ID      string `json:"id"`
+			Monthly int    `json:"monthlyPct"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatalf("decode pool: %v", err)
+	}
+	if !v.OK {
+		t.Fatal("pool is not ok")
+	}
+	got := map[string]bool{}
+	for _, n := range v.Nodes {
+		got[n.ID] = true
+	}
+	if !got["hub"] || !got["node-c"] {
+		t.Fatalf("pool = %v; want hub and node-c", got)
+	}
+	if got["laptop"] {
+		t.Fatalf("pool = %v; must not include the asking node", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestHubKeepsSessionLocalWhenItIsTheUrgentOne(t *testing.T) {
 	h := &Hub{

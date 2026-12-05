@@ -39,6 +39,15 @@ const LegacyHeaderMoved = "X-Trinity-Moved"
 // an old hub can still send traffic; the new hub writes it to an old peer.
 const LegacyHeaderForwarded = "X-Trinity-Forwarded"
 
+// HeaderWantServedBy asks a relay to report which node served the request.
+// An old hub ignores it, so the caller falls back to naming the gateway.
+const HeaderWantServedBy = "X-Fluffle-Want-Served-By"
+
+// HeaderServedBy names the node that actually served a relayed request. It is
+// written by the serving node, passed back through the hub, and removed before
+// the response reaches the client.
+const HeaderServedBy = "X-Fluffle-Served-By"
+
 // Moved reports whether h carries the move marker, current or legacy.
 func Moved(h http.Header) bool {
 	return h.Get(HeaderMoved) == "1" || h.Get(LegacyHeaderMoved) == "1"
@@ -128,6 +137,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// node started keeps the id OpenCode sent. The tunnel mark is authoritative;
 	// the legacy header only keeps an old hub or peer working.
 	forwarded := tunnel.Relayed(r.Context()) || r.Header.Get(LegacyHeaderForwarded) == "1"
+	if r.Header.Get(HeaderWantServedBy) == "1" {
+		id := e.cfg.ID
+		if id == "" {
+			id = e.cfg.KeyID
+		}
+		w.Header().Set(HeaderServedBy, id)
+	}
 	sid := r.Header.Get("X-Opencode-Session")
 
 	// A session that already lives elsewhere goes there, before anything else.

@@ -119,6 +119,7 @@ func joinHub(cfg *config.Config, e *edge.Edge, handler http.Handler, localStatus
 			cfg.ID, []string{"hub"}, cfg.Target, cfg.Policy(), sess,
 			localStatus, peerStatus(sess.Transport()),
 		)
+		router.PoolStatus = poolStatus(sess.Transport())
 		e.SetForwarder(router)
 		log.Printf("joined hub %s (target %.0f%%)", cfg.Hub.Addr, cfg.Target*100)
 
@@ -168,6 +169,56 @@ func peerStatus(tr *http.Transport) func(context.Context, string) (health.Status
 			ResetAt:    v.Windows.Monthly.ResetsAt,
 			Headroom:   v.Headroom,
 		}, true
+	}
+}
+
+// poolStatus reads the hub's whole placement pool over the tunnel, so a node
+// compares itself against every account that may serve it. An old hub does not
+// have /pool; the router then falls back to the hub's own /status.
+func poolStatus(tr *http.Transport) func(context.Context) ([]relay.PoolNode, bool) {
+	return func(ctx context.Context) ([]relay.PoolNode, bool) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://hub/pool", nil)
+		if err != nil {
+			return nil, false
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			log.Printf("pool status: %v", err)
+			return nil, false
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, false
+		}
+
+		var v struct {
+			OK    bool `json:"ok"`
+			Nodes []struct {
+				ID         string    `json:"id"`
+				MonthlyPct int       `json:"monthlyPct"`
+				ResetsAt   time.Time `json:"resetsAt"`
+				Headroom   float64   `json:"headroom"`
+			} `json:"nodes"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+			log.Printf("pool status: decode: %v", err)
+			return nil, false
+		}
+		if !v.OK || len(v.Nodes) == 0 {
+			return nil, false
+		}
+		out := make([]relay.PoolNode, 0, len(v.Nodes))
+		for _, n := range v.Nodes {
+			out = append(out, relay.PoolNode{
+				ID: n.ID,
+				Status: health.Status{
+					MonthlyPct: float64(n.MonthlyPct) / 100,
+					ResetAt:    n.ResetsAt,
+					Headroom:   n.Headroom,
+				},
+			})
+		}
+		return out, true
 	}
 }
 
