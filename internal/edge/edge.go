@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lizz/Trinitydeepseek1017/internal/config"
@@ -56,7 +57,23 @@ type Edge struct {
 	// OnReport is called once per request that reported its usage.
 	OnReport func(meter.Report)
 	// Fwd, when set, decides whether this session runs elsewhere and moves it.
-	Fwd Forwarder
+	// Set it through SetForwarder: a node replaces it whenever it rejoins its hub.
+	Fwd   Forwarder
+	fwdMu sync.RWMutex
+}
+
+// SetForwarder swaps the router, or clears it while the tunnel is down so
+// requests are served locally instead of failing.
+func (e *Edge) SetForwarder(f Forwarder) {
+	e.fwdMu.Lock()
+	e.Fwd = f
+	e.fwdMu.Unlock()
+}
+
+func (e *Edge) forwarder() Forwarder {
+	e.fwdMu.RLock()
+	defer e.fwdMu.RUnlock()
+	return e.Fwd
 }
 
 func New(cfg *config.Config, key string) (*Edge, error) {
@@ -98,12 +115,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sid := r.Header.Get("X-Opencode-Session")
 
 	// A session that already lives elsewhere goes there, before anything else.
-	if !forwarded && e.Fwd != nil {
-		if peer, moved := e.Fwd.Target(sid, len(body)/4); peer != "" {
+	if fwd := e.forwarder(); !forwarded && fwd != nil {
+		if peer, moved := fwd.Target(sid, len(body)/4); peer != "" {
 			if moved {
 				r.Header.Set(HeaderMoved, "1")
 			}
-			if e.Fwd.Forward(w, r, body, peer) {
+			if fwd.Forward(w, r, body, peer) {
 				return
 			}
 		}
@@ -142,21 +159,24 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// A 429 is either the burst limiter or a spent plan. The first clears by
 	// waiting, so it goes back untouched; the second needs another account.
-	if resp.StatusCode == http.StatusTooManyRequests && !forwarded && e.Fwd != nil {
-		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		_ = resp.Body.Close()
-		if !shortTermLimit(peek) {
-			if peer := e.Fwd.Failover(r.Context(), sid); peer != "" {
-				if e.Fwd.Forward(w, r, body, peer) {
-					return
+	if resp.StatusCode == http.StatusTooManyRequests && !forwarded {
+		fwd := e.forwarder()
+		if fwd != nil {
+			peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+			_ = resp.Body.Close()
+			if !shortTermLimit(peek) {
+				if peer := fwd.Failover(r.Context(), sid); peer != "" {
+					if fwd.Forward(w, r, body, peer) {
+						return
+					}
 				}
 			}
+			copyHeader(w.Header(), resp.Header)
+			StripHopByHop(w.Header())
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(peek)
+			return
 		}
-		copyHeader(w.Header(), resp.Header)
-		StripHopByHop(w.Header())
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(peek)
-		return
 	}
 
 	log.Printf("%s %s -> %d in %s (forwarded=%v)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded)

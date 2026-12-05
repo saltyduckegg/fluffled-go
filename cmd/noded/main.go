@@ -97,22 +97,42 @@ func main() {
 	}
 
 	if cfg.Hub != nil {
+		go joinHub(cfg, e, localStatus)
+	}
+
+	log.Printf("node %s listening %s -> %s%s", cfg.ID, cfg.Listen, cfg.Upstream, cfg.PathPrefix)
+	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+}
+
+// joinHub keeps the tunnel up. A hub restart or a dropped link ends Serve, so
+// the node rejoins with a backoff instead of silently serving locally forever.
+// While the tunnel is down it clears the router, which makes requests use this
+// node's own key rather than fail.
+func joinHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) (health.Status, bool)) {
+	backoff := time.Second
+	for {
 		sess, err := relay.Join(context.Background(), cfg.Hub.Addr, cfg.Hub.Fingerprint, cfg.ID, cfg.Hub.Token)
 		if err != nil {
-			log.Fatalf("join hub: %v", err)
+			log.Printf("join hub: %v (retry in %s)", err, backoff)
+			time.Sleep(backoff)
+			backoff = min(backoff*2, 30*time.Second)
+			continue
 		}
-		go func() { _ = sess.Serve(e) }()
+		backoff = time.Second
 
 		router := relay.NewNodeRouter(
 			cfg.ID, []string{"hub"}, cfg.Target, cfg.Policy(), sess,
 			localStatus, peerStatus(sess.Transport()),
 		)
-		e.Fwd = router
+		e.SetForwarder(router)
 		log.Printf("joined hub %s (target %.0f%%)", cfg.Hub.Addr, cfg.Target*100)
-	}
 
-	log.Printf("node %s listening %s -> %s%s", cfg.ID, cfg.Listen, cfg.Upstream, cfg.PathPrefix)
-	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+		_ = sess.Serve(e)
+
+		e.SetForwarder(nil)
+		log.Printf("hub connection closed; rejoining")
+		time.Sleep(time.Second)
+	}
 }
 
 // peerStatus reads a node's status over the tunnel.
