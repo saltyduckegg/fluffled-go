@@ -58,7 +58,17 @@ type statusEntry struct {
 
 type link struct {
 	sess *tunnel.Session
-	tr   *http.Transport
+	tr   http.RoundTripper
+}
+
+// poolNode is one account's status in the hub's placement pool.
+type poolNode struct {
+	ID       string    `json:"id"`
+	Monthly  int       `json:"monthlyPct"`
+	ResetsAt time.Time `json:"resetsAt"`
+	Headroom float64   `json:"headroom"`
+	Pace     float64   `json:"pace"`
+	Usable   bool      `json:"usable"`
 }
 
 func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(context.Context) (health.Status, bool), targetPct float64, compactor *compact.Manager) *Hub {
@@ -144,6 +154,62 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (health.Status, bool) 
 		ResetAt:    v.Windows.Monthly.ResetsAt,
 		Headroom:   v.Headroom,
 	}, true
+}
+
+// pool answers a node with every account this hub can place a request on,
+// the hub's own key included and the asking node left out: it already knows
+// its own status. A node uses this to compare itself with the accounts that
+// may really serve it, not with the hub's key alone.
+func (h *Hub) pool(w http.ResponseWriter, r *http.Request, source string) {
+	now := time.Now()
+
+	h.mu.Lock()
+	ids := append([]string{""}, h.priority...)
+	h.mu.Unlock()
+
+	nodes := make([]poolNode, 0, len(ids))
+	for _, id := range ids {
+		if source != "" && id == source {
+			continue
+		}
+		s, ok := h.statusOf(r.Context(), id)
+		if !ok {
+			continue
+		}
+		name := id
+		if name == "" {
+			name = "hub"
+		}
+		nodes = append(nodes, poolNode{
+			ID:       name,
+			Monthly:  int(s.MonthlyPct * 100),
+			ResetsAt: s.ResetAt,
+			Headroom: s.Headroom,
+			Pace:     health.Pace(s, h.targetPct, now),
+			Usable:   health.Usable(s, 0.02),
+		})
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		OK    bool       `json:"ok"`
+		Nodes []poolNode `json:"nodes"`
+	}{OK: true, Nodes: nodes})
+}
+
+// StatusHandler serves the hub's own status, and the whole placement pool
+// when the request asks for ?pool=1&source=<id>. It lives on /status so an old
+// hub, which already answers that path, never routes the probe upstream as a
+// relay request: an old hub simply returns its usual status and the node falls
+// back to comparing the gateway alone.
+func (h *Hub) StatusHandler(status http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("pool") == "1" {
+			h.pool(w, r, r.URL.Query().Get("source"))
+			return
+		}
+		status.ServeHTTP(w, r)
+	})
 }
 
 // bestNode picks the node that most needs traffic, the hub included.
@@ -232,7 +298,7 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session string, bo
 	switch {
 	case errors.Is(err, compact.ErrQuota):
 		log.Printf("hub: compaction skipped, token plan is low")
-		http.Error(w, "compaction skipped: MiniMax plan is low; refusing to forward the original", http.StatusTooManyRequests)
+		http.Error(w, "compaction skipped: summariser plan is low; refusing to forward the original", http.StatusTooManyRequests)
 	case errors.Is(err, compact.ErrBadRequest):
 		log.Printf("hub: bad request body: %v", err)
 		http.Error(w, "malformed request body", http.StatusBadRequest)
@@ -319,7 +385,11 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 	r.Header.Del("Authorization")
 	r.Header.Del(legacyRelay)
-	session := r.Header.Get("X-Opencode-Session")
+	// A request may arrive from an older node that still forwards the
+	// originating client's identity. Replace it before this hub routes to a
+	// peer; the peer will present its own identity at its final egress.
+	h.edge.ApplyClientIdentity(r.Header)
+	session := r.Header.Get(h.edge.SessionHeader())
 	moved := edge.Moved(r.Header)
 	source := h.sourceOf(sess)
 
@@ -379,6 +449,7 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session string, 
 	if l == nil {
 		return false
 	}
+	h.edge.ApplyClientIdentity(r.Header)
 
 	// Only a quota move is summarized. A new session placed on a peer for the
 	// first time keeps its full prefix; no account has seen it yet.

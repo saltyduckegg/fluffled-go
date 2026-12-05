@@ -1,7 +1,7 @@
-# 接入说明书：让 OpenCode 走本机 Fluffle 节点
+# 接入说明书：让 OpenAI 兼容客户端走本机 Fluffle 节点（以 OpenCode 为例）
 
-这份文档给"要在某台机器上把 OpenCode 指到 Fluffle 节点"的 AI 或人看。
-一句话：**客户端不再直连 opencode.ai，而是连本机 127.0.0.1 上的 fluffled（老部署里进程名仍是 noded）；真实 key 只在节点进程里，客户端用占位符。**
+这份文档给"要在某台机器上把客户端指到 Fluffle 节点"的 AI 或人看。
+一句话：**客户端不再直连上游，而是连本机 127.0.0.1 上的 fluffled（老部署里进程名仍是 noded）；真实 key 只在节点进程里，客户端用占位符。** 任何说 OpenAI chat API 的客户端都可以用，下面以 OpenCode 为例。
 
 ---
 
@@ -39,7 +39,7 @@ schtasks /Query /TN TrinityNode
 
 ---
 
-## 2. 改 OpenCode 配置
+## 2. 改客户端配置（以 OpenCode 为例）
 
 配置文件：
 
@@ -86,21 +86,21 @@ schtasks /Query /TN TrinityNode
 - `apiKey` 是**占位符**，随便写；节点会用自己磁盘上的 key 覆盖 `Authorization`。
 - 模型 id 必须和上游一致：`deepseek-v4.1-flash`。改名字但 id 不对会 404。
 - `capabilities` / `compatibility` / `limit` 照抄。`reasoning_content` 和 `max_tokens` 这两个兼容字段不对，推理内容会丢或者请求被拒。
-- 不需要自己加任何 `X-Opencode-*` 头，OpenCode 自己会带。
+- 不需要自己加任何会话头；客户端会带，头名必须和节点 `provider.session_header` 一致。
 - `providers` 下的 `"fluffle"` 只是本地标签；已经用 `"trinity"` 的配置不用改，改名不影响请求。
 
 ---
 
 ## 3. 重启并验证
 
-改完重启 OpenCode（桌面版整个退出再开，或者重启它的后台服务）。
+改完重启客户端（OpenCode 为例：桌面版整个退出再开，或者重启它的后台服务）。
 
 最直接的验证是在这台机器上发一条请求：
 
 ```bash
 curl -s http://127.0.0.1:18787/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -H 'X-Opencode-Session: ses_setup_check' \
+  -H 'X-Session-Id: ses_setup_check' \
   -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Reply with: ok"}],"max_tokens":10,"stream":false}'
 ```
 
@@ -114,8 +114,9 @@ curl -s http://127.0.0.1:18787/v1/chat/completions \
 
 - **key 不出机器**：每个节点的 key 只在它自己磁盘上，客户端永远拿不到。
 - **新会话放哪**：按"到期压力"选——本月额度剩得多、离重置近的节点优先。会话一旦定下来就粘住。
-- **换账号时才压缩**：路由因为额度把会话挪到另一个账号时，才用 MiniMax 把老对话压成摘要；手动切模型、首次到达都保持完整上下文。压过之后这个会话会一直用那份摘要。
+- **换账号时才压缩**：路由因为额度把会话挪到另一个账号时，才用配置的 summariser 把老对话压成摘要；手动切模型、首次到达都保持完整上下文。压过之后这个会话会一直用那份摘要。
 - **429**：短时并发限制（`rate_limit_error`）原样返回，等几秒就好，不会换账号；额度耗尽类的 429 才会换。
+- **上游看到的客户端身份**：节点会把 `User-Agent` 和 `X-Opencode-Client` 改成这台机器自己的 OpenCode 身份（格式 `opencode/<build>/<version>/<client>`），不会带上原始客户端的版本。节点没装 OpenCode 时，默认用 GitHub 稳定版往前 2 个版本；离线才用固定的 `fallback_version`。不需要在客户端配置。
 
 ---
 

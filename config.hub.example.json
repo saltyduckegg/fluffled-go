@@ -2,8 +2,16 @@
   "id": "hub",
   "role": "hub",
   "listen": "127.0.0.1:8787",
-  "upstream": "https://opencode.ai",
-  "path_prefix": "/inference/go/openai",
+  "provider": {
+    "name": "upstream",
+    "base_url": "https://upstream.example.com",
+    "path_prefix": "",
+    "session_header": "X-Session-Id",
+    "usage_url": "/v1/usage",
+    "usage_key": "provider",
+    "auth_header": "Authorization",
+    "auth_scheme": "Bearer"
+  },
   "key_file": "key.txt",
   "key_id": "hub",
   "session_salt": "REPLACE_WITH_32_RANDOM_BYTES_AS_HEX",
@@ -13,6 +21,16 @@
   "home_bonus": 0.05,
   "move_slope": 2.0,
   "move_cap": 0.85,
+  "client_identity": {
+    "mode": "auto",
+    "version": "",
+    "platform": "",
+    "build": "",
+    "metadata_path": "",
+    "lag": 2,
+    "fallback_version": "2.4.3",
+    "refresh_hours": 24
+  },
   "forward_listen": "0.0.0.0:9443",
   "peers": [
     { "id": "laptop", "token": "SHARED_SECRET" },
@@ -21,9 +39,9 @@
   "tls_cert": "hub-cert.pem",
   "tls_key": "hub-key.pem",
   "compact": {
-    "base": "https://api.minimaxi.com/v1",
-    "model": "MiniMax-M3",
-    "key_file": "minimax.txt",
+    "base": "https://summariser.example.com/v1",
+    "model": "summariser-model",
+    "key_file": "summariser.txt",
     "quota_floor": 0.2,
     "max_input_tokens": 500000,
     "keep_recent": 8,

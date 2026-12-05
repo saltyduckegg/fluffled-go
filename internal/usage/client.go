@@ -12,18 +12,23 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/meter"
 )
 
-// Client reads a key's live allowance from the Go usage endpoint.
+// Client reads a key's live allowance from the configured usage endpoint.
 type Client struct {
-	Base string
-	Key  string
-	HTTP *http.Client
+	URL          string
+	AuthHeader   string
+	AuthValue    string
+	ExtraHeaders map[string]string
+	HTTP         *http.Client
 }
 
-func New(base, key string) *Client {
+// New builds a client for an already-resolved usage endpoint.
+func New(endpoint, authHeader, authValue string, extraHeaders map[string]string) *Client {
 	return &Client{
-		Base: strings.TrimRight(base, "/"),
-		Key:  key,
-		HTTP: &http.Client{Timeout: 15 * time.Second},
+		URL:          endpoint,
+		AuthHeader:   authHeader,
+		AuthValue:    authValue,
+		ExtraHeaders: extraHeaders,
+		HTTP:         &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
@@ -35,13 +40,18 @@ type payload struct {
 	} `json:"usage"`
 }
 
-// Fetch asks the Go service how much of each window is used.
+// Fetch asks the upstream how much of each window is used.
 func (c *Client) Fetch(ctx context.Context) (meter.Snapshot, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+"/inference/go/v1/usage", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
 	if err != nil {
 		return meter.Snapshot{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Key)
+	if c.AuthHeader != "" {
+		req.Header.Set(c.AuthHeader, c.AuthValue)
+	}
+	for k, v := range c.ExtraHeaders {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
