@@ -232,7 +232,7 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session string, bo
 	switch {
 	case errors.Is(err, compact.ErrQuota):
 		log.Printf("hub: compaction skipped, token plan is low")
-		http.Error(w, "compaction skipped: MiniMax plan is low; refusing to forward the original", http.StatusTooManyRequests)
+		http.Error(w, "compaction skipped: summariser plan is low; refusing to forward the original", http.StatusTooManyRequests)
 	case errors.Is(err, compact.ErrBadRequest):
 		log.Printf("hub: bad request body: %v", err)
 		http.Error(w, "malformed request body", http.StatusBadRequest)
@@ -319,7 +319,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 	r.Header.Del("Authorization")
 	r.Header.Del(legacyRelay)
-	session := r.Header.Get("X-Opencode-Session")
+	session := r.Header.Get(h.edge.SessionHeader())
 	moved := edge.Moved(r.Header)
 	source := h.sourceOf(sess)
 

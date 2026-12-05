@@ -3,7 +3,9 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
+	"strings"
 
 	"github.com/saltyduckegg/fluffled-go/internal/health"
 	"github.com/saltyduckegg/fluffled-go/internal/secret"
@@ -37,19 +39,67 @@ type Compact struct {
 	CacheSize int `json:"cache_size"`
 }
 
+// Provider describes the upstream an OpenAI-compatible client talks to. Every
+// upstream-specific value lives here, so the daemon itself names no vendor.
+type Provider struct {
+	// Name labels the upstream in logs. It carries no vendor meaning.
+	Name string `json:"name,omitempty"`
+	// BaseURL is the upstream's scheme and host, with no path.
+	BaseURL string `json:"base_url"`
+	// PathPrefix is prepended to the client's path. Empty means no prefix.
+	PathPrefix string `json:"path_prefix,omitempty"`
+	// SessionHeader is the request header that identifies a conversation.
+	SessionHeader string `json:"session_header"`
+	// UsageURL is the quota endpoint: a path under BaseURL, or a full URL. Empty
+	// disables quota polling, which is useful for an upstream that does not
+	// expose a usage endpoint.
+	UsageURL string `json:"usage_url,omitempty"`
+	// UsageKey names the object inside the response's "usage" that carries the
+	// allowance and token details. Empty disables per-request usage parsing.
+	UsageKey string `json:"usage_key,omitempty"`
+	// AuthHeader and AuthScheme replace the client's credential. An omitted
+	// AuthScheme defaults to "Bearer"; set it to the empty string for a raw key.
+	AuthHeader string `json:"auth_header,omitempty"`
+	AuthScheme string `json:"auth_scheme,omitempty"`
+	// ExtraHeaders are set on every upstream request, including the usage
+	// request, after the client's headers.
+	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
+
+	// authSchemeSet records that the JSON contained auth_scheme, so an explicit
+	// empty value survives defaulting while an omitted one still becomes Bearer.
+	authSchemeSet bool
+}
+
+// UnmarshalJSON distinguishes an omitted auth_scheme from an explicit empty one.
+func (p *Provider) UnmarshalJSON(data []byte) error {
+	type provider Provider
+	*p = Provider{}
+	var raw struct {
+		*provider
+		AuthScheme *string `json:"auth_scheme"`
+	}
+	raw.provider = (*provider)(p)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.AuthScheme != nil {
+		p.AuthScheme = *raw.AuthScheme
+		p.authSchemeSet = true
+	}
+	return nil
+}
+
 // Config is the on-disk configuration of a node.
 type Config struct {
 	// ID names this node in logs and handshakes.
 	ID string `json:"id"`
 	// Role is "node" or "hub".
 	Role string `json:"role"`
-	// Listen is the address the local OpenCode client connects to.
+	// Listen is the address the local client connects to.
 	Listen string `json:"listen"`
-	// Upstream is the scheme and host of the Go service.
-	Upstream string `json:"upstream"`
-	// PathPrefix is prepended to the client's path, e.g. "/inference/go/openai".
-	PathPrefix string `json:"path_prefix"`
-	// KeyFile holds the node's own Go credential, one line, nothing else.
+	// Provider is the upstream this node serves.
+	Provider Provider `json:"provider"`
+	// KeyFile holds the node's own upstream credential, one line, nothing else.
 	KeyFile string `json:"key_file"`
 	// KeyID names the credential in logs, affinity records and session derivation.
 	KeyID string `json:"key_id"`
@@ -106,12 +156,7 @@ func (c *Config) applyDefaults() {
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8787"
 	}
-	if c.Upstream == "" {
-		c.Upstream = "https://opencode.ai"
-	}
-	if c.PathPrefix == "" {
-		c.PathPrefix = "/inference/go/openai"
-	}
+	c.Provider.applyDefaults()
 	if c.KeyID == "" {
 		c.KeyID = c.ID
 	}
@@ -144,6 +189,149 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+func (p *Provider) applyDefaults() {
+	if p.Name == "" {
+		p.Name = "upstream"
+	}
+	// A trailing slash on the base URL is harmless; a path is rejected by
+	// validate, so the edge and usage clients can join paths by concatenation.
+	p.BaseURL = strings.TrimRight(p.BaseURL, "/")
+	p.PathPrefix = strings.TrimRight(p.PathPrefix, "/")
+	if p.AuthHeader == "" {
+		p.AuthHeader = "Authorization"
+	}
+	if p.AuthScheme == "" && !p.authSchemeSet {
+		p.AuthScheme = "Bearer"
+	}
+}
+
+func (p *Provider) validate() error {
+	if p.BaseURL == "" {
+		return fmt.Errorf("provider.base_url is required")
+	}
+	u, err := url.Parse(p.BaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.Opaque != "" || (u.Path != "" && u.Path != "/") ||
+		u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("provider.base_url must be an absolute http(s) URL with no path, query or fragment, got %q", p.BaseURL)
+	}
+	if p.SessionHeader == "" {
+		return fmt.Errorf("provider.session_header is required")
+	}
+	if !validHeaderName(p.SessionHeader) || reservedHeader(p.SessionHeader) {
+		return fmt.Errorf("provider.session_header must be a usable HTTP header name, got %q", p.SessionHeader)
+	}
+	if p.AuthHeader != "" {
+		if !validHeaderName(p.AuthHeader) || reservedHeader(p.AuthHeader) {
+			return fmt.Errorf("provider.auth_header must be a usable HTTP header name, got %q", p.AuthHeader)
+		}
+		if strings.EqualFold(p.SessionHeader, p.AuthHeader) {
+			return fmt.Errorf("provider.auth_header must differ from provider.session_header")
+		}
+	}
+	if p.UsageURL != "" {
+		uu, err := url.Parse(p.UsageURL)
+		if err != nil || uu.Fragment != "" {
+			return fmt.Errorf("provider.usage_url must be an absolute http(s) URL or a path beginning with /, got %q", p.UsageURL)
+		}
+		if uu.IsAbs() {
+			if uu.Host == "" || (uu.Scheme != "http" && uu.Scheme != "https") {
+				return fmt.Errorf("provider.usage_url must be an absolute http(s) URL or a path beginning with /, got %q", p.UsageURL)
+			}
+		} else if uu.Host != "" || !strings.HasPrefix(p.UsageURL, "/") {
+			return fmt.Errorf("provider.usage_url must be an absolute http(s) URL or a path beginning with /, got %q", p.UsageURL)
+		}
+	}
+	if p.PathPrefix != "" {
+		pu, err := url.Parse(p.PathPrefix)
+		if err != nil || !strings.HasPrefix(p.PathPrefix, "/") || strings.HasPrefix(p.PathPrefix, "//") ||
+			pu.Scheme != "" || pu.Host != "" || pu.RawQuery != "" || pu.Fragment != "" {
+			return fmt.Errorf("provider.path_prefix must be a URL path beginning with /, got %q", p.PathPrefix)
+		}
+	}
+	seen := make(map[string]string, len(p.ExtraHeaders))
+	for k, v := range p.ExtraHeaders {
+		if !validHeaderName(k) || !validHeaderValue(v) || reservedHeader(k) {
+			return fmt.Errorf("provider.extra_headers has an unusable HTTP header %q", k)
+		}
+		if strings.EqualFold(k, p.SessionHeader) || (p.AuthHeader != "" && strings.EqualFold(k, p.AuthHeader)) {
+			return fmt.Errorf("provider.extra_headers must not replace configured auth or session headers, got %q", k)
+		}
+		canonical := strings.ToLower(k)
+		if prev, ok := seen[canonical]; ok {
+			return fmt.Errorf("provider.extra_headers repeats header %q as %q and %q", canonical, prev, k)
+		}
+		seen[canonical] = k
+	}
+	return nil
+}
+
+// validHeaderName reports whether name is an HTTP token.
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validHeaderValue reports whether value can be sent as an HTTP header value.
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c == '\t' {
+			continue
+		}
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// reservedHeader names headers the edge must control itself, or internal
+// markers that must not be injected by configuration.
+func reservedHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "connection", "keep-alive", "proxy-connection", "proxy-authenticate",
+		"proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade",
+		"host", "content-length":
+		return true
+	}
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, "x-fluffle-") || strings.HasPrefix(lower, "x-trinity-")
+}
+
+// AuthValue is the value sent in Provider.AuthHeader for key.
+func (p Provider) AuthValue(key string) string {
+	if p.AuthScheme == "" {
+		return key
+	}
+	return p.AuthScheme + " " + key
+}
+
+// UsageEndpoint is UsageURL as a full URL: absolute URLs are kept, a path is
+// resolved against BaseURL.
+func (p Provider) UsageEndpoint() string {
+	if p.UsageURL == "" {
+		return ""
+	}
+	if u, err := url.Parse(p.UsageURL); err == nil && u.IsAbs() {
+		return p.UsageURL
+	}
+	return strings.TrimRight(p.BaseURL, "/") + "/" + strings.TrimLeft(p.UsageURL, "/")
+}
+
 // Policy builds the move policy from the configuration.
 func (c *Config) Policy() health.Policy {
 	return health.Policy{
@@ -157,6 +345,9 @@ func (c *Config) Policy() health.Policy {
 func (c *Config) validate() error {
 	if c.Role != "node" && c.Role != "hub" {
 		return fmt.Errorf("role must be node or hub, got %q", c.Role)
+	}
+	if err := c.Provider.validate(); err != nil {
+		return fmt.Errorf("%w (see config.example.json: provider replaces the old upstream/path_prefix)", err)
 	}
 	if c.KeyFile == "" {
 		return fmt.Errorf("key_file is required")

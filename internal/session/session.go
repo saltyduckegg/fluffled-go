@@ -1,6 +1,6 @@
 // Package session derives the upstream session id for forwarded traffic.
 //
-// The node that owns a session's cache keeps the session id OpenCode sent. A
+// The node that owns a session's cache keeps the session id the client sent. A
 // session that is relayed to another node is given an id derived for that key,
 // so two accounts never see the same session id and cannot be linked by it.
 //

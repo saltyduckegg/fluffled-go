@@ -1,9 +1,9 @@
 # Fluffle
 
-A router for OpenCode Go that lets several accounts on several machines share
-traffic without any key leaving the machine that owns it. Each request is served
-by a node using its own credential, so an account never sees another account's
-egress address.
+A router for OpenAI-compatible inference endpoints that lets several accounts on
+several machines share traffic without any key leaving the machine that owns it.
+Each request is served by a node using its own credential, so an account never
+sees another account's egress address.
 
 Fluffle is the project name; new builds are `fluffled`. The already-deployed
 service names and a few legacy wire identifiers are unchanged for now, because
@@ -11,7 +11,7 @@ renaming them would force a coordinated redeploy (see
 [Compatibility](#compatibility)).
 
 ```
-laptop ──TLS──▶ hub (public) ──▶ opencode.ai
+laptop ──TLS──▶ hub (public) ──▶ upstream
 node-c ──TLS──▶ hub
 ```
 
@@ -52,7 +52,7 @@ internal/usage/   /v1/usage client
 internal/tunnel/  yamux link, HTTP over streams
 internal/relay/   hub routing, node-side placement, affinity
 internal/health/  pace, usability, the move policy
-internal/compact/ MiniMax summariser and its cache
+internal/compact/ summariser and its cache
 internal/secret/  AES-GCM credential files
 internal/tlsutil/ self-signed certificate and fingerprint pinning
 ```
@@ -60,7 +60,10 @@ internal/tlsutil/ self-signed certificate and fingerprint pinning
 ## Run
 
 See [DEPLOY.md](DEPLOY.md) for the topology and the deployed builds, and
-[CLIENT.md](CLIENT.md) for pointing an OpenCode client at a node.
+[CLIENT.md](CLIENT.md) for pointing an OpenAI-compatible client at a node
+(OpenCode is one example). The upstream is not built in: every node's
+`provider` block in its config names the base URL, session header, usage
+endpoint and usage key.
 
 ```sh
 go build -o bin/fluffled ./cmd/fluffled
@@ -88,3 +91,10 @@ rather than by a synthetic header. The only internal header left is
 `X-Fluffle-Moved`, which marks a quota move; the old `X-Trinity-Moved` is still
 read and written while older nodes are connected. Remove the legacy names once
 every node runs this build.
+
+The `provider` block is a clean break from the old top-level `upstream` and
+`path_prefix`. Update the binary and every config together: an old binary
+ignores `provider` and still uses its built-in upstream, while a new binary
+rejects a config without `provider`. Every node and the hub also need the same
+`session_header`, because it is the affinity key the hub reads and the node
+rewrites.

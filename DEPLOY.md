@@ -34,7 +34,7 @@ process, move the `.prev` file back over the live name, start it the same way.
 Verified on the deployed set: a first-seen session keeps its full prefix (1377
 prompt tokens), a request carrying the moved marker drops the old prefix to a
 summary (559), later turns of that session keep the cached summary (559, no
-second MiniMax call), another session stays at 1377, and a new session arriving
+second summariser call), another session stays at 1377, and a new session arriving
 from the laptop is relayed by the hub to node-c. Restarting the hub reconnected
 the laptop node in 0.5 s without touching it. 24 parallel requests all returned
 200.
@@ -118,9 +118,9 @@ router for the first time and keeps its full conversation.
 
 ```json
 "compact": {
-  "base": "https://api.minimaxi.com/v1",
-  "model": "MiniMax-M3",
-  "key_file": "minimax.txt",
+  "base": "https://summariser.example.com/v1",
+  "model": "summariser-model",
+  "key_file": "summariser.txt",
   "quota_floor": 0.2,
   "max_input_tokens": 500000,
   "keep_recent": 8,
@@ -131,13 +131,13 @@ router for the first time and keeps its full conversation.
 Three fixed nodes: one hub (the cloud server) and the clients that spill to it.
 
 ```
-laptop ──TLS──▶ hub (cloud) ──▶ opencode.ai
+laptop ──TLS──▶ hub (cloud) ──▶ upstream
 node-c ──TLS──▶ hub
 ```
 
-Each node holds its own Go key. A node only sends traffic elsewhere when its
-own allowance falls under `spill_below`; the hub then uses its own key or hands
-the request to the next peer.
+Each node holds its own upstream key. A node only sends traffic elsewhere when
+its own allowance falls under `spill_below`; the hub then uses its own key or
+hands the request to the next peer.
 
 ## 1. Build
 
@@ -154,6 +154,39 @@ unit and task keep working.
 Every node needs a `session_salt`: 32 random bytes as hex. It must never change,
 or every spilled session loses its prompt cache.
 
+`provider` replaces the old top-level `upstream` and `path_prefix`. A config
+without it fails at startup with a message pointing at `config.example.json`;
+copy that block and fill in the upstream's address, session header, usage
+endpoint and usage key. `base_url` is scheme and host only. `path_prefix` is
+prepended to the path the client sends: a client whose base URL ends in `/v1`
+already sends `/v1/...`, so leave `path_prefix` empty for a standard
+OpenAI-compatible upstream and use it only for an extra vendor path. Any path on
+the quota endpoint goes in `usage_url`.
+
+Every node and the hub must use the same `session_header`. It is the key the
+hub uses for affinity and the node uses to derive a relayed session id, so a
+mismatch silently loses both. The provider block is a coordinated deploy: update
+the binary and the config together. An old binary ignores `provider` and would
+still use its built-in upstream, so do not put a new upstream credential in the
+config until the new binary is in place.
+
+`auth_scheme` defaults to `Bearer` when it is omitted. Set it to `""` when the
+upstream expects the raw key, for example `"auth_header": "X-API-Key",
+"auth_scheme": ""`. `extra_headers` is sent on inference and usage requests; it
+may not replace the configured auth or session header or any hop-by-hop header.
+
+The usage endpoint, when configured, must return the three windows the router
+uses:
+
+```json
+{"usage":{"rolling":{"percent":0},"weekly":{"percent":4},"monthly":{"percent":56}}}
+```
+
+`usage_key` names the allowance object in inference responses, not the window
+names in this response. Set `usage_url` and `usage_key` to `""` (or omit them)
+for an upstream with no quota endpoint or no per-request allowance object. The
+node then serves traffic locally without quota-based placement.
+
 ```sh
 # Linux
 openssl rand -hex 32
@@ -161,8 +194,8 @@ openssl rand -hex 32
 -join ((1..32) | % { '{0:x2}' -f (Get-Random -Maximum 256) })
 ```
 
-`key.txt` holds the node's own Go credential, one line, nothing else. Keep it
-out of version control.
+`key.txt` holds the node's own upstream credential, one line, nothing else.
+Keep it out of version control.
 
 ### Hub
 
@@ -171,8 +204,16 @@ out of version control.
   "id": "hub",
   "role": "hub",
   "listen": "127.0.0.1:8787",
-  "upstream": "https://opencode.ai",
-  "path_prefix": "/inference/go/openai",
+  "provider": {
+    "name": "upstream",
+    "base_url": "https://upstream.example.com",
+    "path_prefix": "",
+    "session_header": "X-Session-Id",
+    "usage_url": "/v1/usage",
+    "usage_key": "provider",
+    "auth_header": "Authorization",
+    "auth_scheme": "Bearer"
+  },
   "key_file": "key.txt",
   "key_id": "hub",
   "session_salt": "<hex>",
@@ -202,8 +243,16 @@ Copy that value into each node's `hub.fingerprint`.
   "id": "laptop",
   "role": "node",
   "listen": "127.0.0.1:8787",
-  "upstream": "https://opencode.ai",
-  "path_prefix": "/inference/go/openai",
+  "provider": {
+    "name": "upstream",
+    "base_url": "https://upstream.example.com",
+    "path_prefix": "",
+    "session_header": "X-Session-Id",
+    "usage_url": "/v1/usage",
+    "usage_key": "provider",
+    "auth_header": "Authorization",
+    "auth_scheme": "Bearer"
+  },
   "key_file": "key.txt",
   "key_id": "laptop",
   "session_salt": "<hex>",
@@ -218,7 +267,11 @@ Copy that value into each node's `hub.fingerprint`.
 
 An empty `fingerprint` still encrypts, but does not authenticate the hub. Set it.
 
-## 3. Point OpenCode at the node
+## 3. Point an OpenAI-compatible client at the node
+
+OpenCode is one example; any client that speaks the OpenAI chat API works. Its
+`baseURL` must end with the node's `/v1` path, and its `apiKey` is a placeholder
+the node replaces with its own key.
 
 ```jsonc
 {
@@ -303,15 +356,15 @@ move it again, using the same rules.
 
 ## Compaction
 
-Without it, a spilled session reaches the next Go account as exactly the prefix
-the first account saw. With it, the hub replaces the older turns with a summary,
-so the second account never sees the original.
+Without it, a spilled session reaches the next upstream account as exactly the
+prefix the first account saw. With it, the hub replaces the older turns with a
+summary, so the second account never sees the original.
 
 ```json
 "compact": {
-  "base": "https://api.minimaxi.com/v1",
-  "model": "MiniMax-M3",
-  "key_file": "minimax.txt",
+  "base": "https://summariser.example.com/v1",
+  "model": "summariser-model",
+  "key_file": "summariser.txt",
   "quota_floor": 0.2,
   "max_input_tokens": 500000,
   "keep_recent": 8,
@@ -328,16 +381,19 @@ so the second account never sees the original.
   does not come back.
 - `cache_size` bounds that cache. When it is full the least recently used
   session is dropped, so memory does not grow with the number of sessions.
-- `quota_floor` is the five-hour percentage of the MiniMax plan below which the
-  hub refuses to compact and returns `429` instead. This protects the plan.
+- `quota_floor` is the five-hour percentage of the summariser plan below which
+  the hub refuses to compact and returns `429` instead. This protects the plan.
 - `max_input_tokens` keeps each summarization call under the long-context
   surcharge. Text above it is split and summarised in parts.
 - `keep_recent` messages stay verbatim; the cut never lands on a tool result.
 
-Measured on the China endpoint (`api.minimaxi.com`, `MiniMax-M3`), one percent of
-the five-hour window is about 66k tokens below 512k of context, and about half
-that above it. A 260k-token session therefore costs roughly 4% of the window per
-compaction.
+The summariser endpoint must answer the client's quota probe; if it does not,
+leave the whole `compact` block out. A move then forwards the original prefix,
+which the receiving account sees in full.
+
+Measured on the deployment's summariser endpoint, one percent of the five-hour
+window is about 66k tokens below 512k of context, and about half that above it.
+A 260k-token session therefore costs roughly 4% of the window per compaction.
 
 ## Third node (node-c)
 
@@ -357,7 +413,7 @@ so it only works through that tunnel. From the hub: `ssh -p 22022 trinity@127.0.
 - key: `/home/trinity/trinity/key.txt`, mode 600, owned by `trinity`
 - service: user unit `trinity-node.service`; linger is on, so it survives logout
 - listen: `127.0.0.1:18787` — 8787 is taken by RStudio Server on that host
-- the OpenCode client there points at `http://127.0.0.1:18787/v1`
+- the client there points at `http://127.0.0.1:18787/v1`
 
 The hub only needs a peer entry:
 
@@ -376,14 +432,15 @@ proxy" switch alone does not affect a node. A TUN device is different: it
 changes the routing table, so every outbound socket lands in it even though the
 code never asks for a proxy. What happens next is up to Clash — in direct mode
 the traffic leaves from the machine's own address; in rule or global mode it can
-leave from a proxy node, which changes the egress address the Go account sees.
+leave from a proxy node, which changes the egress address the upstream account
+sees.
 The tunnel to the hub is a plain TLS dial, so TUN is the only thing that can
 route it.
 
 If the accounts rely on a stable egress address, keep a DIRECT rule for
-`opencode.ai` and the hub's IP, or leave Clash in direct mode while the router
-runs. Measured on the laptop: `opencode.ai:443` and `101.200.36.237:9443` both
-showed `DIRECT` in Clash's connection list.
+`upstream.example.com` and the hub's IP, or leave Clash in direct mode while the
+router runs. Measured on the laptop: `upstream.example.com:443` and
+`101.200.36.237:9443` both showed `DIRECT` in Clash's connection list.
 
 ## Security
 

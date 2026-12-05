@@ -1,8 +1,8 @@
 // Command fluffled is the daemon every node runs.
 //
-// As a node it serves the local OpenCode client, forwards to the Go service
-// with its own key, and moves sessions when the numbers favour it. As a hub it
-// also accepts other nodes and routes their requests.
+// As a node it serves the local OpenAI-compatible client, forwards to the
+// configured upstream with its own key, and moves sessions when the numbers
+// favour it. As a hub it also accepts other nodes and routes their requests.
 package main
 
 import (
@@ -51,9 +51,15 @@ func main() {
 	store := &status.Store{}
 	e.OnReport = store.AddReport
 	statusHandler := status.Handler(cfg.KeyID, store)
-	uc := usage.New(cfg.Upstream, key)
+	var uc *usage.Client
+	if endpoint := cfg.Provider.UsageEndpoint(); endpoint != "" {
+		uc = usage.New(endpoint, cfg.Provider.AuthHeader, cfg.Provider.AuthValue(key), cfg.Provider.ExtraHeaders)
+	}
 
 	localStatus := func(ctx context.Context) (health.Status, bool) {
+		if uc == nil {
+			return health.Status{}, false
+		}
 		snap, ok := store.Get()
 		if !ok || time.Since(snap.FetchedAt) > statusTTL {
 			ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -95,7 +101,7 @@ func main() {
 		go joinHub(cfg, e, mux, localStatus)
 	}
 
-	log.Printf("node %s listening %s -> %s%s", cfg.ID, cfg.Listen, cfg.Upstream, cfg.PathPrefix)
+	log.Printf("node %s listening %s -> %s (%s%s)", cfg.ID, cfg.Listen, cfg.Provider.Name, cfg.Provider.BaseURL, cfg.Provider.PathPrefix)
 	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
 }
 

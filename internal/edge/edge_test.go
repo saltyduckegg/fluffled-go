@@ -43,14 +43,14 @@ func TestBurstLimitIsPassedThrough(t *testing.T) {
 	defer up.Close()
 
 	fwd := &recordingFwd{moved: true, failoverTo: "hub"}
-	e, err := New(&config.Config{KeyID: "n", Upstream: up.URL, PathPrefix: "", SessionSalt: testSalt}, "k")
+	e, err := New(&config.Config{KeyID: "n", Provider: config.Provider{BaseURL: up.URL, SessionHeader: "X-Session-Id"}, SessionSalt: testSalt}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.Fwd = fwd
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
-	req.Header.Set("X-Opencode-Session", "sess-1")
+	req.Header.Set("X-Session-Id", "sess-1")
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
 
@@ -74,14 +74,14 @@ func TestSpentPlanFailsOver(t *testing.T) {
 	defer up.Close()
 
 	fwd := &recordingFwd{moved: true, failoverTo: "hub"}
-	e, err := New(&config.Config{KeyID: "n", Upstream: up.URL, PathPrefix: "", SessionSalt: testSalt}, "k")
+	e, err := New(&config.Config{KeyID: "n", Provider: config.Provider{BaseURL: up.URL, SessionHeader: "X-Session-Id"}, SessionSalt: testSalt}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.Fwd = fwd
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
-	req.Header.Set("X-Opencode-Session", "sess-1")
+	req.Header.Set("X-Session-Id", "sess-1")
 	e.ServeHTTP(httptest.NewRecorder(), req)
 
 	if !fwd.called {
@@ -115,8 +115,7 @@ func TestMoveIsMarkedForTheHub(t *testing.T) {
 		fwd := &recordingFwd{moved: moved, peer: "hub"}
 		e, err := New(&config.Config{
 			KeyID:       "node-1",
-			Upstream:    "http://127.0.0.1:1",
-			PathPrefix:  "/v1",
+			Provider:    config.Provider{BaseURL: "http://127.0.0.1:1", PathPrefix: "/v1", SessionHeader: "X-Session-Id"},
 			SessionSalt: testSalt,
 		}, "k")
 		if err != nil {
@@ -125,7 +124,7 @@ func TestMoveIsMarkedForTheHub(t *testing.T) {
 		e.Fwd = fwd
 
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
-		req.Header.Set("X-Opencode-Session", "sess-1")
+		req.Header.Set("X-Session-Id", "sess-1")
 		e.ServeHTTP(httptest.NewRecorder(), req)
 
 		if !fwd.called {
@@ -141,13 +140,66 @@ func TestMoveIsMarkedForTheHub(t *testing.T) {
 	}
 }
 
+func TestProviderHeadersAndPrefix(t *testing.T) {
+	var got http.Header
+	var path string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		path = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		KeyID: "n",
+		Provider: config.Provider{
+			BaseURL:       up.URL,
+			PathPrefix:    "/v1",
+			SessionHeader: "X-Session-Id",
+			AuthHeader:    "X-API-Key",
+			AuthScheme:    "",
+			ExtraHeaders:  map[string]string{"X-Extra": "1"},
+			UsageKey:      "provider",
+		},
+		SessionSalt: testSalt,
+	}, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Authorization", "Bearer placeholder")
+	req.Header.Set("X-Session-Id", "sess-1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	if path != "/v1/chat/completions" {
+		t.Fatalf("path = %q", path)
+	}
+	if got.Get("X-API-Key") != "secret" {
+		t.Fatalf("api key = %q", got.Get("X-API-Key"))
+	}
+	if got.Get("Authorization") != "" {
+		t.Fatalf("placeholder authorization leaked: %q", got.Get("Authorization"))
+	}
+	if got.Get("X-Extra") != "1" {
+		t.Fatalf("extra header = %q", got.Get("X-Extra"))
+	}
+	if got.Get("X-Session-Id") != "sess-1" {
+		t.Fatalf("session header = %q", got.Get("X-Session-Id"))
+	}
+}
+
 func newTestEdge(t *testing.T, keyID string) *Edge {
 	t.Helper()
 	salt, err := hex.DecodeString("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Edge{cfg: &config.Config{KeyID: keyID}, salt: salt}
+	return &Edge{cfg: &config.Config{KeyID: keyID, Provider: config.Provider{SessionHeader: "X-Session-Id"}}, salt: salt}
 }
 
 func TestLocalSessionIsUnchanged(t *testing.T) {

@@ -1,10 +1,10 @@
-// Package edge is the local endpoint OpenCode talks to.
+// Package edge is the local endpoint an OpenAI-compatible client talks to.
 //
-// It forwards every request to the Go service with this node's own credential.
-// A session that started on this node keeps the id OpenCode gave it; a session
-// relayed here from another node gets an id derived for this key, so two
-// accounts never share one. It never buffers a streaming response, and it
-// reports each request's usage as it finishes.
+// It forwards every request to the configured upstream with this node's own
+// credential. A session that started on this node keeps the id the client gave
+// it; a session relayed here from another node gets an id derived for this key,
+// so two accounts never share one. It never buffers a streaming response, and
+// it reports each request's usage as it finishes.
 package edge
 
 import (
@@ -91,6 +91,11 @@ func (e *Edge) forwarder() Forwarder {
 	return e.Fwd
 }
 
+// SessionHeader is the header that identifies a conversation to the upstream.
+func (e *Edge) SessionHeader() string {
+	return e.cfg.Provider.SessionHeader
+}
+
 func New(cfg *config.Config, key string) (*Edge, error) {
 	salt, err := session.ParseSalt(cfg.SessionSalt)
 	if err != nil {
@@ -125,10 +130,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Only traffic relayed from another node is re-identified. A session this
-	// node started keeps the id OpenCode sent. The tunnel mark is authoritative;
-	// the legacy header only keeps an old hub or peer working.
+	// node started keeps the id the client sent. The tunnel mark is
+	// authoritative; the legacy header only keeps an old hub or peer working.
 	forwarded := tunnel.Relayed(r.Context()) || r.Header.Get(LegacyHeaderForwarded) == "1"
-	sid := r.Header.Get("X-Opencode-Session")
+	sid := ""
+	if h := e.cfg.Provider.SessionHeader; h != "" {
+		sid = r.Header.Get(h)
+	}
 
 	// A session that already lives elsewhere goes there, before anything else.
 	if fwd := e.forwarder(); !forwarded && fwd != nil {
@@ -144,12 +152,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if sid != "" {
 		if next := e.upstreamSession(sid, forwarded); next != sid {
-			r.Header.Set("X-Opencode-Session", next)
+			r.Header.Set(e.cfg.Provider.SessionHeader, next)
 		}
 	}
-	r.Header.Set("Authorization", "Bearer "+e.key)
 
-	target := strings.TrimRight(e.cfg.Upstream, "/") + e.cfg.PathPrefix + r.URL.Path
+	target := strings.TrimRight(e.cfg.Provider.BaseURL, "/") + e.cfg.Provider.PathPrefix + r.URL.Path
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
@@ -164,6 +171,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Header.Del("Content-Length")
 	StripHopByHop(req.Header)
 	stripInternal(req.Header)
+
+	// The client's credential is a placeholder. Replace it with this node's key
+	// in whatever header the upstream expects, then add any configured extras.
+	req.Header.Del("Authorization")
+	if h := e.cfg.Provider.AuthHeader; h != "" {
+		req.Header.Set(h, e.cfg.Provider.AuthValue(e.key))
+	}
+	for k, v := range e.cfg.Provider.ExtraHeaders {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := e.client.Do(req)
 	if err != nil {
@@ -224,7 +241,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if e.OnReport != nil {
-		if rep, ok := meter.ParseReport(tail.Bytes()); ok {
+		if rep, ok := meter.ParseReport(tail.Bytes(), e.cfg.Provider.UsageKey); ok {
 			e.OnReport(rep)
 			log.Printf("usage allowance=%.8f list=%.8f in=%d out=%d cache=%d", rep.Allowance, rep.ListCost, rep.Input, rep.Output, rep.CacheRead)
 		}
