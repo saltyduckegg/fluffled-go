@@ -102,7 +102,7 @@ func (c *Client) Summarize(ctx context.Context, text string) (string, error) {
 	body, err := json.Marshal(map[string]any{
 		"model":      c.Model,
 		"max_tokens": 6000,
-		"thinking":   map[string]string{"type": "disabled"},
+		"thinking":   map[string]string{"type": thinkingMode(c.Model)},
 		"messages": []map[string]string{
 			{"role": "user", "content": text + "\n\n" + instruction},
 		},
@@ -130,8 +130,10 @@ func (c *Client) Summarize(ctx context.Context, text string) (string, error) {
 
 	var out struct {
 		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -141,7 +143,15 @@ func (c *Client) Summarize(ctx context.Context, text string) (string, error) {
 	if len(out.Choices) == 0 {
 		return "", fmt.Errorf("summarize: empty response")
 	}
-	return out.Choices[0].Message.Content, nil
+	msg := out.Choices[0].Message
+	if strings.TrimSpace(msg.Content) != "" {
+		return msg.Content, nil
+	}
+	// Adaptive-thinking models can put the whole answer in reasoning_content.
+	if strings.TrimSpace(msg.ReasoningContent) != "" {
+		return msg.ReasoningContent, nil
+	}
+	return "", fmt.Errorf("summarize: empty content (finish_reason %q)", out.Choices[0].FinishReason)
 }
 
 // Config tunes the manager.
@@ -152,7 +162,7 @@ type Config struct {
 	MaxInputTokens int
 	// KeepRecent is how many trailing messages stay verbatim.
 	KeepRecent int
-	// CacheSize is how many session summaries are kept before the oldest goes.
+	// CacheSize is how many conversation summaries are kept before the oldest goes.
 	CacheSize int
 }
 
@@ -171,27 +181,44 @@ func (c *Config) defaults() {
 	}
 }
 
-// Manager keeps one summary per session move.
+// Manager keeps summaries per conversation.
 //
-// The summary covers messages before a fixed cut. Later turns of the same
-// session resend the same prefix plus new messages, so the stored summary is
-// reused as long as that prefix is unchanged; only a client-side compaction or
-// a different conversation replaces it. Entries are evicted oldest-first once
-// CacheSize is reached, so memory stays bounded.
+// OpenCode sends one affinity id for a session and all its subagents, so a
+// cache keyed by that id would be overwritten every time a subagent ran and
+// would never be reused. The manager keys on the conversation instead, keeps a
+// few prefixes per conversation (a client compaction changes the prefix), and
+// serializes summaries for one conversation so concurrent turns do not pay for
+// the same summary twice. Entries are evicted oldest-first once CacheSize
+// conversations are stored, so memory stays bounded.
 type Manager struct {
 	cfg    Config
 	client *Client
 
 	mu     sync.Mutex
-	cached map[string]*entry
-	order  *list.List // session ids, most recently used first
+	cached map[string]*bucket
+	order  *list.List // conversation ids, most recently used first
+	locks  map[string]*keyLock
 }
+
+// maxPrefixesPerConversation bounds the prefixes kept for one conversation:
+// the current one plus a few recent client compactions.
+const maxPrefixesPerConversation = 4
 
 type entry struct {
 	cut    int
 	prefix [sha256.Size]byte
 	text   string
-	elem   *list.Element
+}
+
+type bucket struct {
+	entries []*entry
+	elem    *list.Element
+}
+
+// keyLock serializes the summary work of one conversation.
+type keyLock struct {
+	ch   chan struct{}
+	refs int
 }
 
 func NewManager(cfg Config, c *Client) *Manager {
@@ -199,16 +226,29 @@ func NewManager(cfg Config, c *Client) *Manager {
 	return &Manager{
 		cfg:    cfg,
 		client: c,
-		cached: map[string]*entry{},
+		cached: map[string]*bucket{},
 		order:  list.New(),
+		locks:  map[string]*keyLock{},
 	}
 }
 
+// thinkingMode returns the value the configured model accepts. MiniMax-M3
+// rejects thinking.type=disabled on M3.1-Flash, which requires adaptive
+// thinking; M3 itself must stay disabled, or its reasoning is written into the
+// summary content as a <think> block.
+func thinkingMode(model string) string {
+	if strings.Contains(strings.ToLower(model), "m3.1") {
+		return "adaptive"
+	}
+	return "disabled"
+}
+
 // Prepare returns the body to send to the account that will serve the request.
-// A session that has a cached summary keeps being rewritten on later turns, so
-// the old prefix never comes back; a session with no summary is only summarized
-// when moved is true, which is what a move off another account means.
-func (m *Manager) Prepare(ctx context.Context, session string, body []byte, moved bool) ([]byte, error) {
+// A conversation that has a cached summary keeps being rewritten on later
+// turns, so the old prefix never comes back; a conversation with no summary is
+// only summarized when moved is true, which is what a move off another account
+// means.
+func (m *Manager) Prepare(ctx context.Context, conversation string, body []byte, moved bool) ([]byte, error) {
 	p, err := Parse(body)
 	if err != nil {
 		return nil, err
@@ -216,7 +256,8 @@ func (m *Manager) Prepare(ctx context.Context, session string, body []byte, move
 	if len(p.Messages) <= m.cfg.KeepRecent {
 		return body, nil
 	}
-	if out, ok := m.reuse(session, p); ok {
+	if out, ok := m.reuse(conversation, p); ok {
+		log.Printf("compact: %s reused summary, %d -> %d bytes", short(conversation), len(body), len(out))
 		return out, nil
 	}
 	if !moved {
@@ -226,6 +267,18 @@ func (m *Manager) Prepare(ctx context.Context, session string, body []byte, move
 	cut := p.PlanCut(m.cfg.KeepRecent)
 	if cut <= 0 {
 		return body, nil
+	}
+
+	unlock, err := m.lockConversation(ctx, conversation)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	// Another turn may have summarized the same prefix while this one waited.
+	if out, ok := m.reuse(conversation, p); ok {
+		log.Printf("compact: %s reused summary after waiting, %d -> %d bytes", short(conversation), len(body), len(out))
+		return out, nil
 	}
 
 	q, err := m.client.Quota(ctx)
@@ -244,45 +297,64 @@ func (m *Manager) Prepare(ctx context.Context, session string, body []byte, move
 	if err != nil {
 		return nil, err
 	}
-	m.store(session, cut, p.Messages[:cut], summary)
-	log.Printf("compact: %s summarized %d messages, %d -> %d bytes", short(session), cut, len(body), len(out))
+	m.store(conversation, cut, p.Messages[:cut], summary)
+	log.Printf("compact: %s summarized %d messages, %d -> %d bytes", short(conversation), cut, len(body), len(out))
 	return out, nil
 }
 
-// reuse returns the stored rewrite when the session's prefix is unchanged.
-func (m *Manager) reuse(session string, p *Payload) ([]byte, bool) {
+// reuse returns the stored rewrite when one of the conversation's known
+// prefixes is unchanged.
+func (m *Manager) reuse(conversation string, p *Payload) ([]byte, bool) {
 	m.mu.Lock()
-	e, ok := m.cached[session]
-	if ok {
-		m.order.MoveToFront(e.elem)
+	b := m.cached[conversation]
+	var entries []*entry
+	if b != nil {
+		entries = append(entries, b.entries...)
+		m.order.MoveToFront(b.elem)
 	}
 	m.mu.Unlock()
-	if !ok || e.cut <= 0 || e.cut >= len(p.Messages) {
-		return nil, false
+
+	for _, e := range entries {
+		if e.cut <= 0 || e.cut >= len(p.Messages) {
+			continue
+		}
+		if hashMessages(p.Messages[:e.cut]) != e.prefix {
+			continue
+		}
+		out, err := p.Rewrite(e.text, e.cut)
+		if err != nil {
+			continue
+		}
+		return out, true
 	}
-	if hashMessages(p.Messages[:e.cut]) != e.prefix {
-		return nil, false
-	}
-	out, err := p.Rewrite(e.text, e.cut)
-	if err != nil {
-		return nil, false
-	}
-	return out, true
+	return nil, false
 }
 
-func (m *Manager) store(session string, cut int, prefix []json.RawMessage, text string) {
+func (m *Manager) store(conversation string, cut int, prefix []json.RawMessage, text string) {
 	hash := hashMessages(prefix)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if e, ok := m.cached[session]; ok {
-		e.cut, e.prefix, e.text = cut, hash, text
-		m.order.MoveToFront(e.elem)
-		return
+	b := m.cached[conversation]
+	if b == nil {
+		b = &bucket{}
+		b.elem = m.order.PushFront(conversation)
+		m.cached[conversation] = b
+	} else {
+		m.order.MoveToFront(b.elem)
 	}
-	e := &entry{cut: cut, prefix: hash, text: text}
-	e.elem = m.order.PushFront(session)
-	m.cached[session] = e
+	for i, e := range b.entries {
+		if e.cut == cut && e.prefix == hash {
+			// Replace the entry rather than mutate it: a concurrent reuse may
+			// still hold the old pointer.
+			b.entries[i] = &entry{cut: cut, prefix: hash, text: text}
+			return
+		}
+	}
+	b.entries = append([]*entry{{cut: cut, prefix: hash, text: text}}, b.entries...)
+	if len(b.entries) > maxPrefixesPerConversation {
+		b.entries = b.entries[:maxPrefixesPerConversation]
+	}
 	for len(m.cached) > m.cfg.CacheSize {
 		oldest := m.order.Back()
 		if oldest == nil {
@@ -291,6 +363,41 @@ func (m *Manager) store(session string, cut int, prefix []json.RawMessage, text 
 		m.order.Remove(oldest)
 		delete(m.cached, oldest.Value.(string))
 	}
+}
+
+// lockConversation serializes summary work for one conversation; the last user
+// removes the lock so the map stays bounded. Waiting respects ctx, so a client
+// that disconnects does not hold a handler behind a slow summary.
+func (m *Manager) lockConversation(ctx context.Context, conversation string) (func(), error) {
+	m.mu.Lock()
+	l := m.locks[conversation]
+	if l == nil {
+		l = &keyLock{ch: make(chan struct{}, 1)}
+		m.locks[conversation] = l
+	}
+	l.refs++
+	m.mu.Unlock()
+
+	select {
+	case l.ch <- struct{}{}:
+	case <-ctx.Done():
+		m.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(m.locks, conversation)
+		}
+		m.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	return func() {
+		<-l.ch
+		m.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(m.locks, conversation)
+		}
+		m.mu.Unlock()
+	}, nil
 }
 
 // hashMessages fingerprints a message prefix, so a rewritten body and the one

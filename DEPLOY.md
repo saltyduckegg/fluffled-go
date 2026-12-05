@@ -406,7 +406,9 @@ move it again, using the same rules.
 
 Without it, a spilled session reaches the next upstream account as exactly the
 prefix the first account saw. With it, the hub replaces the older turns with a
-summary, so the second account never sees the original.
+summary, so the second account normally sees the summary instead of the
+original. If the summariser is low or fails, the hub forwards the original
+rather than refusing the request.
 
 ```json
 "compact": {
@@ -420,17 +422,22 @@ summary, so the second account never sees the original.
 }
 ```
 
-- The summary covers a fixed cut and is cached per session. Later turns resend
-  the same prefix plus new messages, so the cached summary is reused as long as
-  that prefix is byte-identical; only a client-side compaction (a different
-  prefix) pays for a new summary.
-- The rewrite stays on for a session that moved: later turns carry no move
+- The summary covers a fixed cut and is cached per conversation. Later turns
+  resend the same prefix plus new messages, so the cached summary is reused as
+  long as that prefix is byte-identical; only a client-side compaction (a
+  different prefix) pays for a new summary. A subagent shares its parent's
+  affinity id but has its own conversation id, so its short prompt neither
+  replaces the parent's summary nor triggers a move.
+- The rewrite stays on for a conversation that moved: later turns carry no move
   marker, but the hub keeps replacing that prefix, so the original conversation
-  does not come back.
+  does not come back while the summary is cached.
 - `cache_size` bounds that cache. When it is full the least recently used
-  session is dropped, so memory does not grow with the number of sessions.
+  conversation is dropped, so memory does not grow with the number of
+  conversations.
 - `quota_floor` is the five-hour percentage of the summariser plan below which
-  the hub refuses to compact and returns `429` instead. This protects the plan.
+  the hub skips the summary and forwards the original request. The same fallback
+  applies when the summariser errors, so a summary problem never turns the
+  user's request into a `429`.
 - `max_input_tokens` keeps each summarization call under the long-context
   surcharge. Text above it is split and summarised in parts.
 - `keep_recent` messages stay verbatim; the cut never lands on a tool result.

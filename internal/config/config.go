@@ -47,7 +47,7 @@ type Compact struct {
 	QuotaFloor float64 `json:"quota_floor"`
 	MaxInput   int     `json:"max_input_tokens"`
 	KeepRecent int     `json:"keep_recent"`
-	// CacheSize is how many session summaries are kept before the oldest goes.
+	// CacheSize is how many conversation summaries are kept before the oldest goes.
 	CacheSize int `json:"cache_size"`
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/saltyduckegg/fluffled-go/internal/compact"
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/edge"
 	"github.com/saltyduckegg/fluffled-go/internal/health"
@@ -260,7 +262,7 @@ func TestForwardedRequestNeverMovesAgain(t *testing.T) {
 
 type fakeFwd struct{ moved *bool }
 
-func (f fakeFwd) Target(string, int) (string, bool) { return "hub", false }
+func (f fakeFwd) Target(string, string, int) (string, bool) { return "hub", false }
 func (f fakeFwd) Failover(context.Context, string) string {
 	*f.moved = true
 	return "hub"
@@ -360,6 +362,106 @@ func TestBestNodeExceptSkipsTheMovingNode(t *testing.T) {
 	}
 }
 
+// A subagent shares its parent's affinity id but not its context: a short
+// child prompt must not look like a compaction of the parent, while a real
+// collapse of the parent must still move the session.
+func TestSubagentDoesNotResetTheParentContext(t *testing.T) {
+	r := &NodeRouter{
+		Local:     "node",
+		Peers:     []string{"hub"},
+		TargetPct: 0.90,
+		Policy:    health.DefaultPolicy(),
+		Cache:     health.NewCache(time.Minute),
+		LocalStatus: func(context.Context) (health.Status, bool) {
+			return statusAt(0.95, 0.05), true
+		},
+		PeerStatus: func(context.Context, string) (health.Status, bool) {
+			return statusAt(0.10, 0.90), true
+		},
+		Rnd:        func() float64 { return 0 },
+		affinity:   map[string]string{"aff": "node"},
+		home:       map[string]string{"aff": "node"},
+		lastTokens: map[string]int{},
+	}
+
+	if _, moved := r.Target("aff", "parent", 4000); moved {
+		t.Fatal("a new conversation moved")
+	}
+	if _, moved := r.Target("aff", "child", 150); moved {
+		t.Fatal("a subagent looked like a parent compaction")
+	}
+	// A real collapse of the parent must still move the session.
+	if _, moved := r.Target("aff", "parent", 200); !moved {
+		t.Fatal("a real compaction did not move")
+	}
+
+	r.mu.Lock()
+	parent, child := r.lastTokens["parent"], r.lastTokens["child"]
+	r.mu.Unlock()
+	if parent != 200 {
+		t.Fatalf("parent context = %d, want 200", parent)
+	}
+	if child != 150 {
+		t.Fatalf("child context = %d, want 150", child)
+	}
+}
+
+func TestHubForwardsOriginalWhenQuotaIsLow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":10}]}`)
+	}))
+	defer srv.Close()
+
+	h := &Hub{compactor: compact.NewManager(
+		compact.Config{QuotaFloor: 0.2, KeepRecent: 2},
+		compact.NewClient(srv.URL, "k", "m"),
+	)}
+	in := []byte(`{"model":"m","messages":[{"role":"user","content":"a"},{"role":"user","content":"b"},{"role":"user","content":"c"},{"role":"user","content":"d"}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(in)))
+
+	out, ok := h.prepare(rec, req, "conv", in, true)
+	if !ok {
+		t.Fatalf("prepare refused the request: %d %s", rec.Code, rec.Body.String())
+	}
+	if string(out) != string(in) {
+		t.Fatalf("low quota rewrote the body: %s", out)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wrote status %d, want 200", rec.Code)
+	}
+}
+
+func TestHubForwardsOriginalWhenSummaryFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token_plan/remains" {
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+			return
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	h := &Hub{compactor: compact.NewManager(
+		compact.Config{QuotaFloor: 0.2, KeepRecent: 2},
+		compact.NewClient(srv.URL, "k", "m"),
+	)}
+	in := []byte(`{"model":"m","messages":[{"role":"user","content":"a"},{"role":"user","content":"b"},{"role":"user","content":"c"},{"role":"user","content":"d"}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(in)))
+
+	out, ok := h.prepare(rec, req, "conv", in, true)
+	if !ok {
+		t.Fatalf("prepare refused the request: %d %s", rec.Code, rec.Body.String())
+	}
+	if string(out) != string(in) {
+		t.Fatalf("a failed summary rewrote the body: %s", out)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wrote status %d, want 200", rec.Code)
+	}
+}
+
 // A node compares itself with the hub's whole pool, so the log names the
 // account that will really serve it instead of the hub gateway.
 func TestPoolPicksTheNodeThatWillServe(t *testing.T) {
@@ -382,7 +484,7 @@ func TestPoolPicksTheNodeThatWillServe(t *testing.T) {
 		}, true
 	}
 
-	peer, moved := r.Target("s1", 100)
+	peer, moved := r.Target("s1", "s1", 100)
 	if peer != "hub" || moved {
 		t.Fatalf("Target = %q, %v; want the hub gateway", peer, moved)
 	}

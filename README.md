@@ -21,10 +21,10 @@ node-c ──TLS──▶ hub
 |---|---|
 | New session | placed on the node with the highest deadline pressure (see below) |
 | Same session later | stays on that node; only a cold point moves it |
-| Context collapses (>50%) | the client compacted, so the session may move |
+| Context collapses (>50%) | that conversation compacted, so the session may move |
 | A plan is spent (`429`) | the session may move to another account |
 | Burst rate limit (`rate_limit_error`) | passed through unchanged; waiting clears it |
-| A session moves | the receiving account gets a summary, not the original prefix |
+| A session moves | the receiving account gets a summary when one can be made; if the summarizer is low or fails, the original prefix is forwarded instead |
 
 Deadline pressure is `pace = (target − monthly used) / days until reset`. A node
 that must spend to reach `target` before its reset attracts traffic; one that is
@@ -40,9 +40,11 @@ answered 200` rather than naming the gateway that only forwarded it. An older
 hub returns its usual status for the pool query, and the node falls back to
 comparing the gateway alone.
 
-The summary that stands in for a moved session is cached per session (cut plus a
-prefix hash, LRU bounded by `compact.cache_size`), so later turns of a
-session that already moved reuse it instead of calling the summariser again.
+The summary that stands in for a moved conversation is cached per conversation
+(up to a few prefixes each, LRU bounded by `compact.cache_size`), so later turns
+reuse it instead of calling the summariser again. A subagent has its own
+conversation id even though it shares its parent's affinity id, so its short
+prompt neither replaces the parent's summary nor looks like a compaction.
 
 A node rejoins its hub on its own after a drop, with a backoff, and serves
 locally with its own key while the tunnel is down.

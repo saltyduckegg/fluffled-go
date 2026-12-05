@@ -16,17 +16,23 @@ import (
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
 type recordingFwd struct {
-	moved      bool
-	peer       string
-	failoverTo string
-	called     bool
-	failover   bool
-	header     string
-	userAgent  string
-	client     string
+	moved        bool
+	peer         string
+	failoverTo   string
+	called       bool
+	failover     bool
+	header       string
+	userAgent    string
+	client       string
+	affinity     string
+	conversation string
 }
 
-func (f *recordingFwd) Target(string, int) (string, bool) { return f.peer, f.moved }
+func (f *recordingFwd) Target(affinity, conversation string, tokens int) (string, bool) {
+	f.affinity = affinity
+	f.conversation = conversation
+	return f.peer, f.moved
+}
 func (f *recordingFwd) Failover(context.Context, string) string {
 	f.failover = true
 	return f.failoverTo
@@ -179,6 +185,55 @@ func TestMoveIsMarkedForTheHub(t *testing.T) {
 		if fwd.header != want {
 			t.Fatalf("moved=%v: header %q, want %q", moved, fwd.header, want)
 		}
+	}
+}
+
+func TestRouterSeesTheConversationNotTheAffinity(t *testing.T) {
+	cases := []struct {
+		name      string
+		sessionID string
+		wantConv  string
+	}{
+		{"true session id", "ses_child", "ses_child"},
+		{"fallback to affinity", "", "affinity-1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer up.Close()
+
+			fwd := &recordingFwd{}
+			e, err := New(&config.Config{
+				KeyID: "n",
+				Provider: config.Provider{
+					BaseURL:       up.URL,
+					SessionHeader: "X-Opencode-Session",
+					AuthHeader:    "Authorization",
+					AuthScheme:    "Bearer",
+				},
+				SessionSalt: testSalt,
+			}, "k")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.Fwd = fwd
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+			req.Header.Set("X-Opencode-Session", "affinity-1")
+			if c.sessionID != "" {
+				req.Header.Set("X-Opencode-Session-Id", c.sessionID)
+			}
+			e.ServeHTTP(httptest.NewRecorder(), req)
+
+			if fwd.affinity != "affinity-1" {
+				t.Fatalf("affinity = %q", fwd.affinity)
+			}
+			if fwd.conversation != c.wantConv {
+				t.Fatalf("conversation = %q, want %q", fwd.conversation, c.wantConv)
+			}
+		})
 	}
 }
 

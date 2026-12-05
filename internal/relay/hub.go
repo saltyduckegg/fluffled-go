@@ -290,21 +290,23 @@ func (h *Hub) forget(session string) {
 // A move off another account is summarized first; a session that already has a
 // summary keeps it on later turns, while any other arrival, such as a model
 // switched by hand, keeps its full prefix.
-func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session string, body []byte, moved bool) ([]byte, bool) {
+func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, conversation string, body []byte, moved bool) ([]byte, bool) {
 	if h.compactor == nil {
 		return body, true
 	}
-	next, err := h.compactor.Prepare(r.Context(), session, body, moved)
+	next, err := h.compactor.Prepare(r.Context(), conversation, body, moved)
 	switch {
 	case errors.Is(err, compact.ErrQuota):
-		log.Printf("hub: compaction skipped, token plan is low")
-		http.Error(w, "compaction skipped: summariser plan is low; refusing to forward the original", http.StatusTooManyRequests)
+		// A summary is an optimization, not a gate: when the plan is low, keep
+		// the user's request moving instead of turning it into a 429.
+		log.Printf("hub: compaction skipped, token plan is low; forwarding the original")
+		return body, true
 	case errors.Is(err, compact.ErrBadRequest):
 		log.Printf("hub: bad request body: %v", err)
 		http.Error(w, "malformed request body", http.StatusBadRequest)
 	case err != nil:
-		log.Printf("hub: compaction failed: %v", err)
-		http.Error(w, "compaction failed; refusing to forward the original", http.StatusBadGateway)
+		log.Printf("hub: compaction failed: %v; forwarding the original", err)
+		return body, true
 	default:
 		return next, true
 	}
@@ -385,6 +387,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 	r.Header.Del("Authorization")
 	r.Header.Del(legacyRelay)
+	conversation := edge.Conversation(r.Header, h.edge.SessionHeader())
+
 	// A request may arrive from an older node that still forwards the
 	// originating client's identity. Replace it before this hub routes to a
 	// peer; the peer will present its own identity at its final egress.
@@ -409,26 +413,26 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		return
 	}
 	if target == "" {
-		h.serveHere(w, r, session, body)
+		h.serveHere(w, r, session, conversation, body)
 		return
 	}
-	if h.servePeer(w, r, session, body, target) {
+	if h.servePeer(w, r, session, conversation, body, target) {
 		return
 	}
 
 	// The peer did not answer: forget it and fall back once.
 	h.forget(session)
 	if s, ok := h.statusOf(r.Context(), ""); ok && s.Headroom > h.spillBelow {
-		h.serveHere(w, r, session, body)
+		h.serveHere(w, r, session, conversation, body)
 		return
 	}
 	http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
 }
 
 // serveHere sends the request upstream with this hub's own key.
-func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session string, body []byte) {
+func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte) {
 	moved := edge.Moved(r.Header)
-	next, ok := h.prepare(w, r, session, body, moved)
+	next, ok := h.prepare(w, r, conversation, body, moved)
 	if !ok {
 		return
 	}
@@ -442,7 +446,7 @@ func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session string, 
 
 // servePeer hands the request to another node. A quota move is summarized so
 // the peer never receives the original prefix; a first placement is not.
-func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session string, body []byte, id string) bool {
+func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string) bool {
 	h.mu.Lock()
 	l := h.links[id]
 	h.mu.Unlock()
@@ -453,7 +457,7 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session string, 
 
 	// Only a quota move is summarized. A new session placed on a peer for the
 	// first time keeps its full prefix; no account has seen it yet.
-	next, ok := h.prepare(w, r, session, body, edge.Moved(r.Header))
+	next, ok := h.prepare(w, r, conversation, body, edge.Moved(r.Header))
 	if !ok {
 		return true
 	}

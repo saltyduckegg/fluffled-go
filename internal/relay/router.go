@@ -50,7 +50,12 @@ type NodeRouter struct {
 	affinity   map[string]string
 	home       map[string]string
 	lastTokens map[string]int
+	lastOrder  []string // conversations in the order lastTokens first saw them
 }
+
+// lastTokensCap bounds the per-conversation baseline map. Subagents add one
+// conversation each, so it would otherwise grow for the life of the tunnel.
+const lastTokensCap = 8192
 
 func NewNodeRouter(local string, peers []string, target float64, policy health.Policy, sess *tunnel.Session, localStatus func(context.Context) (health.Status, bool), peerStatus func(context.Context, string) (health.Status, bool)) *NodeRouter {
 	r := &NodeRouter{
@@ -218,26 +223,28 @@ func (r *NodeRouter) maybeMove(ctx context.Context, session, cur string) (peer, 
 	return peer, node, true
 }
 
-// Target is where a session should go now; "" means this node. moved is true
-// when an existing session is being moved off the account that served it, the
-// case where the prompt must be summarized first.
-func (r *NodeRouter) Target(session string, tokens int) (peer string, moved bool) {
+// Target is where a session should go now; "" means this node. affinity is the
+// account key that a session and its subagents share; conversation is the one
+// conversation whose context growth is tracked. moved is true when an existing
+// session is being moved off the account that served it, the case where the
+// prompt must be summarized first.
+func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer string, moved bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
 	r.mu.Lock()
-	cur, exists := r.affinity[session]
-	last := r.lastTokens[session]
+	cur, exists := r.affinity[affinity]
+	last := r.lastTokens[conversation]
 	r.mu.Unlock()
 
 	if !exists {
 		gateway, node := r.bestNode(ctx)
 		r.mu.Lock()
-		r.affinity[session] = gateway
-		r.home[session] = gateway
-		r.lastTokens[session] = tokens
+		r.affinity[affinity] = gateway
+		r.home[affinity] = gateway
+		r.noteTokensLocked(conversation, tokens)
 		r.mu.Unlock()
-		log.Printf("router: session %s starts on %s", short(session), place(gateway, node))
+		log.Printf("router: session %s starts on %s", short(affinity), place(gateway, node))
 		if gateway == r.Local {
 			return "", false
 		}
@@ -245,14 +252,15 @@ func (r *NodeRouter) Target(session string, tokens int) (peer string, moved bool
 	}
 
 	// A collapse in the context is a compaction: the cache is being rebuilt
-	// anyway, so this is the cheapest moment to move.
+	// anyway, so this is the cheapest moment to move. The comparison is per
+	// conversation: a subagent's short prompt is not a collapse of its parent.
 	if last > 0 && tokens*2 < last {
-		if peer, node, moved := r.maybeMove(ctx, session, cur); moved {
+		if peer, node, moved := r.maybeMove(ctx, affinity, cur); moved {
 			r.mu.Lock()
-			r.affinity[session] = peer
-			r.lastTokens[session] = tokens
+			r.affinity[affinity] = peer
+			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
-			log.Printf("router: session %s compacted, moves to %s", short(session), place(peer, node))
+			log.Printf("router: session %s compacted, moves to %s", short(affinity), place(peer, node))
 			if peer == r.Local {
 				return "", true
 			}
@@ -261,13 +269,27 @@ func (r *NodeRouter) Target(session string, tokens int) (peer string, moved bool
 	}
 
 	r.mu.Lock()
-	r.lastTokens[session] = tokens
+	r.noteTokensLocked(conversation, tokens)
 	r.mu.Unlock()
 
 	if cur == r.Local {
 		return "", false
 	}
 	return cur, false
+}
+
+// noteTokensLocked records a conversation's context size and evicts the oldest
+// baseline once the map is full. The caller holds r.mu.
+func (r *NodeRouter) noteTokensLocked(conversation string, tokens int) {
+	if _, ok := r.lastTokens[conversation]; !ok {
+		r.lastOrder = append(r.lastOrder, conversation)
+		if len(r.lastOrder) > lastTokensCap {
+			oldest := r.lastOrder[0]
+			r.lastOrder = r.lastOrder[1:]
+			delete(r.lastTokens, oldest)
+		}
+	}
+	r.lastTokens[conversation] = tokens
 }
 
 // Failover is called after a 429 that is not the burst limiter: the plan is
