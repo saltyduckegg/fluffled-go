@@ -47,6 +47,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("edge: %v", err)
 	}
+	e.StartClientIdentity(context.Background())
 
 	store := &status.Store{}
 	e.OnReport = store.AddReport

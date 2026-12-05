@@ -21,6 +21,16 @@
   "home_bonus": 0.05,
   "move_slope": 2.0,
   "move_cap": 0.85,
+  "client_identity": {
+    "mode": "auto",
+    "version": "",
+    "platform": "",
+    "build": "",
+    "metadata_path": "",
+    "lag": 2,
+    "fallback_version": "2.4.3",
+    "refresh_hours": 24
+  },
   "hub": {
     "addr": "hub.example.com:9443",
     "token": "SHARED_SECRET",

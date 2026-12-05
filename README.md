@@ -39,6 +39,32 @@ session that already moved reuse it instead of calling the summariser again.
 A node rejoins its hub on its own after a drop, with a backoff, and serves
 locally with its own key while the tunnel is down.
 
+## Client identity
+
+Upstreams must see the identity of the node that serves a request, never the
+identity of the client that originated it. On every egress the edge rewrites:
+
+```text
+User-Agent: opencode/<build>/<version>/<client>
+X-Opencode-Client: <client>
+```
+
+Session, project and affinity headers are left untouched. The version comes
+from the first usable source:
+
+1. `client_identity.version`, or a JSON file named by `metadata_path`
+2. read-only installation metadata (OpenCode Desktop's version file, npm/Bun
+   package manifests, or a sidecar next to the binary)
+3. a stable GitHub release selected `lag` versions behind latest
+4. `client_identity.fallback_version`
+
+Nothing executes `opencode` or a package manager. The GitHub lookup runs in the
+background and is cached for `refresh_hours`; while it is unavailable the node
+uses the fixed fallback. The real client User-Agent has no platform segment, so
+platform is kept as local metadata and is not appended to the wire value.
+`client_identity.mode` is `auto` by default; `fixed` uses the configured version
+and `off` is a diagnostic copy-through mode.
+
 ## Layout
 
 ```
@@ -47,6 +73,7 @@ cmd/keytool/      seals a credential file with a passphrase
 cmd/probe/        M0 traffic probe, kept for diagnosing the upstream
 cmd/sim/          routing simulation
 internal/edge/    OpenAI-compatible entry, key injection, session rewrite, 429 split
+internal/clientidentity/ node-local OpenCode identity and upstream header rewrite
 internal/meter/   allowance parsing and the three windows
 internal/usage/   /v1/usage client
 internal/tunnel/  yamux link, HTTP over streams
