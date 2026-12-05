@@ -308,6 +308,35 @@ the five-hour window is about 66k tokens below 512k of context, and about half
 that above it. A 260k-token session therefore costs roughly 4% of the window per
 compaction.
 
+## Third node (node-c)
+
+An intranet Ubuntu 20.04 host with no public address, reached through a reverse
+SSH tunnel that lands on the hub's loopback:
+
+```sh
+# on node-c, keep it up with systemd or autossh
+ssh -N -R 127.0.0.1:22022:127.0.0.1:22 zhangyz@101.200.36.237
+```
+
+The hub's key `~/.ssh/id_intranet` is authorised there with `from="127.0.0.1"`,
+so it only works through that tunnel. From the hub: `ssh -p 22022 trinity@127.0.0.1`.
+
+- binary: `/home/trinity/trinity/noded-linux-amd64`
+- config: `/home/trinity/trinity/config.json` (`"id": "node-c"`)
+- key: `/home/trinity/trinity/key.txt`, mode 600, owned by `trinity`
+- service: user unit `trinity-node.service`; linger is on, so it survives logout
+- listen: `127.0.0.1:18787` — 8787 is taken by RStudio Server on that host
+- the OpenCode client there points at `http://127.0.0.1:18787/v1`
+
+The hub only needs a peer entry:
+
+```json
+{ "id": "node-c", "token": "<random>" }
+```
+
+Verified: `hub: node "node-c" connected`, `/status` ok, and a request through it
+was served locally with its own key (`forwarded=false`).
+
 ## Local proxy
 
 The HTTP clients here honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` and
