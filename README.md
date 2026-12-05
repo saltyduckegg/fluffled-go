@@ -91,3 +91,10 @@ rather than by a synthetic header. The only internal header left is
 `X-Fluffle-Moved`, which marks a quota move; the old `X-Trinity-Moved` is still
 read and written while older nodes are connected. Remove the legacy names once
 every node runs this build.
+
+The `provider` block is a clean break from the old top-level `upstream` and
+`path_prefix`. Update the binary and every config together: an old binary
+ignores `provider` and still uses its built-in upstream, while a new binary
+rejects a config without `provider`. Every node and the hub also need the same
+`session_header`, because it is the affinity key the hub reads and the node
+rewrites.

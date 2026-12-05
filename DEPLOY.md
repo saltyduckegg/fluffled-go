@@ -157,7 +157,32 @@ or every spilled session loses its prompt cache.
 `provider` replaces the old top-level `upstream` and `path_prefix`. A config
 without it fails at startup with a message pointing at `config.example.json`;
 copy that block and fill in the upstream's address, session header, usage
-endpoint and usage key.
+endpoint and usage key. `base_url` is scheme and host only: put any API path in
+`path_prefix`, and any path on the quota endpoint in `usage_url`.
+
+Every node and the hub must use the same `session_header`. It is the key the
+hub uses for affinity and the node uses to derive a relayed session id, so a
+mismatch silently loses both. The provider block is a coordinated deploy: update
+the binary and the config together. An old binary ignores `provider` and would
+still use its built-in upstream, so do not put a new upstream credential in the
+config until the new binary is in place.
+
+`auth_scheme` defaults to `Bearer` when it is omitted. Set it to `""` when the
+upstream expects the raw key, for example `"auth_header": "X-API-Key",
+"auth_scheme": ""`. `extra_headers` is sent on inference and usage requests; it
+may not replace the configured auth or session header or any hop-by-hop header.
+
+The usage endpoint, when configured, must return the three windows the router
+uses:
+
+```json
+{"usage":{"rolling":{"percent":0},"weekly":{"percent":4},"monthly":{"percent":56}}}
+```
+
+`usage_key` names the allowance object in inference responses, not the window
+names in this response. Set `usage_url` and `usage_key` to `""` (or omit them)
+for an upstream with no quota endpoint or no per-request allowance object. The
+node then serves traffic locally without quota-based placement.
 
 ```sh
 # Linux

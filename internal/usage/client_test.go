@@ -24,7 +24,7 @@ func TestFetchParsesUsage(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL, "test-key", "/v1/usage", "Authorization", "Bearer")
+	c := New(srv.URL+"/v1/usage", "Authorization", "Bearer test-key", nil)
 	snap, err := c.Fetch(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +47,28 @@ func TestFetchReportsStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := New(srv.URL, "bad", "/v1/usage", "Authorization", "Bearer").Fetch(context.Background()); err == nil {
+	if _, err := New(srv.URL+"/v1/usage", "Authorization", "Bearer bad", nil).Fetch(context.Background()); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+func TestFetchUsesConfiguredAuthAndExtras(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-API-Key"); got != "raw-key" {
+			t.Errorf("auth = %q", got)
+		}
+		if got := r.Header.Get("X-Extra"); got != "tenant" {
+			t.Errorf("extra header = %q", got)
+		}
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Errorf("unexpected authorization header %q", got)
+		}
+		_, _ = w.Write([]byte(`{"usage":{}}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL+"/v1/usage", "X-API-Key", "raw-key", map[string]string{"X-Extra": "tenant"})
+	if _, err := c.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }

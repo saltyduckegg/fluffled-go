@@ -51,9 +51,15 @@ func main() {
 	store := &status.Store{}
 	e.OnReport = store.AddReport
 	statusHandler := status.Handler(cfg.KeyID, store)
-	uc := usage.New(cfg.Provider.BaseURL, key, cfg.Provider.UsageEndpoint(), cfg.Provider.AuthHeader, cfg.Provider.AuthScheme)
+	var uc *usage.Client
+	if endpoint := cfg.Provider.UsageEndpoint(); endpoint != "" {
+		uc = usage.New(endpoint, cfg.Provider.AuthHeader, cfg.Provider.AuthValue(key), cfg.Provider.ExtraHeaders)
+	}
 
 	localStatus := func(ctx context.Context) (health.Status, bool) {
+		if uc == nil {
+			return health.Status{}, false
+		}
 		snap, ok := store.Get()
 		if !ok || time.Since(snap.FetchedAt) > statusTTL {
 			ctx, cancel := context.WithTimeout(ctx, 20*time.Second)

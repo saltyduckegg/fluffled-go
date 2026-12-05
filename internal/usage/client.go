@@ -14,25 +14,21 @@ import (
 
 // Client reads a key's live allowance from the configured usage endpoint.
 type Client struct {
-	URL        string
-	Key        string
-	AuthHeader string
-	AuthScheme string
-	HTTP       *http.Client
+	URL          string
+	AuthHeader   string
+	AuthValue    string
+	ExtraHeaders map[string]string
+	HTTP         *http.Client
 }
 
-// New builds a client for usageURL, resolved against base when it is a path.
-func New(base, key, usageURL, authHeader, authScheme string) *Client {
-	u := usageURL
-	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-		u = strings.TrimRight(base, "/") + "/" + strings.TrimLeft(u, "/")
-	}
+// New builds a client for an already-resolved usage endpoint.
+func New(endpoint, authHeader, authValue string, extraHeaders map[string]string) *Client {
 	return &Client{
-		URL:        u,
-		Key:        key,
-		AuthHeader: authHeader,
-		AuthScheme: authScheme,
-		HTTP:       &http.Client{Timeout: 15 * time.Second},
+		URL:          endpoint,
+		AuthHeader:   authHeader,
+		AuthValue:    authValue,
+		ExtraHeaders: extraHeaders,
+		HTTP:         &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
@@ -51,11 +47,10 @@ func (c *Client) Fetch(ctx context.Context) (meter.Snapshot, error) {
 		return meter.Snapshot{}, err
 	}
 	if c.AuthHeader != "" {
-		value := c.Key
-		if c.AuthScheme != "" {
-			value = c.AuthScheme + " " + c.Key
-		}
-		req.Header.Set(c.AuthHeader, value)
+		req.Header.Set(c.AuthHeader, c.AuthValue)
+	}
+	for k, v := range c.ExtraHeaders {
+		req.Header.Set(k, v)
 	}
 
 	resp, err := c.HTTP.Do(req)

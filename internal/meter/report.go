@@ -49,7 +49,11 @@ func ParseReport(tail []byte, usageKey string) (Report, bool) {
 		return Report{}, false
 	}
 	s := string(tail)
-	i := strings.LastIndex(s, `"`+usageKey+`":`)
+	quoted, err := json.Marshal(usageKey)
+	if err != nil {
+		return Report{}, false
+	}
+	i := strings.LastIndex(s, string(quoted)+":")
 	if i < 0 {
 		return Report{}, false
 	}

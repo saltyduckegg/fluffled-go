@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,9 +38,21 @@ func TestMoveTuningIsKept(t *testing.T) {
 	}
 }
 
+func testProvider() Provider {
+	return Provider{
+		BaseURL:       "https://upstream.example.com",
+		SessionHeader: "X-Session-Id",
+		UsageURL:      "/v1/usage",
+		UsageKey:      "provider",
+		AuthHeader:    "Authorization",
+		AuthScheme:    "Bearer",
+	}
+}
+
 func TestProviderDefaultsAndEndpoint(t *testing.T) {
 	p := Provider{
 		BaseURL:       "https://upstream.example.com/",
+		PathPrefix:    "/v1/",
 		SessionHeader: "X-Session-Id",
 		UsageURL:      "/v1/usage",
 		UsageKey:      "provider",
@@ -51,6 +64,9 @@ func TestProviderDefaultsAndEndpoint(t *testing.T) {
 	}
 	if p.AuthHeader != "Authorization" || p.AuthScheme != "Bearer" {
 		t.Fatalf("auth = %q/%q", p.AuthHeader, p.AuthScheme)
+	}
+	if p.BaseURL != "https://upstream.example.com" || p.PathPrefix != "/v1" {
+		t.Fatalf("base/prefix = %q/%q", p.BaseURL, p.PathPrefix)
 	}
 	if got := p.UsageEndpoint(); got != "https://upstream.example.com/v1/usage" {
 		t.Fatalf("endpoint = %q", got)
@@ -68,12 +84,49 @@ func TestProviderValidation(t *testing.T) {
 		name string
 		p    Provider
 	}{
-		{"no base", Provider{SessionHeader: "X-Session-Id", UsageURL: "/u", UsageKey: "k"}},
-		{"bad base", Provider{BaseURL: "upstream.example.com", SessionHeader: "X-Session-Id", UsageURL: "/u", UsageKey: "k"}},
-		{"no session header", Provider{BaseURL: "https://x", UsageURL: "/u", UsageKey: "k"}},
-		{"no usage url", Provider{BaseURL: "https://x", SessionHeader: "X-Session-Id", UsageKey: "k"}},
-		{"no usage key", Provider{BaseURL: "https://x", SessionHeader: "X-Session-Id", UsageURL: "/u"}},
-		{"bad prefix", Provider{BaseURL: "https://x", PathPrefix: "v1", SessionHeader: "X-Session-Id", UsageURL: "/u", UsageKey: "k"}},
+		{"no base", func() Provider { p := testProvider(); p.BaseURL = ""; return p }()},
+		{"bad base", func() Provider { p := testProvider(); p.BaseURL = "upstream.example.com"; return p }()},
+		{"base with path", func() Provider { p := testProvider(); p.BaseURL = "https://x/api"; return p }()},
+		{"base with query", func() Provider { p := testProvider(); p.BaseURL = "https://x?tenant=1"; return p }()},
+		{"base with fragment", func() Provider { p := testProvider(); p.BaseURL = "https://x#frag"; return p }()},
+		{"no session header", func() Provider { p := testProvider(); p.SessionHeader = ""; return p }()},
+		{"bad session header", func() Provider { p := testProvider(); p.SessionHeader = "X Session"; return p }()},
+		{"reserved session header", func() Provider { p := testProvider(); p.SessionHeader = "Host"; return p }()},
+		{"bad auth header", func() Provider { p := testProvider(); p.AuthHeader = "X API Key"; return p }()},
+		{"auth session collision", func() Provider { p := testProvider(); p.AuthHeader = "x-session-id"; return p }()},
+		{"relative usage url", func() Provider { p := testProvider(); p.UsageURL = "v1/usage"; return p }()},
+		{"bad usage scheme", func() Provider { p := testProvider(); p.UsageURL = "ftp://meter.example.com/usage"; return p }()},
+		{"protocol-relative usage url", func() Provider { p := testProvider(); p.UsageURL = "//meter.example.com/usage"; return p }()},
+		{"usage url fragment", func() Provider { p := testProvider(); p.UsageURL = "/v1/usage#frag"; return p }()},
+		{"bad prefix", func() Provider { p := testProvider(); p.PathPrefix = "v1"; return p }()},
+		{"prefix with query", func() Provider { p := testProvider(); p.PathPrefix = "/v1?x=1"; return p }()},
+		{"bad extra name", func() Provider { p := testProvider(); p.ExtraHeaders = map[string]string{"X Bad": "1"}; return p }()},
+		{"bad extra value", func() Provider { p := testProvider(); p.ExtraHeaders = map[string]string{"X-Test": "a\r\nb"}; return p }()},
+		{"reserved extra", func() Provider {
+			p := testProvider()
+			p.ExtraHeaders = map[string]string{"Transfer-Encoding": "chunked"}
+			return p
+		}()},
+		{"internal extra", func() Provider {
+			p := testProvider()
+			p.ExtraHeaders = map[string]string{"X-Fluffle-Moved": "1"}
+			return p
+		}()},
+		{"extra auth collision", func() Provider {
+			p := testProvider()
+			p.ExtraHeaders = map[string]string{"authorization": "x"}
+			return p
+		}()},
+		{"extra session collision", func() Provider {
+			p := testProvider()
+			p.ExtraHeaders = map[string]string{"x-session-id": "x"}
+			return p
+		}()},
+		{"duplicate extra", func() Provider {
+			p := testProvider()
+			p.ExtraHeaders = map[string]string{"X-Test": "1", "x-test": "2"}
+			return p
+		}()},
 	}
 	for _, c := range cases {
 		if err := c.p.validate(); err == nil {
@@ -82,10 +135,92 @@ func TestProviderValidation(t *testing.T) {
 	}
 }
 
+func TestProviderValidationAcceptsDefaults(t *testing.T) {
+	p := testProvider()
+	p.AuthScheme = "Bearer"
+	if err := p.validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	p.ExtraHeaders = map[string]string{"X-Api-Version": "2026-01-01"}
+	if err := p.validate(); err != nil {
+		t.Fatalf("validate extras: %v", err)
+	}
+
+	p = testProvider()
+	p.UsageURL = ""
+	p.UsageKey = ""
+	if err := p.validate(); err != nil {
+		t.Fatalf("validate without usage: %v", err)
+	}
+	if got := p.UsageEndpoint(); got != "" {
+		t.Fatalf("endpoint = %q, want empty", got)
+	}
+}
+
 func TestUsageEndpointAbsolute(t *testing.T) {
-	p := Provider{BaseURL: "https://x", UsageURL: "https://meter.example.com/v1/usage"}
-	if got := p.UsageEndpoint(); got != "https://meter.example.com/v1/usage" {
+	p := Provider{BaseURL: "https://x", UsageURL: "HTTPS://meter.example.com/v1/usage"}
+	if got := p.UsageEndpoint(); got != "HTTPS://meter.example.com/v1/usage" {
 		t.Fatalf("endpoint = %q", got)
+	}
+}
+
+func TestLoadProviderRawAuthScheme(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider string
+		want     string
+		value    string
+	}{
+		{
+			name:     "omitted uses bearer",
+			provider: `{"base_url":"https://upstream.example.com","session_header":"X-Session-Id","usage_url":"/v1/usage","usage_key":"provider"}`,
+			want:     "Bearer",
+			value:    "Bearer key",
+		},
+		{
+			name:     "explicit empty is raw",
+			provider: `{"base_url":"https://upstream.example.com","session_header":"X-Session-Id","usage_url":"/v1/usage","usage_key":"provider","auth_header":"X-API-Key","auth_scheme":""}`,
+			want:     "",
+			value:    "key",
+		},
+		{
+			name:     "explicit scheme is kept",
+			provider: `{"base_url":"https://upstream.example.com","session_header":"X-Session-Id","usage_url":"/v1/usage","usage_key":"provider","auth_scheme":"Token"}`,
+			want:     "Token",
+			value:    "Token key",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			keyFile := filepath.Join(dir, "key.txt")
+			if err := os.WriteFile(keyFile, []byte("key\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfgPath := filepath.Join(dir, "config.json")
+			body := fmt.Sprintf(`{
+				"id": "n",
+				"role": "node",
+				"listen": "127.0.0.1:0",
+				"provider": %s,
+				"key_file": %q,
+				"key_id": "n",
+				"session_salt": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+			}`, tc.provider, keyFile)
+			if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c, err := Load(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Provider.AuthScheme != tc.want {
+				t.Fatalf("auth scheme = %q, want %q", c.Provider.AuthScheme, tc.want)
+			}
+			if got := c.Provider.AuthValue("key"); got != tc.value {
+				t.Fatalf("auth value = %q, want %q", got, tc.value)
+			}
+		})
 	}
 }
 

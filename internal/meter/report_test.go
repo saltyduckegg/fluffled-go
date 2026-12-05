@@ -40,6 +40,25 @@ func TestParseReportIgnoresOtherChunks(t *testing.T) {
 	}
 }
 
+func TestParseReportEscapesConfiguredKey(t *testing.T) {
+	key := "provider\"name\\path"
+	body := `{"usage":{` + `"provider\"name\\path"` + `:{"allowance":1.25,"tokens":{"input":2}}}}`
+	r, ok := ParseReport([]byte(body), key)
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	if r.Allowance != 1.25 || r.Input != 2 {
+		t.Fatalf("report = %+v", r)
+	}
+}
+
+func TestParseReportMissingConfiguredKey(t *testing.T) {
+	body := `{"usage":{"provider":{"allowance":1}}}`
+	if _, ok := ParseReport([]byte(body), "missing"); ok {
+		t.Fatal("parsed a different usage key")
+	}
+}
+
 func TestParseReportNonStreaming(t *testing.T) {
 	body := `{"id":"x","usage":{"provider":{"billing_source":"plan","list_cost":0.1,"allowance":0.06,"tokens":{"input":10,"output":5}}}}`
 	r, ok := ParseReport([]byte(body), "provider")
