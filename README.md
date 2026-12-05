@@ -1,10 +1,12 @@
 # Trinitydeepseek1017
 
-A three-node router for OpenCode Go. Every request leaves from the machine that
-owns the key it uses, so no account sees traffic from another account's IP.
+A router for OpenCode Go that lets several accounts on several machines share
+traffic without any key leaving the machine that owns it. Each request is served
+by a node using its own credential, so an account never sees another account's
+egress address.
 
 ```
-laptop ──TLS──▶ hub (cloud) ──▶ opencode.ai
+laptop ──TLS──▶ hub (public) ──▶ opencode.ai
 node-c ──TLS──▶ hub
 ```
 
@@ -12,44 +14,48 @@ node-c ──TLS──▶ hub
 
 | Moment | What happens |
 |---|---|
-| Normal | the local node sends with its own key |
-| The local key answers `429` | one random peer is consulted; the session may move |
-| A session has moved | it stays there; only that node can move it again |
-| Every so often | a node asks one random peer, at most once every five hours |
-| No peer can take it | `429`, passed straight through |
+| New session | placed on the node with the highest deadline pressure (see below) |
+| Same session later | stays on that node; only a cold point moves it |
+| Context collapses (>50%) | the client compacted, so the session may move |
+| A plan is spent (`429`) | the session may move to another account |
+| Burst rate limit (`rate_limit_error`) | passed through unchanged; waiting clears it |
+| A session moves | the receiving account gets a summary, not the original prefix |
 
-A status is reused for 20 minutes before it is asked for again. Moving is
-probabilistic: the comparison between the two nodes is weighted by how little
-this node has left, with a bonus for staying put and a smaller one for home, so
-a recovered host does not pull work back.
+Deadline pressure is `pace = (target − monthly used) / days until reset`. A node
+that must spend to reach `target` before its reset attracts traffic; one that is
+already there does not. The hub applies the same score to itself and to every
+node connected to it, so a request arriving from a node is placed globally, not
+just locally.
 
-A relayed request is never relayed again. Two nodes hitting their limits at the
-same moment cannot bounce a request back and forth.
+The summary that stands in for a moved session is cached per session (cut plus a
+prefix hash, LRU bounded by `compact.cache_size`), so later turns of a
+session that already moved reuse it instead of calling the summariser again.
 
-## What it does not do
-
-- It does not retry `429`, cool nodes down, or reorder traffic by request rate.
-  The client retries.
-- It does not run a registry or score nodes. Three fixed peers in priority order
-  is the whole routing table.
-- It never sends a key anywhere. Each node reads its own from disk.
+A node rejoins its hub on its own after a drop, with a backoff, and serves
+locally with its own key while the tunnel is down.
 
 ## Layout
 
 ```
-cmd/noded/        the daemon; --config selects hub or node by its role
+cmd/noded/        the daemon; the config's role selects hub or node
+cmd/keytool/      seals a credential file with a passphrase
 cmd/probe/        M0 traffic probe, kept for diagnosing the upstream
-internal/edge/    OpenAI-compatible entry, key injection, session rewrite
+cmd/sim/          routing simulation
+internal/edge/    OpenAI-compatible entry, key injection, session rewrite, 429 split
 internal/meter/   allowance parsing and the three windows
 internal/usage/   /v1/usage client
 internal/tunnel/  yamux link, HTTP over streams
-internal/relay/   hub routing and the node-side spiller
+internal/relay/   hub routing, node-side placement, affinity
+internal/health/  pace, usability, the move policy
+internal/compact/ MiniMax summariser and its cache
+internal/secret/  AES-GCM credential files
 internal/tlsutil/ self-signed certificate and fingerprint pinning
 ```
 
 ## Run
 
-See [DEPLOY.md](DEPLOY.md). In short:
+See [DEPLOY.md](DEPLOY.md) for the topology and the deployed builds, and
+[CLIENT.md](CLIENT.md) for pointing an OpenCode client at a node.
 
 ```sh
 go build -o bin/noded ./cmd/noded
@@ -60,5 +66,6 @@ curl http://127.0.0.1:8787/status
 ## Test
 
 ```sh
+go vet ./...
 go test ./...
 ```
