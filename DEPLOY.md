@@ -157,8 +157,11 @@ or every spilled session loses its prompt cache.
 `provider` replaces the old top-level `upstream` and `path_prefix`. A config
 without it fails at startup with a message pointing at `config.example.json`;
 copy that block and fill in the upstream's address, session header, usage
-endpoint and usage key. `base_url` is scheme and host only: put any API path in
-`path_prefix`, and any path on the quota endpoint in `usage_url`.
+endpoint and usage key. `base_url` is scheme and host only. `path_prefix` is
+prepended to the path the client sends: a client whose base URL ends in `/v1`
+already sends `/v1/...`, so leave `path_prefix` empty for a standard
+OpenAI-compatible upstream and use it only for an extra vendor path. Any path on
+the quota endpoint goes in `usage_url`.
 
 Every node and the hub must use the same `session_header`. It is the key the
 hub uses for affinity and the node uses to derive a relayed session id, so a
@@ -204,7 +207,7 @@ Keep it out of version control.
   "provider": {
     "name": "upstream",
     "base_url": "https://upstream.example.com",
-    "path_prefix": "/v1",
+    "path_prefix": "",
     "session_header": "X-Session-Id",
     "usage_url": "/v1/usage",
     "usage_key": "provider",
@@ -243,7 +246,7 @@ Copy that value into each node's `hub.fingerprint`.
   "provider": {
     "name": "upstream",
     "base_url": "https://upstream.example.com",
-    "path_prefix": "/v1",
+    "path_prefix": "",
     "session_header": "X-Session-Id",
     "usage_url": "/v1/usage",
     "usage_key": "provider",

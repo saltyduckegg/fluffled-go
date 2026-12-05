@@ -5,7 +5,7 @@
   "provider": {
     "name": "upstream",
     "base_url": "https://upstream.example.com",
-    "path_prefix": "/v1",
+    "path_prefix": "",
     "session_header": "X-Session-Id",
     "usage_url": "/v1/usage",
     "usage_key": "provider",
