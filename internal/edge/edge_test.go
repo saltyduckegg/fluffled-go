@@ -140,6 +140,42 @@ func TestServedByHeaderIsSetAndTheMarkerIsStripped(t *testing.T) {
 	}
 }
 
+// A client cannot forge the routing markers: they are stripped before the
+// request is forwarded upstream.
+func TestForgedInternalHeadersAreStripped(t *testing.T) {
+	var got http.Header
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		ID:    "node-c",
+		KeyID: "node-c",
+		Provider: config.Provider{
+			BaseURL:       up.URL,
+			SessionHeader: "X-Opencode-Session",
+		},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	for _, h := range []string{HeaderOwner, HeaderEpoch, HeaderHome, HeaderHop, HeaderFrom, HeaderServedBy} {
+		req.Header.Set(h, "forged")
+	}
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	for _, h := range []string{HeaderOwner, HeaderEpoch, HeaderHome, HeaderHop, HeaderFrom, HeaderServedBy} {
+		if v := got.Get(h); v != "" {
+			t.Fatalf("upstream saw forged %s = %q", h, v)
+		}
+	}
+}
+
 func TestShortTermLimitClassification(t *testing.T) {
 	cases := []struct {
 		name string

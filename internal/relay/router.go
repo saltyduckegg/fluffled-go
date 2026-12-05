@@ -3,6 +3,10 @@ package relay
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"log"
 	"math/rand/v2"
 	"net/http"
@@ -14,213 +18,365 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
-// PoolNode is one account a hub can place a request on.
-type PoolNode struct {
-	ID     string
-	Status health.Status
+// HubLink is one configured hub this node may spill to. It is the unit the
+// router chooses an owner from and forwards through.
+type HubLink struct {
+	ID          string
+	Addr        string
+	Token       string
+	Fingerprint string
+
+	Session   *tunnel.Session
+	Transport http.RoundTripper
+	Healthy   bool
+	Draining  bool
+	LastOK    time.Time
+}
+
+// sessionRecord is a node's authoritative owner record for one affinity id.
+type sessionRecord struct {
+	OwnerHub   string // current owner hub id; "" means local
+	ServingKey string // node/hub id from the last response's Served-By
+	HomeHub    string // owner the session started on, or the previous owner
+	Boot       string // this node process's random boot id
+	Epoch      uint64 // owner changes
+	LastSeen   time.Time
 }
 
 // NodeRouter decides where a session runs.
 //
-// A new session goes to the node with the highest deadline pressure. During the
-// session the router only reconsiders when the context collapses (a compaction,
-// which rebuilds the prompt cache anyway) or when the node refuses a request.
+// A new session picks a reachable, non-draining hub uniformly at random; the
+// owner hub places it by pace. Later turns stick to the owner until its link is
+// down, unhealthy or draining, at which point the session fails over to another
+// hub and the epoch advances. The old hub never reclaims an existing session.
 type NodeRouter struct {
-	Local     string
-	Peers     []string
-	TargetPct float64
-	Policy    health.Policy
-	Cache     *health.Cache
-	// LocalStatus reads this node's own allowance.
-	LocalStatus func(ctx context.Context) (health.Status, bool)
-	// PeerStatus reads one legacy peer's allowance. It is the fallback when
-	// PoolStatus is nil or the hub does not answer with its pool.
-	PeerStatus func(ctx context.Context, id string) (health.Status, bool)
-	// PoolStatus reads every account the hub can place on. A hub that serves
-	// several nodes exposes the whole pool, so the comparison here is between
-	// this node and the accounts that may really serve the request, not just
-	// the hub's own key.
-	PoolStatus func(ctx context.Context) ([]PoolNode, bool)
-	// Rnd is the dice, injectable for tests.
+	Local         string
+	TargetPct     float64
+	Policy        health.Policy
+	Cache         *health.Cache
+	LocalStatus   func(ctx context.Context) (health.Status, bool)
+	Links         []*HubLink
+	SessionHeader string
+	// Rnd is uniform in [0,1), injectable for tests.
 	Rnd func() float64
 
-	tr http.RoundTripper
-
 	mu         sync.Mutex
-	affinity   map[string]string
-	home       map[string]string
+	sessions   map[string]*sessionRecord
+	sessionOps []string
 	lastTokens map[string]int
 	lastOrder  []string // conversations in the order lastTokens first saw them
+	boot       string
 }
 
 // lastTokensCap bounds the per-conversation baseline map. Subagents add one
 // conversation each, so it would otherwise grow for the life of the tunnel.
 const lastTokensCap = 8192
 
-func NewNodeRouter(local string, peers []string, target float64, policy health.Policy, sess *tunnel.Session, localStatus func(context.Context) (health.Status, bool), peerStatus func(context.Context, string) (health.Status, bool)) *NodeRouter {
-	r := &NodeRouter{
+func NewNodeRouter(local string, links []*HubLink, target float64, policy health.Policy, localStatus func(context.Context) (health.Status, bool)) *NodeRouter {
+	return &NodeRouter{
 		Local:       local,
-		Peers:       peers,
 		TargetPct:   target,
 		Policy:      policy,
 		Cache:       health.NewCache(20 * time.Minute),
 		LocalStatus: localStatus,
-		PeerStatus:  peerStatus,
-		affinity:    map[string]string{},
-		home:        map[string]string{},
+		Links:       links,
+		Rnd:         rand.Float64,
+		sessions:    map[string]*sessionRecord{},
 		lastTokens:  map[string]int{},
+		boot:        newBoot(),
 	}
-	if sess != nil {
-		r.tr = sess.Transport()
-	}
-	return r
 }
 
+func newBoot() string {
+	var b [4]byte
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%08x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// link returns one configured hub link by id.
+func (r *NodeRouter) link(id string) *HubLink {
+	for _, l := range r.Links {
+		if l.ID == id {
+			return l
+		}
+	}
+	return nil
+}
+
+// SetLink records a freshly dialed session for a hub.
+func (r *NodeRouter) SetLink(id string, sess *tunnel.Session, healthy bool) {
+	l := r.link(id)
+	if l == nil {
+		return
+	}
+	r.mu.Lock()
+	l.Session = sess
+	if sess != nil {
+		l.Transport = sess.Transport()
+	} else {
+		l.Transport = nil
+	}
+	l.Healthy = healthy
+	if healthy {
+		l.LastOK = time.Now()
+	}
+	r.mu.Unlock()
+}
+
+// SetLinkHealthy marks a link up or down.
+func (r *NodeRouter) SetLinkHealthy(id string, healthy bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if l := r.link(id); l != nil {
+		l.Healthy = healthy
+		if healthy {
+			l.LastOK = time.Now()
+		}
+	}
+}
+
+// SetDraining marks a hub as draining so new sessions skip it.
+func (r *NodeRouter) SetDraining(id string, draining bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if l := r.link(id); l != nil {
+		l.Draining = draining
+	}
+}
+
+// linkHealthy reports whether a hub link is up. Drain only steers new owner
+// choices: an existing session keeps being served while its hub drains.
+func (r *NodeRouter) linkHealthy(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l := r.link(id)
+	return l != nil && l.Healthy
+}
+
+// transportOf returns a link's transport under the router lock.
+func (r *NodeRouter) transportOf(id string) http.RoundTripper {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l := r.link(id)
+	if l == nil {
+		return nil
+	}
+	return l.Transport
+}
+
+// ProbeDraining reads a hub's drain flag over its link. It lets a node exclude
+// a hub from new owner choices before the first 503.
+func (r *NodeRouter) ProbeDraining(ctx context.Context, id string) (bool, bool) {
+	tr := r.transportOf(id)
+	if tr == nil {
+		return false, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+id+"/status", nil)
+	if err != nil {
+		return false, false
+	}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		return false, false
+	}
+	defer resp.Body.Close()
+	var v struct {
+		OK       bool `json:"ok"`
+		Draining bool `json:"draining"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil || !v.OK {
+		return false, false
+	}
+	return v.Draining, true
+}
+
+// availableLinks returns the hubs a new session may pick.
+func (r *NodeRouter) availableLinks() []*HubLink {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*HubLink
+	for _, l := range r.Links {
+		if l.Healthy && !l.Draining && l.Transport != nil {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func (r *NodeRouter) pick(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	v := r.Rnd()
+	if v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return n - 1
+	}
+	i := int(v * float64(n))
+	if i >= n {
+		i = n - 1
+	}
+	return i
+}
+
+// sessionKey names the affinity record from the edge's values.
+func (r *NodeRouter) sessionKey(affinity, conversation string) string {
+	if affinity != "" {
+		return affinity
+	}
+	return conversation
+}
+
+// requestKey names the affinity record from an HTTP request.
+func (r *NodeRouter) requestKey(req *http.Request) string {
+	return r.sessionKey(req.Header.Get(r.SessionHeader), edge.Conversation(req.Header, r.SessionHeader))
+}
+
+// store creates or updates a record and keeps the table bounded.
+func (r *NodeRouter) store(key string, rec *sessionRecord) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.sessions[key]; !ok {
+		r.sessionOps = append(r.sessionOps, key)
+		if len(r.sessionOps) > affinityCap {
+			oldest := r.sessionOps[0]
+			r.sessionOps = r.sessionOps[1:]
+			delete(r.sessions, oldest)
+		}
+	}
+	r.sessions[key] = rec
+}
+
+func (r *NodeRouter) record(key string) *sessionRecord {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sessions[key]
+}
+
+// update applies fn to a record under the router lock.
+func (r *NodeRouter) update(key string, fn func(*sessionRecord)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rec := r.sessions[key]; rec != nil {
+		fn(rec)
+	}
+}
+
+// statusOf reads this node's own allowance or a hub's over its link.
 func (r *NodeRouter) statusOf(ctx context.Context, id string) (health.Status, bool) {
 	now := time.Now()
 	if s, ok := r.Cache.Get(id, now); ok {
 		return s, true
 	}
-	var s health.Status
-	var ok bool
 	if id == r.Local {
-		s, ok = r.LocalStatus(ctx)
-	} else {
-		s, ok = r.PeerStatus(ctx, id)
+		s, ok := r.LocalStatus(ctx)
+		if !ok {
+			return health.Status{}, false
+		}
+		s.At = now
+		r.Cache.Put(id, s)
+		return s, true
 	}
-	if !ok {
+	tr := r.transportOf(id)
+	if tr == nil {
 		return health.Status{}, false
 	}
-	s.At = now
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+id+"/status", nil)
+	if err != nil {
+		return health.Status{}, false
+	}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		log.Printf("router: status %s: %v", id, err)
+		return health.Status{}, false
+	}
+	defer resp.Body.Close()
+	var v struct {
+		OK       bool    `json:"ok"`
+		Headroom float64 `json:"headroom"`
+		Windows  struct {
+			Monthly struct {
+				Percent  int       `json:"percent"`
+				ResetsAt time.Time `json:"resetsAt"`
+			} `json:"monthly"`
+		} `json:"windows"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil || !v.OK {
+		return health.Status{}, false
+	}
+	s := health.Status{
+		MonthlyPct: float64(v.Windows.Monthly.Percent) / 100,
+		ResetAt:    v.Windows.Monthly.ResetsAt,
+		Headroom:   v.Headroom,
+		At:         now,
+	}
 	r.Cache.Put(id, s)
 	return s, true
 }
 
-// poolOf returns the accounts to compare for a placement. The hub's pool
-// replaces the single legacy peer when it answers; an old hub still works
-// through PeerStatus.
-func (r *NodeRouter) poolOf(ctx context.Context) ([]PoolNode, bool) {
-	if r.PoolStatus != nil {
-		if nodes, ok := r.PoolStatus(ctx); ok && len(nodes) > 0 {
-			return nodes, true
+// maybeMoveLocal moves an existing local session to a hub when the hub's key
+// has enough more deadline pressure, the same cold-point rule as before.
+func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key string) (string, bool) {
+	ls, ok := r.statusOf(ctx, r.Local)
+	if !ok || !health.Usable(ls, 0.02) {
+		// Unusable local key: any hub will do.
+		if l := r.pickOther(""); l != "" {
+			r.update(key, func(rec *sessionRecord) {
+				rec.HomeHub = rec.OwnerHub
+				rec.OwnerHub = l
+				rec.Epoch++
+				rec.LastSeen = time.Now()
+			})
+			return l, true
 		}
+		return "", false
 	}
-	var nodes []PoolNode
-	for _, id := range r.Peers {
-		s, ok := r.statusOf(ctx, id)
-		if !ok {
-			continue
-		}
-		nodes = append(nodes, PoolNode{ID: id, Status: s})
-	}
-	return nodes, len(nodes) > 0
-}
-
-// gatewayFor maps a pool node to the host to forward through. Every pool node
-// behind the hub is reached through the hub tunnel; a legacy peer is its own
-// host.
-func (r *NodeRouter) gatewayFor(node string) string {
-	if node == r.Local {
-		return r.Local
-	}
-	for _, p := range r.Peers {
-		if p == node {
-			return node
-		}
-	}
-	return "hub"
-}
-
-// bestNode returns where to forward ("" or this node) and the account expected
-// to serve the request, for the log.
-func (r *NodeRouter) bestNode(ctx context.Context) (gateway, node string) {
-	now := time.Now()
-	gateway, node = r.Local, r.Local
+	var best *HubLink
 	bestPace := -1.0
-
-	if s, ok := r.statusOf(ctx, r.Local); ok {
-		p := health.Pace(s, r.TargetPct, now)
-		log.Printf("router: %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f", r.Local, s.MonthlyPct*100, s.ResetAt.Format("2006-01-02"), p, s.Headroom)
-		if health.Usable(s, 0.02) {
-			bestPace = p
-		}
-	} else {
-		log.Printf("router: %s status unavailable", r.Local)
-	}
-
-	pool, ok := r.poolOf(ctx)
-	if !ok {
-		return gateway, node
-	}
-	for _, n := range pool {
-		if n.ID == r.Local {
-			continue
-		}
-		s := n.Status
-		p := health.Pace(s, r.TargetPct, now)
-		log.Printf("router: pool %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f", n.ID, s.MonthlyPct*100, s.ResetAt.Format("2006-01-02"), p, s.Headroom)
-		if !health.Usable(s, 0.02) {
-			continue
-		}
-		if p > bestPace {
-			gateway, node, bestPace = r.gatewayFor(n.ID), n.ID, p
-		}
-	}
-	return gateway, node
-}
-
-// bestPool returns the gateway, the pool node expected to serve, and its
-// status, choosing the usable node with the highest pace.
-func (r *NodeRouter) bestPool(ctx context.Context) (gateway, node string, s health.Status, ok bool) {
 	now := time.Now()
-	pool, found := r.poolOf(ctx)
-	if !found {
-		return "", "", health.Status{}, false
-	}
-	bestPace := -1.0
-	for _, n := range pool {
-		if n.ID == r.Local || !health.Usable(n.Status, 0.02) {
+	for _, l := range r.availableLinks() {
+		s, ok := r.statusOf(ctx, l.ID)
+		if !ok || !health.Usable(s, 0.02) {
 			continue
 		}
-		p := health.Pace(n.Status, r.TargetPct, now)
+		p := health.Pace(s, r.TargetPct, now)
 		if p > bestPace {
-			gateway, node, s, bestPace = r.gatewayFor(n.ID), n.ID, n.Status, p
+			best, bestPace = l, p
 		}
 	}
-	return gateway, node, s, bestPace >= 0
-}
-
-// maybeMove decides whether a local session should spill to the hub pool. A
-// session already on the hub is left there: the hub owns its placement.
-func (r *NodeRouter) maybeMove(ctx context.Context, session, cur string) (peer, node string, moved bool) {
-	if cur != r.Local {
-		return "", "", false
+	if best == nil {
+		return "", false
 	}
-	peer, node, ps, ok := r.bestPool(ctx)
-	if !ok || peer == cur {
-		return "", "", false
-	}
-
-	ls, ok := r.statusOf(ctx, cur)
-	if !ok {
-		return "", "", false
-	}
-	now := time.Now()
-
-	r.mu.Lock()
-	home := r.home[session]
-	r.mu.Unlock()
-
 	lp := health.Pace(ls, r.TargetPct, now)
-	pp := health.Pace(ps, r.TargetPct, now)
-	rnd := rand.Float64
-	if r.Rnd != nil {
-		rnd = r.Rnd
+	if !health.ShouldMove(lp, bestPace, false, true, r.Policy, r.Rnd()) {
+		return "", false
 	}
-	if !health.ShouldMove(lp, pp, peer == home, cur == home, r.Policy, rnd()) {
-		return "", "", false
+	r.update(key, func(rec *sessionRecord) {
+		rec.HomeHub = rec.OwnerHub
+		rec.OwnerHub = best.ID
+		rec.Epoch++
+		rec.LastSeen = time.Now()
+	})
+	return best.ID, true
+}
+
+// pickOther picks a reachable, non-draining hub other than except.
+func (r *NodeRouter) pickOther(except string) string {
+	links := r.availableLinks()
+	cands := links[:0]
+	for _, l := range links {
+		if l.ID != except {
+			cands = append(cands, l)
+		}
 	}
-	return peer, node, true
+	if len(cands) == 0 {
+		return ""
+	}
+	return cands[r.pick(len(cands))].ID
 }
 
 // Target is where a session should go now; "" means this node. affinity is the
@@ -232,50 +388,113 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
+	key := r.sessionKey(affinity, conversation)
+	rec := r.record(key)
+
 	r.mu.Lock()
-	cur, exists := r.affinity[affinity]
 	last := r.lastTokens[conversation]
 	r.mu.Unlock()
 
-	if !exists {
-		gateway, node := r.bestNode(ctx)
-		r.mu.Lock()
-		r.affinity[affinity] = gateway
-		r.home[affinity] = gateway
-		r.noteTokensLocked(conversation, tokens)
-		r.mu.Unlock()
-		log.Printf("router: session %s starts on %s", short(affinity), place(gateway, node))
-		if gateway == r.Local {
+	if rec == nil {
+		links := r.availableLinks()
+		if len(links) == 0 {
+			// No hub is reachable: this node keeps serving with its own key.
+			r.store(key, &sessionRecord{
+				OwnerHub:   "",
+				ServingKey: r.Local,
+				Boot:       r.boot,
+				Epoch:      1,
+				LastSeen:   time.Now(),
+			})
+			r.mu.Lock()
+			r.noteTokensLocked(conversation, tokens)
+			r.mu.Unlock()
+			log.Printf("router: session %s starts locally (no hub reachable)", short(key))
 			return "", false
 		}
-		return gateway, false
+		owner := links[r.pick(len(links))].ID
+		r.store(key, &sessionRecord{
+			OwnerHub: owner,
+			HomeHub:  owner,
+			Boot:     r.boot,
+			Epoch:    1,
+			LastSeen: time.Now(),
+		})
+		r.mu.Lock()
+		r.noteTokensLocked(conversation, tokens)
+		r.mu.Unlock()
+		log.Printf("router: session %s starts on owner hub %q", short(key), owner)
+		return owner, false
 	}
 
 	// A collapse in the context is a compaction: the cache is being rebuilt
 	// anyway, so this is the cheapest moment to move. The comparison is per
 	// conversation: a subagent's short prompt is not a collapse of its parent.
-	if last > 0 && tokens*2 < last {
-		if peer, node, moved := r.maybeMove(ctx, affinity, cur); moved {
+	if last > 0 && tokens*2 < last && (rec.OwnerHub == "" || rec.OwnerHub == r.Local) {
+		if owner, moved := r.maybeMoveLocal(ctx, rec, key); moved {
 			r.mu.Lock()
-			r.affinity[affinity] = peer
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
-			log.Printf("router: session %s compacted, moves to %s", short(affinity), place(peer, node))
-			if peer == r.Local {
-				return "", true
-			}
-			return peer, true
+			log.Printf("router: session %s compacted, moves to hub %q", short(key), owner)
+			return owner, true
 		}
 	}
 
+	// A local session whose last serving account is this node continues here
+	// with the same key, without compaction.
+	if rec.OwnerHub == "" || rec.OwnerHub == r.Local {
+		if rec.ServingKey == "" || rec.ServingKey == r.Local {
+			r.mu.Lock()
+			r.noteTokensLocked(conversation, tokens)
+			r.mu.Unlock()
+			rec.LastSeen = time.Now()
+			return "", false
+		}
+	}
+
+	// Stick to the owner while its link is up. Draining does not evict an
+	// existing session; it only keeps new sessions away.
+	if r.linkHealthy(rec.OwnerHub) {
+		r.mu.Lock()
+		r.noteTokensLocked(conversation, tokens)
+		r.mu.Unlock()
+		return rec.OwnerHub, false
+	}
+
+	// The owner is gone: fail over to another reachable hub, keeping the
+	// serving-key hint so the new owner can avoid a needless compaction.
+	old := rec.OwnerHub
+	next := r.pickOther(old)
+	if next == "" {
+		r.update(key, func(rec *sessionRecord) {
+			rec.OwnerHub = ""
+			rec.HomeHub = old
+			rec.Epoch++
+			rec.LastSeen = time.Now()
+		})
+		r.mu.Lock()
+		r.noteTokensLocked(conversation, tokens)
+		r.mu.Unlock()
+		log.Printf("router: session %s fell back local; owner %q unreachable", short(key), old)
+		return "", false
+	}
+	r.update(key, func(rec *sessionRecord) {
+		// Nothing has served this session yet: the new hub is its first
+		// placement, not a move from the failed one.
+		if rec.ServingKey == "" {
+			rec.HomeHub = next
+		} else {
+			rec.HomeHub = old
+		}
+		rec.OwnerHub = next
+		rec.Epoch++
+		rec.LastSeen = time.Now()
+	})
 	r.mu.Lock()
 	r.noteTokensLocked(conversation, tokens)
 	r.mu.Unlock()
-
-	if cur == r.Local {
-		return "", false
-	}
-	return cur, false
+	log.Printf("router: session %s failed over %q -> %q (epoch %d)", short(key), old, next, rec.Epoch+1)
+	return next, false
 }
 
 // noteTokensLocked records a conversation's context size and evicts the oldest
@@ -295,62 +514,156 @@ func (r *NodeRouter) noteTokensLocked(conversation string, tokens int) {
 // Failover is called after a 429 that is not the burst limiter: the plan is
 // spent, so the session may move to another account.
 func (r *NodeRouter) Failover(ctx context.Context, session string) string {
-	r.mu.Lock()
-	cur := r.affinity[session]
-	r.mu.Unlock()
-	if cur != "" && cur != r.Local {
-		return "" // the node it runs on decides
+	key := session
+	if key == "" {
+		return ""
 	}
-	if peer, node, moved := r.maybeMove(ctx, session, r.Local); moved {
-		r.mu.Lock()
-		r.affinity[session] = peer
-		r.mu.Unlock()
-		log.Printf("router: session %s failed over to %s", short(session), place(peer, node))
-		if peer == r.Local {
-			return ""
-		}
-		return peer
+	rec := r.record(key)
+	if rec == nil {
+		return ""
 	}
-	return ""
+	// A session already owned by a hub is the hub's to place.
+	if rec.OwnerHub != "" && rec.OwnerHub != r.Local {
+		return ""
+	}
+	next := r.pickOther(rec.OwnerHub)
+	if next == "" {
+		return ""
+	}
+	r.update(key, func(rec *sessionRecord) {
+		rec.HomeHub = rec.OwnerHub
+		rec.OwnerHub = next
+		rec.Epoch++
+		rec.LastSeen = time.Now()
+	})
+	log.Printf("router: session %s failed over to hub %q", short(key), next)
+	return next
 }
 
 // legacyRelay asks an old hub to route this request. A new hub routes every
 // non-control tunnel request anyway, so remove this once every hub is upgraded.
 const legacyRelay = "X-Trinity-Relay"
 
-// Forward sends the request to the hub, which decides which node serves it.
-// The response says which node really served it, so this log never names the
-// gateway as the account that spent the allowance.
+// Forward sends the request to the owner hub, which decides which account
+// serves it. The response says which node or hub really served it, so this log
+// never names the gateway as the account that spent the allowance.
 func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []byte, peer string) bool {
-	out, err := http.NewRequestWithContext(req.Context(), req.Method, "http://"+peer+req.URL.RequestURI(), bytes.NewReader(body))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return true
-	}
-	copyHeader(out.Header, req.Header)
-	out.Header.Set(legacyRelay, "1")
-	out.Header.Set(edge.HeaderWantServedBy, "1")
-	out.Header.Del(edge.LegacyHeaderForwarded)
-	out.Header.Del("Authorization")
-	edge.StripHopByHop(out.Header)
+	key := r.requestKey(req)
 
-	resp, err := r.tr.RoundTrip(out)
-	if err != nil {
-		log.Printf("router: hub unreachable: %v", err)
-		http.Error(w, "hub unreachable", http.StatusBadGateway)
+	for attempt := 0; attempt < 2; attempt++ {
+		if peer == "" {
+			peer = r.currentOwner(key)
+		}
+		tr := r.transportOf(peer)
+		if tr == nil {
+			http.Error(w, "hub unavailable", http.StatusBadGateway)
+			return true
+		}
+		out, err := http.NewRequestWithContext(req.Context(), req.Method, "http://"+peer+req.URL.RequestURI(), bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return true
+		}
+		copyHeader(out.Header, req.Header)
+		// Internal markers are owned by this router; a client cannot set them.
+		for _, h := range []string{
+			edge.HeaderOwner, edge.HeaderEpoch, edge.HeaderHome, edge.HeaderServedBy,
+			edge.HeaderHop, edge.HeaderFrom, edge.HeaderWantServedBy,
+		} {
+			out.Header.Del(h)
+		}
+		rec := r.record(key)
+		if rec != nil {
+			out.Header.Set(edge.HeaderOwner, rec.OwnerHub)
+			out.Header.Set(edge.HeaderEpoch, fmt.Sprintf("%s-%d", rec.Boot, rec.Epoch))
+			if rec.HomeHub != "" {
+				out.Header.Set(edge.HeaderHome, rec.HomeHub)
+			}
+			if rec.ServingKey != "" {
+				out.Header.Set(edge.HeaderServedBy, rec.ServingKey)
+			}
+		}
+		out.Header.Set(edge.HeaderWantServedBy, "1")
+		out.Header.Set(legacyRelay, "1")
+		out.Header.Del(edge.LegacyHeaderForwarded)
+		out.Header.Del("Authorization")
+		edge.StripHopByHop(out.Header)
+
+		resp, err := tr.RoundTrip(out)
+		if err != nil {
+			log.Printf("router: hub %q unreachable: %v", peer, err)
+			r.SetLinkHealthy(peer, false)
+			next := r.failoverTo(key, peer)
+			if next == "" {
+				http.Error(w, "hub unreachable", http.StatusBadGateway)
+				return true
+			}
+			peer = next
+			continue
+		}
+
+		servedBy := resp.Header.Get(edge.HeaderServedBy)
+		resp.Header.Del(edge.HeaderServedBy)
+		if servedBy != "" {
+			r.update(key, func(rec *sessionRecord) {
+				rec.ServingKey = servedBy
+				rec.LastSeen = time.Now()
+			})
+		}
+		if servedBy != "" && servedBy != peer {
+			log.Printf("router: %s -> %s -> %s answered %d", r.Local, peer, servedBy, resp.StatusCode)
+		} else if servedBy != "" {
+			log.Printf("router: %s answered %d", servedBy, resp.StatusCode)
+		} else {
+			log.Printf("router: %s answered %d", peer, resp.StatusCode)
+		}
+
+		// The owner changed or the pool there is full: try the other hub once,
+		// never more, so two hubs cannot ping-pong a request.
+		if (resp.StatusCode == http.StatusConflict ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode == http.StatusServiceUnavailable) && attempt == 0 {
+			_ = resp.Body.Close()
+			next := r.failoverTo(key, peer)
+			if next != "" {
+				peer = next
+				continue
+			}
+		}
+		writeResponse(w, resp)
 		return true
 	}
-	servedBy := resp.Header.Get(edge.HeaderServedBy)
-	resp.Header.Del(edge.HeaderServedBy)
-	if servedBy != "" && servedBy != peer {
-		log.Printf("router: %s -> %s -> %s answered %d", r.Local, peer, servedBy, resp.StatusCode)
-	} else if servedBy != "" {
-		log.Printf("router: %s answered %d", servedBy, resp.StatusCode)
-	} else {
-		log.Printf("router: %s answered %d", peer, resp.StatusCode)
-	}
-	writeResponse(w, resp)
+	http.Error(w, "hub unavailable", http.StatusBadGateway)
 	return true
+}
+
+// currentOwner reads the current owner for a record.
+func (r *NodeRouter) currentOwner(key string) string {
+	rec := r.record(key)
+	if rec == nil {
+		return ""
+	}
+	return rec.OwnerHub
+}
+
+// failoverTo moves a record to a reachable hub other than from and returns it.
+func (r *NodeRouter) failoverTo(key, from string) string {
+	next := r.pickOther(from)
+	if next == "" {
+		return ""
+	}
+	r.update(key, func(rec *sessionRecord) {
+		if rec.ServingKey == "" {
+			rec.HomeHub = next
+		} else {
+			rec.HomeHub = rec.OwnerHub
+		}
+		rec.OwnerHub = next
+		rec.Epoch++
+		rec.LastSeen = time.Now()
+	})
+	log.Printf("router: session %s owner %q -> %q", short(key), from, next)
+	return next
 }
 
 // place formats a gateway and the account expected to serve for the log.

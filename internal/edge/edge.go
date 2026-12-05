@@ -49,6 +49,25 @@ const HeaderWantServedBy = "X-Fluffle-Want-Served-By"
 // the response reaches the client.
 const HeaderServedBy = "X-Fluffle-Served-By"
 
+// HeaderOwner names the hub that owns a session. A hub only serves a request
+// whose owner is itself; the peer-hub egress path is the exception.
+const HeaderOwner = "X-Fluffle-Owner"
+
+// HeaderEpoch carries "<boot>-<counter>", the owner-change counter of a
+// session. A lower counter from the same boot is stale.
+const HeaderEpoch = "X-Fluffle-Epoch"
+
+// HeaderHome names the hub the session started on, or the previous owner
+// after a failover.
+const HeaderHome = "X-Fluffle-Home"
+
+// HeaderHop counts hub-to-hub hops. A hub peer egress carries 1; 2 or more is
+// refused. A node never sets it.
+const HeaderHop = "X-Fluffle-Hop"
+
+// HeaderFrom names the hub that sent a hub-peer egress request.
+const HeaderFrom = "X-Fluffle-From"
+
 // Moved reports whether h carries the move marker, current or legacy.
 func Moved(h http.Header) bool {
 	return h.Get(HeaderMoved) == "1" || h.Get(LegacyHeaderMoved) == "1"
@@ -125,6 +144,12 @@ func (e *Edge) SessionHeader() string {
 	return e.cfg.Provider.SessionHeader
 }
 
+// ID names this process in status, pool and relay identity fields.
+func (e *Edge) ID() string { return e.cfg.ID }
+
+// KeyID names this process's credential.
+func (e *Edge) KeyID() string { return e.cfg.KeyID }
+
 func New(cfg *config.Config, key string) (*Edge, error) {
 	salt, err := session.ParseSalt(cfg.SessionSalt)
 	if err != nil {
@@ -179,6 +204,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// node started keeps the id the client sent. The tunnel mark is
 	// authoritative; the legacy header only keeps an old hub or peer working.
 	forwarded := tunnel.Relayed(r.Context()) || r.Header.Get(LegacyHeaderForwarded) == "1"
+	if !forwarded {
+		// Internal markers are ours. A client that sends one is stripped here,
+		// before it can influence routing or reach another node. Want-Served-By
+		// is the one marker an old relay still asks for, so it is kept.
+		stripForgedInternal(r.Header)
+	}
 	if r.Header.Get(HeaderWantServedBy) == "1" {
 		id := e.cfg.ID
 		if id == "" {
@@ -369,6 +400,21 @@ func stripInternal(h http.Header) {
 		if strings.HasPrefix(lk, "x-fluffle-") || strings.HasPrefix(lk, "x-trinity-") {
 			delete(h, k)
 		}
+	}
+}
+
+// stripForgedInternal removes client-supplied internal markers before routing,
+// leaving the one legacy request marker a relay is allowed to ask for.
+func stripForgedInternal(h http.Header) {
+	for k := range h {
+		lk := strings.ToLower(k)
+		if !strings.HasPrefix(lk, "x-fluffle-") && !strings.HasPrefix(lk, "x-trinity-") {
+			continue
+		}
+		if lk == strings.ToLower(HeaderWantServedBy) {
+			continue
+		}
+		delete(h, k)
 	}
 }
 
