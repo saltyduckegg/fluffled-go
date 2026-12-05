@@ -35,7 +35,7 @@ func (f *recordingFwd) Target(affinity, conversation string, tokens int) (string
 	f.conversation = conversation
 	return f.peer, f.moved, f.blocked
 }
-func (f *recordingFwd) Failover(context.Context, string) string {
+func (f *recordingFwd) Failover(context.Context, string, string) string {
 	f.failover = true
 	return f.failoverTo
 }

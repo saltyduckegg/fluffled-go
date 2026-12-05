@@ -11,7 +11,9 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/edge"
@@ -42,11 +44,68 @@ type sessionRecord struct {
 	ServingKey  string            // node/hub id from the last response's Served-By
 	Served      map[string]string // conversation -> account that last served it
 	ServedOrder []string          // conversations in the order they were first served
-	Moved       bool              // this session changed accounts and stays summarized
+	Moved       map[string]bool   // conversation -> changed accounts
+	MovedOrder  []string          // conversations in the order they were marked moved
+	MovedAll    bool              // set when no conversation id exists (legacy)
+	Sent        map[string]bool   // conversation -> a request was written to a hub
+	SentOrder   []string          // conversations in the order they were first sent
 	HomeHub     string            // owner the session started on, or the previous owner
 	Boot        string            // this node process's random boot id
 	Epoch       uint64            // owner changes
 	LastSeen    time.Time
+}
+
+// markConversation records conv in a bounded per-session set.
+func markConversation(set map[string]bool, order []string, conv string) (map[string]bool, []string) {
+	if set == nil {
+		set = map[string]bool{}
+	}
+	if set[conv] {
+		return set, order
+	}
+	set[conv] = true
+	order = append(order, conv)
+	if len(order) > servedCap {
+		oldest := order[0]
+		order = order[1:]
+		delete(set, oldest)
+	}
+	return set, order
+}
+
+// markMoved records that this conversation changed accounts.
+func (rec *sessionRecord) markMoved(conversation string) {
+	if conversation == "" {
+		rec.MovedAll = true
+		return
+	}
+	rec.Moved, rec.MovedOrder = markConversation(rec.Moved, rec.MovedOrder, conversation)
+}
+
+// markSent records that this conversation was written to a hub.
+func (rec *sessionRecord) markSent(conversation string) {
+	rec.Sent, rec.SentOrder = markConversation(rec.Sent, rec.SentOrder, conversation)
+}
+
+// moved reports whether this conversation must be summarized on later turns.
+func (rec *sessionRecord) moved(conversation string) bool {
+	return rec.MovedAll || rec.Moved[conversation]
+}
+
+// markAccountChange marks every conversation the old account may have seen.
+func (rec *sessionRecord) markAccountChange(conversation string) {
+	if conversation == "" {
+		rec.MovedAll = true
+	}
+	for conv := range rec.Served {
+		rec.markMoved(conv)
+	}
+	for conv := range rec.Sent {
+		rec.markMoved(conv)
+	}
+	if conversation != "" && (rec.Sent[conversation] || rec.Served[conversation] != "") {
+		rec.markMoved(conversation)
+	}
 }
 
 // NodeRouter decides where a session runs.
@@ -364,6 +423,24 @@ func (r *NodeRouter) snapshot(key string) (sessionRecord, bool) {
 	if rec.ServedOrder != nil {
 		copy.ServedOrder = append([]string(nil), rec.ServedOrder...)
 	}
+	if rec.Moved != nil {
+		copy.Moved = make(map[string]bool, len(rec.Moved))
+		for k, v := range rec.Moved {
+			copy.Moved[k] = v
+		}
+	}
+	if rec.MovedOrder != nil {
+		copy.MovedOrder = append([]string(nil), rec.MovedOrder...)
+	}
+	if rec.Sent != nil {
+		copy.Sent = make(map[string]bool, len(rec.Sent))
+		for k, v := range rec.Sent {
+			copy.Sent[k] = v
+		}
+	}
+	if rec.SentOrder != nil {
+		copy.SentOrder = append([]string(nil), rec.SentOrder...)
+	}
 	return copy, true
 }
 
@@ -430,7 +507,7 @@ func (r *NodeRouter) statusOf(ctx context.Context, id string) (health.Status, bo
 
 // maybeMoveLocal moves an existing local session to a hub when the hub's key
 // has enough more deadline pressure, the same cold-point rule as before.
-func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key string) (string, bool) {
+func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key, conversation string) (string, bool) {
 	ls, ok := r.statusOf(ctx, r.Local)
 	if !ok || !health.Usable(ls, 0.02) {
 		// Unusable local key: any hub will do.
@@ -438,7 +515,7 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 			r.update(key, func(rec *sessionRecord) {
 				rec.HomeHub = rec.OwnerHub
 				rec.OwnerHub = l
-				rec.Moved = true
+				rec.markMoved(conversation)
 				rec.Epoch++
 				rec.LastSeen = time.Now()
 			})
@@ -469,7 +546,7 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = bestID
-		rec.Moved = true
+		rec.markMoved(conversation)
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
@@ -498,9 +575,9 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	rec, exists := r.snapshot(key)
 	serving := ""
 	if exists {
-		serving = rec.ServingKey
-		if v, ok := rec.Served[conversation]; ok && v != "" {
-			serving = v
+		serving = rec.Served[conversation]
+		if conversation == "" {
+			serving = rec.ServingKey
 		}
 	}
 
@@ -545,7 +622,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	// anyway, so this is the cheapest moment to move. The comparison is per
 	// conversation: a subagent's short prompt is not a collapse of its parent.
 	if last > 0 && tokens*2 < last && (rec.OwnerHub == "" || rec.OwnerHub == r.Local) {
-		if owner, moved := r.maybeMoveLocal(ctx, &rec, key); moved {
+		if owner, moved := r.maybeMoveLocal(ctx, &rec, key, conversation); moved {
 			r.mu.Lock()
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
@@ -609,19 +686,17 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		return "", false, false
 	}
 	var epoch uint64
-	movedToNewHub := serving == "" && old != "" && old != r.Local
+	var currentMoved bool
 	r.update(key, func(rec *sessionRecord) {
-		// An existing record whose owner was a hub may already have sent the
-		// previous request even when no serving key came back. That is a move,
-		// not a first placement. Only a session that never had a hub owner is a
-		// first placement here.
-		if movedToNewHub {
+		// The owner changed. Every conversation the old account may have seen
+		// is marked moved; a conversation that was never served or sent is
+		// still a first placement even under the same affinity.
+		rec.markAccountChange(conversation)
+		currentMoved = rec.moved(conversation)
+		if currentMoved {
 			rec.HomeHub = old
-			rec.Moved = true
-		} else if serving == "" {
-			rec.HomeHub = next
 		} else {
-			rec.HomeHub = old
+			rec.HomeHub = next
 		}
 		rec.OwnerHub = next
 		rec.Epoch++
@@ -632,7 +707,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	r.noteTokensLocked(conversation, tokens)
 	r.mu.Unlock()
 	log.Printf("router: session %s failed over %q -> %q (epoch %d)", short(key), old, next, epoch)
-	return next, movedToNewHub, false
+	return next, currentMoved, false
 }
 
 // noteTokensLocked records a conversation's context size and evicts the oldest
@@ -651,7 +726,7 @@ func (r *NodeRouter) noteTokensLocked(conversation string, tokens int) {
 
 // Failover is called after a 429 that is not the burst limiter: the plan is
 // spent, so the session may move to another account.
-func (r *NodeRouter) Failover(ctx context.Context, session string) string {
+func (r *NodeRouter) Failover(ctx context.Context, session, conversation string) string {
 	key := session
 	if key == "" {
 		return ""
@@ -671,7 +746,7 @@ func (r *NodeRouter) Failover(ctx context.Context, session string) string {
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = next
-		rec.Moved = true
+		rec.markMoved(conversation)
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
@@ -719,14 +794,14 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			if rec.HomeHub != "" {
 				out.Header.Set(edge.HeaderHome, rec.HomeHub)
 			}
-			hint := rec.ServingKey
-			if v, ok := rec.Served[conversation]; ok && v != "" {
-				hint = v
+			hint := rec.Served[conversation]
+			if hint == "" && conversation == "" {
+				hint = rec.ServingKey
 			}
 			if hint != "" {
 				out.Header.Set(edge.HeaderServedBy, hint)
 			}
-			if rec.Moved {
+			if rec.moved(conversation) {
 				edge.SetMoved(out.Header)
 			}
 		}
@@ -736,15 +811,33 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		out.Header.Del("Authorization")
 		edge.StripHopByHop(out.Header)
 
+		var wrote atomic.Bool
+		trace := &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					wrote.Store(true)
+				}
+			},
+		}
+		out = out.WithContext(httptrace.WithClientTrace(out.Context(), trace))
+
 		resp, err := tr.RoundTrip(out)
+		wroteRequest := wrote.Load()
+		if wroteRequest {
+			r.update(key, func(rec *sessionRecord) { rec.markSent(conversation) })
+		}
 		if err != nil {
 			log.Printf("router: hub %q unreachable: %v", peer, err)
 			r.SetLinkHealthy(peer, false)
-			// The request may have reached the hub before the response was
-			// lost; retry as a move so a second hub summarizes rather than
-			// sending the raw prefix. A dial failure also over-summarizes,
-			// which is the accepted privacy trade-off.
-			next := r.failoverToMoved(key, peer)
+			// A written request may have reached the hub and lost its
+			// response, so that retry is a move. A dial failure wrote nothing
+			// and may stay a first placement.
+			var next string
+			if wroteRequest {
+				next = r.failoverToMoved(key, peer, conversation)
+			} else {
+				next = r.failoverTo(key, peer, conversation)
+			}
 			if next == "" {
 				http.Error(w, "hub unreachable", http.StatusBadGateway)
 				return true
@@ -791,14 +884,13 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			// on the other hub.
 			if resp.StatusCode == http.StatusTooManyRequests {
 				peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+				orig := resp.Body
+				resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
 				if edge.ShortTermLimit(peek) {
-					orig := resp.Body
-					resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
 					writeResponse(w, resp)
 					return true
 				}
 			}
-			_ = resp.Body.Close()
 			// Only a wrong-owner 409 and a draining 503 (Retry-After) prove
 			// that no account saw this body. A non-burst 429 and a compaction
 			// 503 mean an account may have seen it, so their retry is a move.
@@ -806,11 +898,15 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != "")
 			var next string
 			if first {
-				next = r.failoverTo(key, peer)
+				next = r.failoverTo(key, peer, conversation)
 			} else {
-				next = r.failoverToMoved(key, peer)
+				next = r.failoverToMoved(key, peer, conversation)
 			}
 			if next != "" {
+				// Retrying elsewhere: the first hub's response is not the
+				// client's, so release it. When no retry is possible the body
+				// is still written below with writeResponse.
+				_ = resp.Body.Close()
 				peer = next
 				continue
 			}
@@ -832,7 +928,7 @@ func (r *NodeRouter) currentOwner(key string) string {
 }
 
 // failoverTo moves a record to a reachable hub other than from and returns it.
-func (r *NodeRouter) failoverTo(key, from string) string {
+func (r *NodeRouter) failoverTo(key, from, conversation string) string {
 	next := r.pickOther(from)
 	if next == "" {
 		return ""
@@ -842,7 +938,7 @@ func (r *NodeRouter) failoverTo(key, from string) string {
 			rec.HomeHub = next
 		} else {
 			rec.HomeHub = rec.OwnerHub
-			rec.Moved = true
+			rec.markMoved(conversation)
 		}
 		rec.OwnerHub = next
 		rec.Epoch++
@@ -856,7 +952,7 @@ func (r *NodeRouter) failoverTo(key, from string) string {
 // owner, so the next hub summarizes before another account sees the prefix.
 // It is for a hub that refused to serve the session, not one whose pool was
 // merely full.
-func (r *NodeRouter) failoverToMoved(key, from string) string {
+func (r *NodeRouter) failoverToMoved(key, from, conversation string) string {
 	next := r.pickOther(from)
 	if next == "" {
 		return ""
@@ -864,7 +960,7 @@ func (r *NodeRouter) failoverToMoved(key, from string) string {
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = from
 		rec.OwnerHub = next
-		rec.Moved = true
+		rec.markMoved(conversation)
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})

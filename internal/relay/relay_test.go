@@ -276,7 +276,7 @@ func TestForwardedRequestNeverMovesAgain(t *testing.T) {
 type fakeFwd struct{ moved *bool }
 
 func (f fakeFwd) Target(string, string, int) (string, bool, bool) { return "hub", false, false }
-func (f fakeFwd) Failover(context.Context, string) string {
+func (f fakeFwd) Failover(context.Context, string, string) string {
 	*f.moved = true
 	return "hub"
 }

@@ -62,7 +62,10 @@ The summary that stands in for a moved conversation is cached per conversation
 (up to a few prefixes each, LRU bounded by `compact.cache_size`), so later turns
 reuse it instead of calling the summariser again. A subagent has its own
 conversation id even though it shares its parent's affinity id, so its short
-prompt neither replaces the parent's summary nor looks like a compaction.
+prompt neither replaces the parent's summary nor looks like a compaction. Move
+state is per conversation: a moved parent stays summarized, while a new subagent
+conversation is a first placement. A legacy client without a conversation id
+falls back to the session id, so its move state is session-level.
 
 A node rejoins each configured hub on its own after a drop, with a backoff, and
 serves locally with its own key while no hub is reachable.

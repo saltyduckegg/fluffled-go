@@ -110,7 +110,7 @@ type Forwarder interface {
 	Target(affinity, conversation string, tokens int) (peer string, moved bool, blocked bool)
 	// Failover is called after a 429 that is not the burst limiter: the plan is
 	// spent, so the session may move.
-	Failover(ctx context.Context, session string) string
+	Failover(ctx context.Context, session, conversation string) string
 	// Forward sends the request to a peer.
 	Forward(w http.ResponseWriter, r *http.Request, body []byte, peer string) bool
 }
@@ -301,7 +301,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 			_ = resp.Body.Close()
 			if !shortTermLimit(peek) {
-				if peer := fwd.Failover(r.Context(), sid); peer != "" {
+				if peer := fwd.Failover(r.Context(), sid, conversation); peer != "" {
 					// The plan is spent, so this is a quota move: the hub must
 					// leave this account and summarize the prefix.
 					SetMoved(r.Header)

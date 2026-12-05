@@ -402,11 +402,21 @@ func (h *Hub) forget(session string) {
 	h.mu.Unlock()
 }
 
-// markMoved remembers that this session has changed accounts at least once.
-// Every later turn is summarized again (from the cache or a fresh call), so an
-// evicted summary cannot make the next turn raw on the new account.
-func (h *Hub) markMoved(session string) {
-	if session == "" {
+// movedKey names the (session, conversation) pair. A missing conversation id
+// falls back to the session, so a legacy node keeps session-level behavior.
+func movedKey(session, conversation string) string {
+	if conversation == "" {
+		return session
+	}
+	return session + "\x00" + conversation
+}
+
+// markMoved remembers that this conversation has changed accounts at least
+// once. Every later turn of that conversation is summarized again; a new
+// conversation under the same affinity is still a first placement.
+func (h *Hub) markMoved(session, conversation string) {
+	key := movedKey(session, conversation)
+	if key == "" {
 		return
 	}
 	h.mu.Lock()
@@ -414,11 +424,11 @@ func (h *Hub) markMoved(session string) {
 	if h.moved == nil {
 		h.moved = map[string]bool{}
 	}
-	if h.moved[session] {
+	if h.moved[key] {
 		return
 	}
-	h.moved[session] = true
-	h.movedOrder = append(h.movedOrder, session)
+	h.moved[key] = true
+	h.movedOrder = append(h.movedOrder, key)
 	if len(h.movedOrder) > affinityCap {
 		oldest := h.movedOrder[0]
 		h.movedOrder = h.movedOrder[1:]
@@ -426,11 +436,11 @@ func (h *Hub) markMoved(session string) {
 	}
 }
 
-// sessionMoved reports whether a session has moved accounts.
-func (h *Hub) sessionMoved(session string) bool {
+// sessionMoved reports whether a conversation has moved accounts.
+func (h *Hub) sessionMoved(session, conversation string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.moved[session]
+	return h.moved[movedKey(session, conversation)]
 }
 
 // prepare returns the body to send to the account that will serve the request.
@@ -696,12 +706,13 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	home := r.Header.Get(edge.HeaderHome)
 	explicitMoved := edge.Moved(r.Header)
 	if explicitMoved {
-		h.markMoved(session)
+		h.markMoved(session, conversation)
 	}
-	// Once an existing session has changed accounts, every later turn is
+	// Once an existing conversation has changed accounts, every later turn is
 	// summarized again. A cached summary is reused; an evicted one is rebuilt,
-	// so the new account never receives a raw prefix it has not seen.
-	moved := explicitMoved || h.sessionMoved(session)
+	// so the new account never receives a raw prefix it has not seen. A new
+	// conversation under the same affinity is still a first placement.
+	moved := explicitMoved || h.sessionMoved(session, conversation)
 
 	// A draining hub still serves existing sessions and hub egress, but a new
 	// session is told to try the other hub.
@@ -731,7 +742,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				if sent {
 					h.remember(session, hint)
 				} else {
-					h.markMoved(session)
+					h.markMoved(session, conversation)
 					h.remember(session, "")
 				}
 				return
@@ -744,7 +755,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			h.mu.Unlock()
 		}
 		// The serving account is gone: summarize before another key sees it.
-		h.markMoved(session)
+		h.markMoved(session, conversation)
 		h.forget(session)
 		h.placeMoved(w, r, session, conversation, body, source)
 		return
@@ -791,7 +802,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 // placeMoved places an existing session that must leave its previous account.
 // The prefix is summarized first; if that is impossible the request is refused.
 func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source string) {
-	h.markMoved(session)
+	h.markMoved(session, conversation)
 	target, ok := h.bestNodeExcept(r.Context(), source)
 	if !ok {
 		http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
@@ -806,7 +817,7 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 // a different account.
 func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool) {
 	if moved {
-		h.markMoved(session)
+		h.markMoved(session, conversation)
 	}
 	if target == "" {
 		h.remember(session, "")
@@ -825,7 +836,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 		} else {
 			// prepare refused (503); nothing was sent and no account saw the
 			// body. Do not record the peer as the serving account.
-			h.markMoved(session)
+			h.markMoved(session, conversation)
 			h.remember(session, "")
 		}
 		return
@@ -846,7 +857,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	// The session already has a serving account, or the peer may have received
 	// the prefix before failing (a transport error or a 429). Serving here is a
 	// move either way: prepare must summarize it or refuse with 503.
-	h.markMoved(session)
+	h.markMoved(session, conversation)
 	h.serveHere(w, r, session, conversation, body, true)
 }
 func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool) {

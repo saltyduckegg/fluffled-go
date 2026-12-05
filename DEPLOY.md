@@ -449,9 +449,12 @@ first placement and a hub-peer egress are never summarized.
   different prefix) pays for a new summary. A subagent shares its parent's
   affinity id but has its own conversation id, so its short prompt neither
   replaces the parent's summary nor triggers a move.
-- The rewrite stays on for a conversation that moved: later turns carry no move
-  marker, but the hub keeps replacing that prefix, so the original conversation
-  does not come back while the summary is cached.
+- The rewrite stays on for a conversation that moved: the node marks its later
+  turns and the hub reuses or rebuilds the summary, so the original prefix does
+  not come back even after the cache evicts it. Move state is per conversation:
+  a new subagent conversation under the same affinity is a first placement and
+  is not summarized. A legacy node, or a client without a conversation id, falls
+  back to the session id and therefore behaves session-level.
 - `cache_size` bounds that cache. When it is full the least recently used
   conversation is dropped, so memory does not grow with the number of
   conversations.

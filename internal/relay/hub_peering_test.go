@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"strings"
 	"sync"
@@ -364,7 +365,10 @@ func TestNodeRouterFailsOverAndNeverReclaims(t *testing.T) {
 	if owner != "hub-a" {
 		t.Fatalf("first owner = %q; want hub-a", owner)
 	}
-	r.update("s1", func(rec *sessionRecord) { rec.ServingKey = "node-c" })
+	r.update("s1", func(rec *sessionRecord) {
+		rec.ServingKey = "node-c"
+		rec.Served = map[string]string{"s1": "node-c"}
+	})
 
 	r.SetLinkHealthy("hub-a", false)
 	owner, _, _ = r.Target("s1", "s1", 100)
@@ -1583,13 +1587,19 @@ func TestRemoteServingSessionBlocksLocalFallback(t *testing.T) {
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
-	r.sessions["remote"] = &sessionRecord{OwnerHub: "hub-a", ServingKey: "node-c", Boot: r.boot, Epoch: 1}
+	r.sessions["remote"] = &sessionRecord{
+		OwnerHub: "hub-a", ServingKey: "node-c",
+		Served: map[string]string{"remote": "node-c"}, Boot: r.boot, Epoch: 1,
+	}
 	id, moved, blocked := r.Target("remote", "remote", 100)
 	if id != "" || moved || !blocked {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want a blocked local fallback", id, moved, blocked)
 	}
 
-	r.sessions["local"] = &sessionRecord{OwnerHub: "", ServingKey: "laptop", Boot: r.boot, Epoch: 1}
+	r.sessions["local"] = &sessionRecord{
+		OwnerHub: "", ServingKey: "laptop",
+		Served: map[string]string{"local": "laptop"}, Boot: r.boot, Epoch: 1,
+	}
 	id, moved, blocked = r.Target("local", "local", 100)
 	if id != "" || moved || blocked {
 		t.Fatalf("local Target = %q moved=%v blocked=%v; want local serving", id, moved, blocked)
@@ -1774,7 +1784,7 @@ func TestMovedFallbackAffinityStaysMove(t *testing.T) {
 		t.Fatalf("move status = %d; want 503 without a compactor", resp.StatusCode)
 	}
 	b.hub.mu.Lock()
-	aff, moved := b.hub.affinity["s2"], b.hub.moved["s2"]
+	aff, moved := b.hub.affinity["s2"], b.hub.moved[movedKey("s2", "s2")]
 	b.hub.mu.Unlock()
 	if aff != "" || !moved {
 		t.Fatalf("after the refused move affinity=%q moved=%v; want hub and moved", aff, moved)
@@ -1854,7 +1864,8 @@ func TestShortMovedConversationIsRefused(t *testing.T) {
 
 // Finding 3: the per-conversation Served map is bounded.
 func TestServedMapIsBounded(t *testing.T) {
-	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		markWrote(req)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{edge.HeaderServedBy: []string{"node-c"}},
@@ -1878,6 +1889,9 @@ func TestServedMapIsBounded(t *testing.T) {
 	}
 	if len(rec.Served) > servedCap || len(rec.ServedOrder) > servedCap {
 		t.Fatalf("Served=%d ServedOrder=%d; want <= %d", len(rec.Served), len(rec.ServedOrder), servedCap)
+	}
+	if len(rec.Sent) > servedCap || len(rec.SentOrder) > servedCap {
+		t.Fatalf("Sent=%d SentOrder=%d; want <= %d", len(rec.Sent), len(rec.SentOrder), servedCap)
 	}
 }
 
@@ -2038,7 +2052,7 @@ func TestFirstPlacementTransportErrorSummarizes(t *testing.T) {
 func TestMovedSetIsBounded(t *testing.T) {
 	h := &Hub{moved: map[string]bool{}}
 	for i := 0; i < affinityCap+100; i++ {
-		h.markMoved(fmt.Sprintf("session-%d", i))
+		h.markMoved(fmt.Sprintf("session-%d", i), "conv")
 	}
 	h.mu.Lock()
 	moved, order := len(h.moved), len(h.movedOrder)
@@ -2084,7 +2098,8 @@ func TestNonBurst429RetriesAsMove(t *testing.T) {
 // Finding: a transport error may have lost a response, so the retry is a move.
 func TestTransportErrorRetriesAsMove(t *testing.T) {
 	var home, moved string
-	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		markWrote(req)
 		return nil, fmt.Errorf("connection reset")
 	})}
 	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -2122,7 +2137,7 @@ func TestOwnerFailoverWithEmptyServingKeyIsMoved(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", Boot: r.boot, Epoch: 1}
+	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", Sent: map[string]bool{"s1": true}, Boot: r.boot, Epoch: 1}
 	r.SetLinkHealthy("hub-a", false)
 
 	owner, moved, blocked := r.Target("s1", "s1", 100)
@@ -2130,7 +2145,7 @@ func TestOwnerFailoverWithEmptyServingKeyIsMoved(t *testing.T) {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-b moved", owner, moved, blocked)
 	}
 	rec, ok := r.snapshot("s1")
-	if !ok || rec.HomeHub != "hub-a" || !rec.Moved {
+	if !ok || rec.HomeHub != "hub-a" || !rec.moved("s1") {
 		t.Fatalf("record = %+v; want Home hub-a and Moved", rec)
 	}
 }
@@ -2152,8 +2167,274 @@ func TestNewSessionStillFirstPlacement(t *testing.T) {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want a plain first placement", owner, moved, blocked)
 	}
 	rec, ok := r.snapshot("fresh")
-	if !ok || rec.Moved || rec.HomeHub != "hub-a" {
+	if !ok || rec.moved("fresh") || rec.HomeHub != "hub-a" {
 		t.Fatalf("record = %+v; want first placement on hub-a", rec)
+	}
+}
+
+// B3-C1: a new conversation under a moved affinity is a first placement; only
+// the conversation that actually moved is summarized.
+func TestNewConversationAfterMoveFirstPlacement(t *testing.T) {
+	var calls int32
+	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, comp)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+	nodeCUp := newUpstream(http.StatusOK)
+	defer nodeCUp.srv.Close()
+	nodeCEdge := newEdge(t, "node-c", nodeCUp.srv.URL)
+	nodeCMux := http.NewServeMux()
+	nodeCMux.Handle("/status", identityStatusHandler("node-c", config.KindNode, "node-c", 0.01, 0.99, nil))
+	nodeCMux.Handle("/", nodeCEdge)
+	nodeC := startHubSession(t, b.hub, "node-c", "ncb", nodeCMux)
+	defer nodeC.Close()
+
+	link := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
+	router := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	router.SessionHeader = "X-Opencode-Session"
+	sess, err := router.JoinLink(context.Background(), link, HelloInfo{
+		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	laptopEdge := newEdge(t, "laptop", laptopUp.srv.URL)
+	laptopEdge.SetForwarder(router)
+	send := func(conv, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", "s1")
+		req.Header.Set("X-Opencode-Session-Id", conv)
+		laptopEdge.ServeHTTP(rec, req)
+		return rec
+	}
+
+	conv1 := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"a"},{"role":"user","content":"b"},{"role":"user","content":"c"},` +
+		`{"role":"user","content":"d"},{"role":"user","content":"e"},{"role":"user","content":"f"},` +
+		`{"role":"user","content":"g"},{"role":"user","content":"tail"}]}`
+	conv2 := `{"model":"m","messages":[{"role":"user","content":"sub-1"},{"role":"user","content":"sub-2"},{"role":"user","content":"sub-3"}]}`
+
+	if rec := send("conv1", conv1); rec.Code != http.StatusOK {
+		t.Fatalf("conv1 first placement = %d", rec.Code)
+	}
+	_ = <-nodeCUp.bodies
+	_ = nodeCUp.auth
+	_ = nodeC.Close()
+	eventually(t, func() bool {
+		b.hub.mu.Lock()
+		defer b.hub.mu.Unlock()
+		return b.hub.links["node-c"] == nil
+	})
+
+	if rec := send("conv1", conv1); rec.Code != http.StatusOK {
+		t.Fatalf("conv1 move = %d; want 200 summary", rec.Code)
+	}
+	if got := string(<-b.up.bodies); !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("conv1 move body = %q; want a summary", got)
+	}
+
+	// A new subagent conversation has no serving account; it is a first
+	// placement even though its affinity moved.
+	if rec := send("conv2", conv2); rec.Code != http.StatusOK {
+		t.Fatalf("conv2 first placement = %d; want 200, not 503", rec.Code)
+	}
+	if got := string(<-b.up.bodies); got != conv2 {
+		t.Fatalf("conv2 body = %q; want the raw first placement", got)
+	}
+
+	// The moved conversation still summarizes on its later turn.
+	if rec := send("conv1", conv1); rec.Code != http.StatusOK {
+		t.Fatalf("conv1 later turn = %d", rec.Code)
+	}
+	if got := string(<-b.up.bodies); !strings.Contains(got, "THE SUMMARY") || strings.Contains(got, "PREFIX") {
+		t.Fatalf("conv1 later body = %q; want a summary without the original prefix", got)
+	}
+	if got := atomic.LoadInt32(&calls); got < 1 {
+		t.Fatalf("compactor calls = %d; want at least the conv1 move", got)
+	}
+}
+
+// B3-C1: a conversation not in Served and never sent is not marked moved by an
+// owner failover; a missed parent conversation still marks the one that was.
+func TestOwnerFailoverMarksOnlyServedConversations(t *testing.T) {
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	r.sessions["s1"] = &sessionRecord{
+		OwnerHub: "hub-a",
+		Served:   map[string]string{"parent": "node-c"},
+		Boot:     r.boot,
+		Epoch:    1,
+	}
+	r.SetLinkHealthy("hub-a", false)
+	if _, moved, blocked := r.Target("s1", "sub", 100); blocked || moved {
+		t.Fatalf("new conversation moved=%v blocked=%v; want a first placement", moved, blocked)
+	}
+	rec, _ := r.snapshot("s1")
+	if rec.moved("sub") {
+		t.Fatal("a never-served conversation was marked moved")
+	}
+	if !rec.moved("parent") {
+		t.Fatal("the served parent conversation was not marked moved")
+	}
+}
+
+// A3-C1: a dial failure writes nothing, so a short first prompt is a normal
+// first placement and must not become a 503.
+func TestDialFailureShortPromptFirstPlacement(t *testing.T) {
+	var calls int32
+	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("dial tcp: connection refused")
+	})}
+	linkB := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
+	router := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	router.SessionHeader = "X-Opencode-Session"
+	router.Rnd = func() float64 { return 0 }
+	sess, err := router.JoinLink(context.Background(), linkB, HelloInfo{
+		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	laptopEdge := newEdge(t, "laptop", laptopUp.srv.URL)
+	laptopEdge.SetForwarder(router)
+
+	body := `{"model":"m","messages":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "s1")
+	laptopEdge.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dial-failure first prompt = %d; want 200, not 503", rec.Code)
+	}
+	if got := string(<-b.up.bodies); got != body {
+		t.Fatalf("hub body = %q; want the raw first placement", got)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor called %d times for a first placement", got)
+	}
+}
+
+// A3-C1: a transport error after the request was written is a move, so a short
+// prompt is refused rather than sent raw.
+func TestWrittenTransportErrorShortPromptIs503(t *testing.T) {
+	var calls int32
+	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		markWrote(req)
+		return nil, fmt.Errorf("connection reset")
+	})}
+	linkB := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
+	router := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	router.SessionHeader = "X-Opencode-Session"
+	router.Rnd = func() float64 { return 0 }
+	sess, err := router.JoinLink(context.Background(), linkB, HelloInfo{
+		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	laptopEdge := newEdge(t, "laptop", laptopUp.srv.URL)
+	laptopEdge.SetForwarder(router)
+
+	body := `{"model":"m","messages":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "s1")
+	laptopEdge.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("written-error short prompt = %d; want 503", rec.Code)
+	}
+	select {
+	case got := <-b.up.bodies:
+		t.Fatalf("the new account saw the short moved prompt (%q)", got)
+	default:
+	}
+}
+
+// B3-C2: when no retry target exists, the first response body is still written
+// even if the body's Close would break later reads.
+func TestFinalUnretriedResponseBodyIsIntact(t *testing.T) {
+	body := "compaction unavailable for a move\n"
+	var closed bool
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{"Content-Length": []string{fmt.Sprintf("%d", len(body))}},
+			Body:       &closeBreakingBody{data: []byte(body), closed: &closed},
+		}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	owner, _, _ := r.Target("s1", "s1", 100)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	rec := httptest.NewRecorder()
+	r.Forward(rec, req, []byte(`{}`), owner)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503", rec.Code)
+	}
+	if got := rec.Body.String(); got != body {
+		t.Fatalf("body = %q; want the full %q", got, body)
+	}
+	if !closed {
+		t.Fatal("the final response body was not closed")
+	}
+}
+
+type closeBreakingBody struct {
+	data   []byte
+	pos    int
+	closed *bool
+}
+
+func (b *closeBreakingBody) Read(p []byte) (int, error) {
+	if *b.closed {
+		return 0, fmt.Errorf("body closed")
+	}
+	if b.pos >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.pos:])
+	b.pos += n
+	return n, nil
+}
+
+func (b *closeBreakingBody) Close() error {
+	*b.closed = true
+	return nil
+}
+
+func markWrote(req *http.Request) {
+	if tr := httptrace.ContextClientTrace(req.Context()); tr != nil && tr.WroteRequest != nil {
+		tr.WroteRequest(httptrace.WroteRequestInfo{})
 	}
 }
 
