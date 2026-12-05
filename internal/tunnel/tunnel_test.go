@@ -83,6 +83,60 @@ func TestStreamsWithoutBuffering(t *testing.T) {
 	}
 }
 
+// TestServeMarksRequestsRelayed checks that a request arriving over a tunnel is
+// marked, so the edge can tell it from a local client request without a header.
+func TestServeMarksRequestsRelayed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	got := make(chan bool, 1)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- Relayed(r.Context())
+		w.WriteHeader(http.StatusOK)
+	})
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		s, err := Wrap(conn)
+		if err != nil {
+			return
+		}
+		_ = s.Serve(h)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := Dial(ctx, ln.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	client := &http.Client{Transport: sess.Transport()}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://node/status", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	select {
+	case v := <-got:
+		if !v {
+			t.Fatal("tunnel request was not marked relayed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("request never reached the node")
+	}
+}
+
 // TestRequestReachesNode checks that the method, path, headers and body survive.
 func TestRequestReachesNode(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

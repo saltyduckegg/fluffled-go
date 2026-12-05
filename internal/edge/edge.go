@@ -18,25 +18,40 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/config"
-	"github.com/lizz/Trinitydeepseek1017/internal/meter"
-	"github.com/lizz/Trinitydeepseek1017/internal/session"
+	"github.com/lizz/fluffle/internal/config"
+	"github.com/lizz/fluffle/internal/meter"
+	"github.com/lizz/fluffle/internal/session"
+	"github.com/lizz/fluffle/internal/tunnel"
 )
 
 const tailLimit = 256 * 1024
 
-// HeaderForwarded marks a request that arrived from another node. It is removed
-// before the request goes upstream.
-const HeaderForwarded = "X-Trinity-Forwarded"
-
-// HeaderRelay marks a request a node asks the hub to route.
-const HeaderRelay = "X-Trinity-Relay"
-
-// Forwarder moves a session to another node.
 // HeaderMoved marks a request whose session the router moved off the account
 // that was serving it because that account ran low. A manual model switch never
 // carries it, so that kind of arrival keeps its full prefix.
-const HeaderMoved = "X-Trinity-Moved"
+const HeaderMoved = "X-Fluffle-Moved"
+
+// LegacyHeaderMoved is the pre-rename move marker. It is still read and written
+// while older nodes are connected; remove it once every node runs this build.
+const LegacyHeaderMoved = "X-Trinity-Moved"
+
+// LegacyHeaderForwarded is the pre-rename relay marker. A new node reads it so
+// an old hub can still send traffic; the new hub writes it to an old peer.
+const LegacyHeaderForwarded = "X-Trinity-Forwarded"
+
+// Moved reports whether h carries the move marker, current or legacy.
+func Moved(h http.Header) bool {
+	return h.Get(HeaderMoved) == "1" || h.Get(LegacyHeaderMoved) == "1"
+}
+
+// SetMoved marks h as a quota move. Both names are set so a node on the old
+// build understands it during a rolling upgrade.
+func SetMoved(h http.Header) {
+	h.Set(HeaderMoved, "1")
+	h.Set(LegacyHeaderMoved, "1")
+}
+
+// Forwarder moves a session to another node.
 
 type Forwarder interface {
 	// Target is where the session belongs; "" means here. moved reports that an
@@ -110,15 +125,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Only traffic relayed from another node is re-identified. A session this
-	// node started keeps the id OpenCode sent.
-	forwarded := r.Header.Get(HeaderForwarded) == "1"
+	// node started keeps the id OpenCode sent. The tunnel mark is authoritative;
+	// the legacy header only keeps an old hub or peer working.
+	forwarded := tunnel.Relayed(r.Context()) || r.Header.Get(LegacyHeaderForwarded) == "1"
 	sid := r.Header.Get("X-Opencode-Session")
 
 	// A session that already lives elsewhere goes there, before anything else.
 	if fwd := e.forwarder(); !forwarded && fwd != nil {
 		if peer, moved := fwd.Target(sid, len(body)/4); peer != "" {
 			if moved {
-				r.Header.Set(HeaderMoved, "1")
+				SetMoved(r.Header)
 			}
 			if fwd.Forward(w, r, body, peer) {
 				return
@@ -166,6 +182,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = resp.Body.Close()
 			if !shortTermLimit(peek) {
 				if peer := fwd.Failover(r.Context(), sid); peer != "" {
+					// The plan is spent, so this is a quota move: the hub must
+					// leave this account and summarize the prefix.
+					SetMoved(r.Header)
 					if fwd.Forward(w, r, body, peer) {
 						return
 					}
@@ -266,9 +285,11 @@ func shortTermLimit(body []byte) bool {
 }
 
 // stripInternal removes headers that belong to this network, not to the request.
+// Both prefixes go while old nodes are still connected.
 func stripInternal(h http.Header) {
 	for k := range h {
-		if strings.HasPrefix(strings.ToLower(k), "x-trinity-") {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-fluffle-") || strings.HasPrefix(lk, "x-trinity-") {
 			delete(h, k)
 		}
 	}

@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/edge"
-	"github.com/lizz/Trinitydeepseek1017/internal/health"
-	"github.com/lizz/Trinitydeepseek1017/internal/tunnel"
+	"github.com/lizz/fluffle/internal/edge"
+	"github.com/lizz/fluffle/internal/health"
+	"github.com/lizz/fluffle/internal/tunnel"
 )
 
 // NodeRouter decides where a session runs.
@@ -207,7 +207,11 @@ func (r *NodeRouter) Failover(ctx context.Context, session string) string {
 	return ""
 }
 
-// Forward sends the request to a peer through the hub.
+// legacyRelay asks an old hub to route this request. A new hub routes every
+// non-control tunnel request anyway, so remove this once every hub is upgraded.
+const legacyRelay = "X-Trinity-Relay"
+
+// Forward sends the request to the hub, which decides which node serves it.
 func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []byte, peer string) bool {
 	out, err := http.NewRequestWithContext(req.Context(), req.Method, "http://"+peer+req.URL.RequestURI(), bytes.NewReader(body))
 	if err != nil {
@@ -215,9 +219,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		return true
 	}
 	copyHeader(out.Header, req.Header)
-	out.Header.Set(edge.HeaderRelay, "1")
-	out.Header.Set("X-Trinity-Prefer", peer)
-	out.Header.Del(edge.HeaderForwarded)
+	out.Header.Set(legacyRelay, "1")
+	out.Header.Del(edge.LegacyHeaderForwarded)
 	out.Header.Del("Authorization")
 	edge.StripHopByHop(out.Header)
 

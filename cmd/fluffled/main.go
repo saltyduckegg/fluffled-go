@@ -1,4 +1,4 @@
-// Command noded is the daemon every node runs.
+// Command fluffled is the daemon every node runs.
 //
 // As a node it serves the local OpenCode client, forwards to the Go service
 // with its own key, and moves sessions when the numbers favour it. As a hub it
@@ -15,15 +15,15 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/compact"
-	"github.com/lizz/Trinitydeepseek1017/internal/config"
-	"github.com/lizz/Trinitydeepseek1017/internal/edge"
-	"github.com/lizz/Trinitydeepseek1017/internal/health"
-	"github.com/lizz/Trinitydeepseek1017/internal/relay"
-	"github.com/lizz/Trinitydeepseek1017/internal/status"
-	"github.com/lizz/Trinitydeepseek1017/internal/tlsutil"
-	"github.com/lizz/Trinitydeepseek1017/internal/tunnel"
-	"github.com/lizz/Trinitydeepseek1017/internal/usage"
+	"github.com/lizz/fluffle/internal/compact"
+	"github.com/lizz/fluffle/internal/config"
+	"github.com/lizz/fluffle/internal/edge"
+	"github.com/lizz/fluffle/internal/health"
+	"github.com/lizz/fluffle/internal/relay"
+	"github.com/lizz/fluffle/internal/status"
+	"github.com/lizz/fluffle/internal/tlsutil"
+	"github.com/lizz/fluffle/internal/tunnel"
+	"github.com/lizz/fluffle/internal/usage"
 )
 
 const statusTTL = 20 * time.Minute

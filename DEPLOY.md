@@ -1,4 +1,9 @@
-# Deployment
+# Fluffle deployment
+
+Fluffle is the project name. The running deployment still uses the pre-rename
+`noded` binaries and the `TrinityNode` / `trinity-node` service names; those
+operational names are unchanged for now. New builds are `fluffled`, and the
+commands below use the new name.
 
 ## Current deployment
 
@@ -37,17 +42,25 @@ the laptop node in 0.5 s without touching it. 24 parallel requests all returned
 Rebuild and redeploy:
 
 ```sh
-go build -o bin/noded.exe ./cmd/noded                                  # laptop
-GOOS=linux GOARCH=amd64 go build -o bin/noded-linux-amd64 ./cmd/noded  # hub, node-c
-scp bin/noded-linux-amd64 zhangyz@101.200.36.237:trinity/noded-linux-amd64.new
+go build -o bin/fluffled.exe ./cmd/fluffled                                  # laptop
+GOOS=linux GOARCH=amd64 go build -o bin/fluffled-linux-amd64 ./cmd/fluffled  # hub, node-c
+```
+
+The build target is `fluffled`. The running services still look for `noded`, so
+until the unit and task names are renamed together, deploy the new build under
+the existing `noded` file name:
+
+```sh
+scp bin/fluffled-linux-amd64 zhangyz@101.200.36.237:trinity/noded-linux-amd64.new
 ssh zhangyz@101.200.36.237 'cd ~/trinity && chmod +x noded-linux-amd64.new && \
   mv noded-linux-amd64 noded-linux-amd64.prev && mv noded-linux-amd64.new noded-linux-amd64 && \
   pkill -f "noded-linux-amd64 -config" && \
   setsid ./noded-linux-amd64 -config config.json >> hub.log 2>&1 &'
 ```
 
-For node-c, copy the same binary through the hub and swap it the same way, then
-`systemctl --user restart trinity-node`.
+On the laptop, stop `TrinityNode`, copy `bin\fluffled.exe` over `bin\noded.exe`,
+and start the task again. For node-c, copy the same binary through the hub and
+swap it the same way, then `systemctl --user restart trinity-node`.
 
 ## Sealed keys
 
@@ -65,8 +78,10 @@ schtasks /Change /TN "TrinityNode" ...   # set the variable for the task
 ```
 
 The file holds a `trinity-key-v1` header, a PBKDF2 salt, an AES-GCM nonce and
-the sealed key; the passphrase itself is never written to disk. A plain file is
-still accepted, so sealing is opt-in per node.
+the sealed key; the passphrase itself is never written to disk. The header and
+the `TRINITY_KEY_PASSPHRASE` variable keep their old names so existing sealed
+files and scheduled tasks keep working. A plain file is still accepted, so
+sealing is opt-in per node.
 
 ## Where sessions run
 
@@ -127,10 +142,12 @@ the request to the next peer.
 ## 1. Build
 
 ```sh
-go build -o bin/noded ./cmd/noded
+go build -o bin/fluffled ./cmd/fluffled
 ```
 
-Copy `bin/noded` to every machine. Only `noded` is needed at runtime.
+Copy `bin/fluffled` to every machine. Only the daemon binary is needed at
+runtime. The standing deployment still installs it as `noded` so the existing
+unit and task keep working.
 
 ## 2. Config
 
@@ -206,7 +223,7 @@ An empty `fingerprint` still encrypts, but does not authenticate the hub. Set it
 ```jsonc
 {
   "provider": {
-    "trinity": {
+    "fluffle": {
       "npm": "@ai-sdk/openai-compatible",
       "options": { "baseURL": "http://127.0.0.1:8787/v1", "apiKey": "local" },
       "models": { "deepseek-v4.1-flash": {} }
@@ -215,7 +232,8 @@ An empty `fingerprint` still encrypts, but does not authenticate the hub. Set it
 }
 ```
 
-`apiKey` is a placeholder: the node replaces it with its own key.
+`apiKey` is a placeholder: the node replaces it with its own key. The provider
+key is a local label, so an existing client using `trinity` keeps working.
 
 ## 4. Check it
 
@@ -237,12 +255,12 @@ systemd, on each Linux machine:
 
 ```ini
 [Unit]
-Description=trinity node
+Description=Fluffle node
 After=network-online.target
 
 [Service]
-WorkingDirectory=/opt/trinity
-ExecStart=/opt/trinity/bin/noded -config /opt/trinity/config.json
+WorkingDirectory=/opt/fluffle
+ExecStart=/opt/fluffle/bin/fluffled -config /opt/fluffle/config.json
 Restart=always
 RestartSec=5
 
@@ -250,11 +268,14 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
+The standing deployment keeps the pre-rename `trinity-node` unit and the
+`/home/trinity` paths; the block above is for a fresh install.
+
 Windows, as a scheduled task at logon:
 
 ```powershell
-schtasks /Create /TN trinity /SC ONLOGON /RL LIMITED `
-  /TR "C:\trinity\bin\noded.exe -config C:\trinity\config.json"
+schtasks /Create /TN FluffleNode /SC ONLOGON /RL LIMITED `
+  /TR "C:\fluffle\bin\fluffled.exe -config C:\fluffle\config.json"
 ```
 
 ## Routing
@@ -272,8 +293,10 @@ session, transport is the path the request takes to reach it.
 - **Status.** A peer's status is read over its own tunnel with `GET /status`,
   cached for 20 minutes.
 - **Path.** A node behind NAT is only reachable through its hub, so the hub
-  relays once. A relayed request carries `X-Trinity-Forwarded` and is never
-  relayed again, so two nodes at their limits cannot bounce it back and forth.
+  relays once. A request that arrives over a node's tunnel is identified by
+  that authenticated tunnel, not by a header, and is never bounced back and
+  forth between two nodes at their limits. The only internal header is
+  `X-Fluffle-Moved`, which marks a quota move so the hub summarizes it.
 
 A session that has moved stays where it moved to; only the node serving it can
 move it again, using the same rules.
@@ -366,8 +389,9 @@ showed `DIRECT` in Clash's connection list.
 
 - The key file is read from disk and never leaves the machine. Use `0600`.
 - The tunnel is TLS, authenticated by a pinned certificate and a shared token.
-- Relayed requests carry an internal marker that is stripped before anything
-  goes upstream.
+- A relayed request is identified by the authenticated tunnel, not by a
+  client-supplied header. The move flag is stripped before anything goes
+  upstream.
 - A relayed request is never relayed again: one hop, so two nodes hitting their
   limits at once cannot loop.
 

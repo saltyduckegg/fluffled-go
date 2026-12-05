@@ -1,9 +1,14 @@
-# Trinitydeepseek1017
+# Fluffle
 
 A router for OpenCode Go that lets several accounts on several machines share
 traffic without any key leaving the machine that owns it. Each request is served
 by a node using its own credential, so an account never sees another account's
 egress address.
+
+Fluffle is the project name; new builds are `fluffled`. The already-deployed
+service names and a few legacy wire identifiers are unchanged for now, because
+renaming them would force a coordinated redeploy (see
+[Compatibility](#compatibility)).
 
 ```
 laptop ──TLS──▶ hub (public) ──▶ opencode.ai
@@ -37,7 +42,7 @@ locally with its own key while the tunnel is down.
 ## Layout
 
 ```
-cmd/noded/        the daemon; the config's role selects hub or node
+cmd/fluffled/     the daemon; the config's role selects hub or node
 cmd/keytool/      seals a credential file with a passphrase
 cmd/probe/        M0 traffic probe, kept for diagnosing the upstream
 cmd/sim/          routing simulation
@@ -58,8 +63,8 @@ See [DEPLOY.md](DEPLOY.md) for the topology and the deployed builds, and
 [CLIENT.md](CLIENT.md) for pointing an OpenCode client at a node.
 
 ```sh
-go build -o bin/noded ./cmd/noded
-./bin/noded -config config.json
+go build -o bin/fluffled ./cmd/fluffled
+./bin/fluffled -config config.json
 curl http://127.0.0.1:8787/status
 ```
 
@@ -69,3 +74,17 @@ curl http://127.0.0.1:8787/status
 go vet ./...
 go test ./...
 ```
+
+## Compatibility
+
+The rename is deliberately partial. The running deployment still uses the
+pre-rename `noded` binaries, the `TrinityNode` scheduled task, the
+`trinity-node` systemd unit, and the `/home/trinity` paths on node-c. Sealed key
+files still start with `trinity-key-v1`, and the passphrase variable is still
+`TRINITY_KEY_PASSPHRASE`.
+
+On the wire, a relayed request is now identified by the authenticated tunnel
+rather than by a synthetic header. The only internal header left is
+`X-Fluffle-Moved`, which marks a quota move; the old `X-Trinity-Moved` is still
+read and written while older nodes are connected. Remove the legacy names once
+every node runs this build.

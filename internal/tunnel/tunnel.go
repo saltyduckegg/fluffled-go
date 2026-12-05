@@ -56,12 +56,36 @@ func Wrap(conn net.Conn) (*Session, error) {
 func (s *Session) Close() error { return s.inner.Close() }
 
 // Serve runs an HTTP server over every stream the peer opens.
+//
+// Every request that arrives here came from the peer, so it is marked as
+// relayed. The edge uses that mark instead of a synthetic "forwarded" header:
+// the identity of the sender is the authenticated tunnel, not something the
+// client can put in a header.
 func (s *Session) Serve(h http.Handler) error {
 	srv := &http.Server{
-		Handler:           h,
+		Handler:           markRelayed(h),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	return srv.Serve(&streamListener{s: s.inner})
+}
+
+type relayedKey struct{}
+
+// WithRelayed marks a request as having arrived over a tunnel.
+func WithRelayed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, relayedKey{}, true)
+}
+
+// Relayed reports whether a request arrived over a tunnel.
+func Relayed(ctx context.Context) bool {
+	ok, _ := ctx.Value(relayedKey{}).(bool)
+	return ok
+}
+
+func markRelayed(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r.WithContext(WithRelayed(r.Context())))
+	})
 }
 
 // Transport returns an HTTP transport that opens a stream per request.

@@ -1,7 +1,7 @@
-# 接入说明书：让 OpenCode 走本机路由器
+# 接入说明书：让 OpenCode 走本机 Fluffle 节点
 
-这份文档给"要在某台机器上把 OpenCode 指到 trinity 节点"的 AI 或人看。
-一句话：**客户端不再直连 opencode.ai，而是连本机 127.0.0.1 上的 noded；真实 key 只在 noded 里，客户端用占位符。**
+这份文档给"要在某台机器上把 OpenCode 指到 Fluffle 节点"的 AI 或人看。
+一句话：**客户端不再直连 opencode.ai，而是连本机 127.0.0.1 上的 fluffled（老部署里进程名仍是 noded）；真实 key 只在节点进程里，客户端用占位符。**
 
 ---
 
@@ -51,8 +51,8 @@ schtasks /Query /TN TrinityNode
 ```json
 {
   "providers": {
-    "trinity": {
-      "name": "Trinity Router",
+    "fluffle": {
+      "name": "Fluffle Router",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://127.0.0.1:18787/v1",
@@ -87,6 +87,7 @@ schtasks /Query /TN TrinityNode
 - 模型 id 必须和上游一致：`deepseek-v4.1-flash`。改名字但 id 不对会 404。
 - `capabilities` / `compatibility` / `limit` 照抄。`reasoning_content` 和 `max_tokens` 这两个兼容字段不对，推理内容会丢或者请求被拒。
 - 不需要自己加任何 `X-Opencode-*` 头，OpenCode 自己会带。
+- `providers` 下的 `"fluffle"` 只是本地标签；已经用 `"trinity"` 的配置不用改，改名不影响请求。
 
 ---
 
@@ -129,6 +130,8 @@ curl -s http://127.0.0.1:18787/v1/chat/completions \
 | 首轮很慢（3~5 秒） | 刚好触发迁移压缩 | 正常，同一会话后续请求是毫秒级 |
 | 一直 `forwarded` 到别的节点 | 本机 headroom 低于阈值 | 正常行为；想看细节看节点日志 |
 | 端口被占用 | 该机器上已有服务占用 | 换一个空闲端口，改 config 的 `listen` 和客户端 `baseURL` |
+
+`trinity-node` / `TrinityNode` 是现存部署的服务名，暂时保留；改名时和 unit / 计划任务一起改。
 
 ---
 

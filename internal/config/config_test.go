@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/secret"
+	"github.com/lizz/fluffle/internal/secret"
 )
 
 func TestMoveDefaults(t *testing.T) {

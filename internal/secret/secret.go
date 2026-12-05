@@ -21,6 +21,7 @@ import (
 )
 
 // Magic marks an encrypted file. Anything else is treated as a plain key.
+// The name is retained so existing sealed files keep opening.
 const Magic = "trinity-key-v1"
 
 const (

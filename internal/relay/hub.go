@@ -17,11 +17,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/compact"
-	"github.com/lizz/Trinitydeepseek1017/internal/config"
-	"github.com/lizz/Trinitydeepseek1017/internal/edge"
-	"github.com/lizz/Trinitydeepseek1017/internal/health"
-	"github.com/lizz/Trinitydeepseek1017/internal/tunnel"
+	"github.com/lizz/fluffle/internal/compact"
+	"github.com/lizz/fluffle/internal/config"
+	"github.com/lizz/fluffle/internal/edge"
+	"github.com/lizz/fluffle/internal/health"
+	"github.com/lizz/fluffle/internal/tunnel"
 )
 
 // Hub routes requests for its nodes.
@@ -34,6 +34,7 @@ type Hub struct {
 	mu        sync.Mutex
 	tokens    map[string]string // token -> node id
 	links     map[string]*link  // node id -> session
+	bySession map[*tunnel.Session]string
 	priority  []string
 	affinity  map[string]string // session -> node id, "" is the hub
 	order     []string          // sessions in the order they were first seen
@@ -68,6 +69,7 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(c
 		targetPct:  targetPct,
 		tokens:     map[string]string{},
 		links:      map[string]*link{},
+		bySession:  map[*tunnel.Session]string{},
 		affinity:   map[string]string{},
 		cached:     map[string]statusEntry{},
 		compactor:  compactor,
@@ -146,6 +148,13 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (health.Status, bool) 
 
 // bestNode picks the node that most needs traffic, the hub included.
 func (h *Hub) bestNode(ctx context.Context) (string, bool) {
+	return h.bestNodeExcept(ctx, "")
+}
+
+// bestNodeExcept is bestNode without skip. A session that a node is moving
+// away from must not be placed back on that node, even if its cached status
+// still looks usable.
+func (h *Hub) bestNodeExcept(ctx context.Context, skip string) (string, bool) {
 	now := time.Now()
 	best, bestPace := "", -1.0
 
@@ -154,6 +163,11 @@ func (h *Hub) bestNode(ctx context.Context) (string, bool) {
 	h.mu.Unlock()
 
 	for _, id := range ids {
+		// "" is the hub itself and also means "skip nothing"; a moved session
+		// always comes from a named node, so this is unambiguous.
+		if skip != "" && id == skip {
+			continue
+		}
 		s, ok := h.statusOf(ctx, id)
 		if !ok || !health.Usable(s, 0.02) {
 			continue
@@ -233,6 +247,11 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session string, bo
 
 // ServeSession handles one node's tunnel until it closes.
 func (h *Hub) ServeSession(sess *tunnel.Session) error {
+	defer func() {
+		h.mu.Lock()
+		delete(h.bySession, sess)
+		h.mu.Unlock()
+	}()
 	return sess.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.serve(w, r, sess)
 	}))
@@ -244,11 +263,18 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		h.hello(w, r, sess)
 	case r.URL.Path == "/status" && h.Status != nil:
 		h.Status.ServeHTTP(w, r)
-	case r.Header.Get(edge.HeaderRelay) == "1":
-		h.route(w, r)
 	default:
-		h.edge.ServeHTTP(w, r)
+		// Everything else that arrives over a node's tunnel is a relay request.
+		// The tunnel is the authenticated source, so no source header is needed.
+		h.route(w, r, sess)
 	}
+}
+
+// sourceOf returns the node id that owns a tunnel, or "" before /hello.
+func (h *Hub) sourceOf(sess *tunnel.Session) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.bySession[sess]
 }
 
 type hello struct {
@@ -273,6 +299,7 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 
 	h.mu.Lock()
 	h.links[msg.ID] = &link{sess: sess, tr: sess.Transport()}
+	h.bySession[sess] = msg.ID
 	h.mu.Unlock()
 
 	log.Printf("hub: node %q connected", msg.ID)
@@ -281,18 +308,32 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 }
 
 // route sends a relayed request to the node that most needs the traffic. A
-// session keeps the node it was placed on while that node has room.
-func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
+// session keeps the node it was placed on while that node has room. A quota
+// move is different: the session leaves its current node, so the hub forgets
+// the old affinity and places it again without that node.
+func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	r.Header.Del(edge.HeaderRelay)
 	r.Header.Del("Authorization")
+	r.Header.Del(legacyRelay)
 	session := r.Header.Get("X-Opencode-Session")
+	moved := edge.Moved(r.Header)
+	source := h.sourceOf(sess)
 
-	target, ok := h.targetFor(r.Context(), session)
+	var target string
+	var ok bool
+	if moved {
+		h.forget(session)
+		target, ok = h.bestNodeExcept(r.Context(), source)
+		if ok {
+			h.remember(session, target)
+		}
+	} else {
+		target, ok = h.targetFor(r.Context(), session)
+	}
 	if !ok {
 		http.Error(w, "every node is out of headroom", http.StatusTooManyRequests)
 		return
@@ -316,20 +357,21 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request) {
 
 // serveHere sends the request upstream with this hub's own key.
 func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session string, body []byte) {
-	moved := r.Header.Get(edge.HeaderMoved) == "1"
+	moved := edge.Moved(r.Header)
 	next, ok := h.prepare(w, r, session, body, moved)
 	if !ok {
 		return
 	}
-	clone := r.Clone(r.Context())
+	clone := r.Clone(tunnel.WithRelayed(r.Context()))
 	clone.Body = io.NopCloser(bytes.NewReader(next))
 	clone.Header = r.Header.Clone()
-	clone.Header.Set(edge.HeaderForwarded, "1")
+	clone.Header.Del(edge.HeaderMoved)
+	clone.Header.Del(edge.LegacyHeaderMoved)
 	h.edge.ServeHTTP(w, clone)
 }
 
-// servePeer hands the request to another node. Handing a session over is a
-// move, so the peer gets a summary instead of the original prefix.
+// servePeer hands the request to another node. A quota move is summarized so
+// the peer never receives the original prefix; a first placement is not.
 func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session string, body []byte, id string) bool {
 	h.mu.Lock()
 	l := h.links[id]
@@ -338,7 +380,9 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session string, 
 		return false
 	}
 
-	next, ok := h.prepare(w, r, session, body, true)
+	// Only a quota move is summarized. A new session placed on a peer for the
+	// first time keeps its full prefix; no account has seen it yet.
+	next, ok := h.prepare(w, r, session, body, edge.Moved(r.Header))
 	if !ok {
 		return true
 	}
@@ -347,7 +391,11 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session string, 
 		return false
 	}
 	copyHeader(req.Header, r.Header)
-	req.Header.Set(edge.HeaderForwarded, "1")
+	req.Header.Del(edge.HeaderMoved)
+	req.Header.Del(edge.LegacyHeaderMoved)
+	// The new peer reads the tunnel mark; the legacy header keeps an old peer
+	// from trying to move the request again.
+	req.Header.Set(edge.LegacyHeaderForwarded, "1")
 	edge.StripHopByHop(req.Header)
 
 	resp, err := l.tr.RoundTrip(req)

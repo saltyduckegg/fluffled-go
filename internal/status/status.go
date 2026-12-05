@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/meter"
+	"github.com/lizz/fluffle/internal/meter"
 )
 
 // Spend is what this process has counted since it started, from the per-request

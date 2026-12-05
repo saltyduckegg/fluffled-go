@@ -11,8 +11,8 @@ import (
 	"log"
 	"os"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/config"
-	"github.com/lizz/Trinitydeepseek1017/internal/secret"
+	"github.com/lizz/fluffle/internal/config"
+	"github.com/lizz/fluffle/internal/secret"
 )
 
 func main() {

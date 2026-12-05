@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/health"
-	"github.com/lizz/Trinitydeepseek1017/internal/secret"
-	"github.com/lizz/Trinitydeepseek1017/internal/session"
+	"github.com/lizz/fluffle/internal/health"
+	"github.com/lizz/fluffle/internal/secret"
+	"github.com/lizz/fluffle/internal/session"
 )
 
 // Peer is another node the hub may relay to.
@@ -188,6 +188,8 @@ func (c *Config) validate() error {
 }
 
 // PassphraseEnv names the environment variable holding the key passphrase.
+// The TRINITY_ name is retained so existing scheduled tasks and units keep
+// working; it is an operational identifier, not the project name.
 const PassphraseEnv = "TRINITY_KEY_PASSPHRASE"
 
 // ReadSecret reads a credential file, decrypting it when it is sealed. A plain

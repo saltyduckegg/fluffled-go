@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/config"
+	"github.com/lizz/fluffle/internal/config"
 )
 
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
@@ -86,6 +86,9 @@ func TestSpentPlanFailsOver(t *testing.T) {
 
 	if !fwd.called {
 		t.Fatal("a spent plan did not switch accounts")
+	}
+	if fwd.header != "1" {
+		t.Fatalf("a spent plan did not mark the quota move: %q", fwd.header)
 	}
 }
 

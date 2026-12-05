@@ -20,8 +20,9 @@ and the same prices. Reasoning is read from `reasoning_content`.
 
 ## Before you start
 
-The endpoint only exists if a router process (`noded`) is running on the same
-machine. Check it:
+The endpoint only exists if a router process is running on the same machine:
+`fluffled` in a new install, or the pre-rename `noded` on the standing
+deployment. Check it:
 
 ```bash
 curl -s -m 5 http://127.0.0.1:8787/healthz

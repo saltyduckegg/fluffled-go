@@ -8,8 +8,8 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/tlsutil"
-	"github.com/lizz/Trinitydeepseek1017/internal/tunnel"
+	"github.com/lizz/fluffle/internal/tlsutil"
+	"github.com/lizz/fluffle/internal/tunnel"
 )
 
 // Join dials the hub, introduces this node, and returns the live session.

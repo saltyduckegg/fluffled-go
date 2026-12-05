@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lizz/Trinitydeepseek1017/internal/config"
-	"github.com/lizz/Trinitydeepseek1017/internal/edge"
-	"github.com/lizz/Trinitydeepseek1017/internal/health"
-	"github.com/lizz/Trinitydeepseek1017/internal/tlsutil"
-	"github.com/lizz/Trinitydeepseek1017/internal/tunnel"
+	"github.com/lizz/fluffle/internal/config"
+	"github.com/lizz/fluffle/internal/edge"
+	"github.com/lizz/fluffle/internal/health"
+	"github.com/lizz/fluffle/internal/tlsutil"
+	"github.com/lizz/fluffle/internal/tunnel"
 )
 
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
@@ -131,7 +131,7 @@ func TestForwardedRequestNeverMovesAgain(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-	req.Header.Set(edge.HeaderForwarded, "1")
+	req = req.WithContext(tunnel.WithRelayed(req.Context()))
 	nodeEdge.ServeHTTP(rec, req)
 
 	if moved {
@@ -217,6 +217,25 @@ func TestHubPlacesNewSessionOnTheUrgentNode(t *testing.T) {
 	h.mu.Unlock()
 	if got, _ := h.targetFor(context.Background(), "s1"); got != "peer" {
 		t.Fatalf("session moved to %q, want peer", got)
+	}
+}
+
+// A session that is moving away from a node must not be placed back on it.
+func TestBestNodeExceptSkipsTheMovingNode(t *testing.T) {
+	h := &Hub{
+		status:    hubStatus(0.99, 0.01),
+		targetPct: 0.90,
+		affinity:  map[string]string{},
+		cached: map[string]statusEntry{
+			"a": {s: statusAt(0.10, 0.80), at: time.Now()},
+			"b": {s: statusAt(0.20, 0.70), at: time.Now()},
+		},
+		priority: []string{"a", "b"},
+	}
+
+	got, ok := h.bestNodeExcept(context.Background(), "a")
+	if !ok || got != "b" {
+		t.Fatalf("placement = %q, %v; want b", got, ok)
 	}
 }
 

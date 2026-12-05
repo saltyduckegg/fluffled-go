@@ -41,6 +41,8 @@ func create(certPath, keyPath string) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
+	// The common name stays "trinity-hub": it is baked into the deployed
+	// certificate, and every node pins that certificate's fingerprint.
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: "trinity-hub"},
