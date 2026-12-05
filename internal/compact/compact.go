@@ -1,8 +1,8 @@
 // Package compact rewrites a conversation into a summary plus its recent turns.
 //
-// It exists so that a session that outgrows one Go key never reaches the next
-// key as the same long prefix: the key sees a summary, not the original. The
-// summary is produced once and reused, so later turns cost nothing extra.
+// It exists so that a session that outgrows one upstream key never reaches the
+// next key as the same long prefix: the key sees a summary, not the original.
+// The summary is produced once and reused, so later turns cost nothing extra.
 package compact
 
 import (
@@ -39,7 +39,7 @@ Keep, and do not omit:
 Drop greetings, repeated tool output and superseded plans.
 Write terse markdown.`
 
-// Client talks to a MiniMax-compatible endpoint.
+// Client talks to an OpenAI-compatible summariser endpoint.
 type Client struct {
 	Base  string
 	Key   string

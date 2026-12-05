@@ -1,8 +1,10 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +22,8 @@ type recordingFwd struct {
 	called       bool
 	failover     bool
 	header       string
+	userAgent    string
+	client       string
 	affinity     string
 	conversation string
 }
@@ -36,6 +40,8 @@ func (f *recordingFwd) Failover(context.Context, string) string {
 func (f *recordingFwd) Forward(w http.ResponseWriter, r *http.Request, body []byte, peer string) bool {
 	f.called = true
 	f.header = r.Header.Get(HeaderMoved)
+	f.userAgent = r.Header.Get("User-Agent")
+	f.client = r.Header.Get("X-Opencode-Client")
 	w.WriteHeader(http.StatusOK)
 	return true
 }
@@ -49,14 +55,14 @@ func TestBurstLimitIsPassedThrough(t *testing.T) {
 	defer up.Close()
 
 	fwd := &recordingFwd{moved: true, failoverTo: "hub"}
-	e, err := New(&config.Config{KeyID: "n", Upstream: up.URL, PathPrefix: "", SessionSalt: testSalt}, "k")
+	e, err := New(&config.Config{KeyID: "n", Provider: config.Provider{BaseURL: up.URL, SessionHeader: "X-Session-Id"}, SessionSalt: testSalt}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.Fwd = fwd
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
-	req.Header.Set("X-Opencode-Session", "sess-1")
+	req.Header.Set("X-Session-Id", "sess-1")
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
 
@@ -80,14 +86,14 @@ func TestSpentPlanFailsOver(t *testing.T) {
 	defer up.Close()
 
 	fwd := &recordingFwd{moved: true, failoverTo: "hub"}
-	e, err := New(&config.Config{KeyID: "n", Upstream: up.URL, PathPrefix: "", SessionSalt: testSalt}, "k")
+	e, err := New(&config.Config{KeyID: "n", Provider: config.Provider{BaseURL: up.URL, SessionHeader: "X-Session-Id"}, SessionSalt: testSalt}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.Fwd = fwd
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
-	req.Header.Set("X-Opencode-Session", "sess-1")
+	req.Header.Set("X-Session-Id", "sess-1")
 	e.ServeHTTP(httptest.NewRecorder(), req)
 
 	if !fwd.called {
@@ -95,6 +101,42 @@ func TestSpentPlanFailsOver(t *testing.T) {
 	}
 	if fwd.header != "1" {
 		t.Fatalf("a spent plan did not mark the quota move: %q", fwd.header)
+	}
+}
+
+// The serving node marks a relayed response with its own id, and the request
+// marker that asked for it never reaches the upstream.
+func TestServedByHeaderIsSetAndTheMarkerIsStripped(t *testing.T) {
+	var sawWant string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawWant = r.Header.Get(HeaderWantServedBy)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		ID:    "node-c",
+		KeyID: "node-c",
+		Provider: config.Provider{
+			BaseURL:       up.URL,
+			SessionHeader: "X-Opencode-Session",
+		},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set(HeaderWantServedBy, "1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(HeaderServedBy); got != "node-c" {
+		t.Fatalf("served-by = %q; want node-c", got)
+	}
+	if sawWant != "" {
+		t.Fatalf("upstream saw the internal marker %q", sawWant)
 	}
 }
 
@@ -121,8 +163,7 @@ func TestMoveIsMarkedForTheHub(t *testing.T) {
 		fwd := &recordingFwd{moved: moved, peer: "hub"}
 		e, err := New(&config.Config{
 			KeyID:       "node-1",
-			Upstream:    "http://127.0.0.1:1",
-			PathPrefix:  "/v1",
+			Provider:    config.Provider{BaseURL: "http://127.0.0.1:1", PathPrefix: "/v1", SessionHeader: "X-Session-Id"},
 			SessionSalt: testSalt,
 		}, "k")
 		if err != nil {
@@ -131,7 +172,7 @@ func TestMoveIsMarkedForTheHub(t *testing.T) {
 		e.Fwd = fwd
 
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
-		req.Header.Set("X-Opencode-Session", "sess-1")
+		req.Header.Set("X-Session-Id", "sess-1")
 		e.ServeHTTP(httptest.NewRecorder(), req)
 
 		if !fwd.called {
@@ -164,7 +205,16 @@ func TestRouterSeesTheConversationNotTheAffinity(t *testing.T) {
 			defer up.Close()
 
 			fwd := &recordingFwd{}
-			e, err := New(&config.Config{KeyID: "n", Upstream: up.URL, PathPrefix: "", SessionSalt: testSalt}, "k")
+			e, err := New(&config.Config{
+				KeyID: "n",
+				Provider: config.Provider{
+					BaseURL:       up.URL,
+					SessionHeader: "X-Opencode-Session",
+					AuthHeader:    "Authorization",
+					AuthScheme:    "Bearer",
+				},
+				SessionSalt: testSalt,
+			}, "k")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -187,13 +237,238 @@ func TestRouterSeesTheConversationNotTheAffinity(t *testing.T) {
 	}
 }
 
+func TestProviderHeadersAndPrefix(t *testing.T) {
+	var got http.Header
+	var path string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		path = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		KeyID: "n",
+		Provider: config.Provider{
+			BaseURL:       up.URL,
+			PathPrefix:    "/v1",
+			SessionHeader: "X-Session-Id",
+			AuthHeader:    "X-API-Key",
+			AuthScheme:    "",
+			ExtraHeaders:  map[string]string{"X-Extra": "1"},
+			UsageKey:      "provider",
+		},
+		SessionSalt: testSalt,
+	}, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Authorization", "Bearer placeholder")
+	req.Header.Set("X-Session-Id", "sess-1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	if path != "/v1/chat/completions" {
+		t.Fatalf("path = %q", path)
+	}
+	if got.Get("X-API-Key") != "secret" {
+		t.Fatalf("api key = %q", got.Get("X-API-Key"))
+	}
+	if got.Get("Authorization") != "" {
+		t.Fatalf("placeholder authorization leaked: %q", got.Get("Authorization"))
+	}
+	if got.Get("X-Extra") != "1" {
+		t.Fatalf("extra header = %q", got.Get("X-Extra"))
+	}
+	if got.Get("X-Session-Id") != "sess-1" {
+		t.Fatalf("session header = %q", got.Get("X-Session-Id"))
+	}
+}
+
 func newTestEdge(t *testing.T, keyID string) *Edge {
 	t.Helper()
 	salt, err := hex.DecodeString("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Edge{cfg: &config.Config{KeyID: keyID}, salt: salt}
+	return &Edge{cfg: &config.Config{KeyID: keyID, Provider: config.Provider{SessionHeader: "X-Session-Id"}}, salt: salt}
+}
+
+func newIdentityEdge(t *testing.T, upstream string) *Edge {
+	t.Helper()
+	e, err := New(&config.Config{
+		Provider: config.Provider{
+			BaseURL:       upstream,
+			SessionHeader: "X-Opencode-Session",
+			AuthHeader:    "Authorization",
+			AuthScheme:    "Bearer",
+		},
+		KeyID:       "node-1",
+		SessionSalt: testSalt,
+		ClientIdentity: config.ClientIdentity{
+			Mode:    "fixed",
+			Version: "2.4.5",
+			Build:   "latest",
+		},
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestUpstreamUsesNodeIdentity(t *testing.T) {
+	var got http.Header
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e := newIdentityEdge(t, up.URL)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("User-Agent", "opencode/evil/9.9.9/desktop")
+	req.Header.Set("X-Opencode-Client", "desktop")
+	req.Header.Set("X-Opencode-Session", "client-session")
+	req.Header.Set("X-Opencode-Session-Id", "session-id")
+	req.Header.Set("X-Opencode-Parent-Session-Id", "parent-session-id")
+	req.Header.Set("X-Parent-Session-Id", "parent-affinity")
+	req.Header.Set("X-Session-Affinity", "affinity")
+	req.Header.Set("X-Session-Id", "affinity-id")
+	req.Header.Set("X-Opencode-Project", "client-project")
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	if got == nil {
+		t.Fatal("upstream was not called")
+	}
+	if ua := got.Values("User-Agent"); len(ua) != 1 || ua[0] != "opencode/latest/2.4.5/cli" {
+		t.Fatalf("User-Agent = %#v", ua)
+	}
+	if got.Get("X-Opencode-Client") != "cli" {
+		t.Fatalf("X-Opencode-Client = %q", got.Get("X-Opencode-Client"))
+	}
+	if got.Get("X-Opencode-Session") != "client-session" ||
+		got.Get("X-Opencode-Session-Id") != "session-id" ||
+		got.Get("X-Opencode-Parent-Session-Id") != "parent-session-id" ||
+		got.Get("X-Parent-Session-Id") != "parent-affinity" ||
+		got.Get("X-Session-Affinity") != "affinity" ||
+		got.Get("X-Session-Id") != "affinity-id" {
+		t.Fatalf("session headers changed: %#v", got)
+	}
+	if got.Get("X-Opencode-Project") != "client-project" {
+		t.Fatalf("project header changed: %q", got.Get("X-Opencode-Project"))
+	}
+	if strings.Contains(got.Get("User-Agent")+got.Get("X-Opencode-Client"), "9.9.9") {
+		t.Fatal("original identity survived")
+	}
+}
+
+func TestMissingAndMultiValuedUserAgentAreOverwritten(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(http.Header)
+	}{
+		{"missing", func(h http.Header) { h.Del("User-Agent") }},
+		{"empty", func(h http.Header) { h["User-Agent"] = []string{""} }},
+		{"multiple", func(h http.Header) { h["User-Agent"] = []string{"a/1", "b/2"} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got http.Header
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.Header.Clone()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer up.Close()
+
+			e := newIdentityEdge(t, up.URL)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+			tc.set(req.Header)
+			e.ServeHTTP(httptest.NewRecorder(), req)
+
+			ua := got.Values("User-Agent")
+			if len(ua) != 1 || ua[0] != "opencode/latest/2.4.5/cli" {
+				t.Fatalf("User-Agent = %#v", ua)
+			}
+		})
+	}
+}
+
+func TestOffModeCopiesIdentity(t *testing.T) {
+	var got http.Header
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		Provider: config.Provider{
+			BaseURL:       up.URL,
+			SessionHeader: "X-Opencode-Session",
+		},
+		KeyID:          "node-1",
+		SessionSalt:    testSalt,
+		ClientIdentity: config.ClientIdentity{Mode: "off"},
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("User-Agent", "opencode/evil/9.9.9/desktop")
+	req.Header.Set("X-Opencode-Client", "desktop")
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	if got.Get("User-Agent") != "opencode/evil/9.9.9/desktop" {
+		t.Fatalf("User-Agent = %q", got.Get("User-Agent"))
+	}
+	if got.Get("X-Opencode-Client") != "desktop" {
+		t.Fatalf("X-Opencode-Client = %q", got.Get("X-Opencode-Client"))
+	}
+}
+
+func TestForwardReceivesMaskedIdentity(t *testing.T) {
+	e := newIdentityEdge(t, "http://127.0.0.1:1")
+	fwd := &recordingFwd{peer: "hub"}
+	e.Fwd = fwd
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("User-Agent", "opencode/evil/9.9.9/desktop")
+	req.Header.Set("X-Opencode-Client", "desktop")
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	if !fwd.called {
+		t.Fatal("request was not forwarded")
+	}
+	if fwd.userAgent != "opencode/latest/2.4.5/cli" || fwd.client != "cli" {
+		t.Fatalf("forwarded identity = %q / %q", fwd.userAgent, fwd.client)
+	}
+}
+
+func TestUpstreamErrorDoesNotLeakIdentity(t *testing.T) {
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(old)
+
+	e := newIdentityEdge(t, "http://127.0.0.1:1")
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("User-Agent", "opencode/evil/9.9.9/desktop")
+	req.Header.Set("X-Opencode-Client", "desktop")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if strings.Contains(rec.Body.String(), "9.9.9") || strings.Contains(rec.Body.String(), "desktop") {
+		t.Fatalf("error body leaked identity: %q", rec.Body.String())
+	}
+	if strings.Contains(logs.String(), "9.9.9") || strings.Contains(logs.String(), "desktop") {
+		t.Fatalf("log leaked identity: %q", logs.String())
+	}
 }
 
 func TestLocalSessionIsUnchanged(t *testing.T) {

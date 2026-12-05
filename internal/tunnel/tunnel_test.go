@@ -148,7 +148,7 @@ func TestRequestReachesNode(t *testing.T) {
 	got := make(chan string, 1)
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		got <- fmt.Sprintf("%s %s %s %s", r.Method, r.URL.Path, r.Header.Get("X-Opencode-Session"), string(b))
+		got <- fmt.Sprintf("%s %s %s %s", r.Method, r.URL.Path, r.Header.Get("X-Session-Id"), string(b))
 		_, _ = io.WriteString(w, "ok")
 	})
 
@@ -175,7 +175,7 @@ func TestRequestReachesNode(t *testing.T) {
 
 	client := &http.Client{Transport: sess.Transport()}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://node/v1/chat/completions", strings.NewReader(`{"a":1}`))
-	req.Header.Set("X-Opencode-Session", "sess-1")
+	req.Header.Set("X-Session-Id", "sess-1")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)

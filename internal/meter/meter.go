@@ -1,8 +1,9 @@
-// Package meter tracks how much of each Go allowance window a key has used.
+// Package meter tracks how much of each upstream allowance window a key has used.
 //
-// Go meters usage over three windows: a rolling five hours (20% of the monthly
-// allowance), a week (50%) and the paid month (100%). The binding limit is
-// whichever is closest to full, so headroom is the minimum across the three.
+// The upstream meters usage over three windows: a rolling five hours (20% of
+// the monthly allowance), a week (50%) and the paid month (100%). The binding
+// limit is whichever is closest to full, so headroom is the minimum across the
+// three.
 package meter
 
 import "time"

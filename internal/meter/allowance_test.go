@@ -7,12 +7,12 @@ import (
 
 func TestFindAllowanceInHeader(t *testing.T) {
 	h := http.Header{}
-	h.Set("X-Opencode-Allowance", `{"cost":0.002}`)
+	h.Set("X-Allowance", `{"cost":0.002}`)
 	a, ok := FindAllowance(h, nil)
 	if !ok {
 		t.Fatal("not found")
 	}
-	if a.Source != "header:X-Opencode-Allowance" {
+	if a.Source != "header:X-Allowance" {
 		t.Fatalf("source = %q", a.Source)
 	}
 	if string(a.Raw) != `{"cost":0.002}` {
@@ -21,7 +21,7 @@ func TestFindAllowanceInHeader(t *testing.T) {
 }
 
 func TestFindAllowanceInStreamTail(t *testing.T) {
-	body := []byte("data: {\"choices\":[]}\n\ndata: {\"usage\":{\"prompt_tokens\":10},\"opencode.allowance\":{\"cost\":0.0012}}\n\n")
+	body := []byte("data: {\"choices\":[]}\n\ndata: {\"usage\":{\"prompt_tokens\":10},\"provider.allowance\":{\"cost\":0.0012}}\n\n")
 	a, ok := FindAllowance(http.Header{}, body)
 	if !ok {
 		t.Fatal("not found")
@@ -35,7 +35,7 @@ func TestFindAllowanceInStreamTail(t *testing.T) {
 }
 
 func TestFindAllowanceScalar(t *testing.T) {
-	body := []byte(`{"opencode.allowance":0.031,"done":true}`)
+	body := []byte(`{"provider.allowance":0.031,"done":true}`)
 	a, ok := FindAllowance(http.Header{}, body)
 	if !ok {
 		t.Fatal("not found")

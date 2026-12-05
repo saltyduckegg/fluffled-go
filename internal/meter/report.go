@@ -8,10 +8,12 @@ import (
 // Report is what one request told us it cost, read from the final chunk of the
 // stream (or the body of a non-streaming response):
 //
-//	"usage":{"opencode":{"billing_source":"go","list_cost":…,"allowance":…,
-//	          "tokens":{"input":…,"output":…,"cache_read":…}}}
+//	"usage":{"<provider-key>":{"billing_source":"plan","list_cost":…,
+//	          "allowance":…,"tokens":{"input":…,"output":…,"cache_read":…}}}
 //
 // Allowance is what the plan was charged; ListCost is the undiscounted figure.
+// The key under "usage" is configured by the deployment, so the parser names no
+// vendor.
 type Report struct {
 	Source        string  `json:"source"`
 	Allowance     float64 `json:"allowance"`
@@ -25,29 +27,33 @@ type Report struct {
 	CacheWrite1h  int     `json:"cacheWrite1h"`
 }
 
-type upstream struct {
-	Usage struct {
-		Cost float64 `json:"cost"`
-		Open struct {
-			BillingSource string  `json:"billing_source"`
-			ListCost      float64 `json:"list_cost"`
-			Allowance     float64 `json:"allowance"`
-			Tokens        struct {
-				Input        int `json:"input"`
-				Output       int `json:"output"`
-				Reasoning    int `json:"reasoning"`
-				CacheRead    int `json:"cache_read"`
-				CacheWrite5m int `json:"cache_write_5m"`
-				CacheWrite1h int `json:"cache_write_1h"`
-			} `json:"tokens"`
-		} `json:"opencode"`
-	} `json:"usage"`
+type allowancePayload struct {
+	BillingSource string  `json:"billing_source"`
+	ListCost      float64 `json:"list_cost"`
+	Allowance     float64 `json:"allowance"`
+	Tokens        struct {
+		Input        int `json:"input"`
+		Output       int `json:"output"`
+		Reasoning    int `json:"reasoning"`
+		CacheRead    int `json:"cache_read"`
+		CacheWrite5m int `json:"cache_write_5m"`
+		CacheWrite1h int `json:"cache_write_1h"`
+	} `json:"tokens"`
 }
 
-// ParseReport reads the usage object out of the tail of a response.
-func ParseReport(tail []byte) (Report, bool) {
+// ParseReport reads the configured usage object out of the tail of a response.
+// usageKey is the field inside "usage", for example "provider" for
+// {"usage":{"provider":{...}}}.
+func ParseReport(tail []byte, usageKey string) (Report, bool) {
+	if usageKey == "" {
+		return Report{}, false
+	}
 	s := string(tail)
-	i := strings.LastIndex(s, `"opencode":{`)
+	quoted, err := json.Marshal(usageKey)
+	if err != nil {
+		return Report{}, false
+	}
+	i := strings.LastIndex(s, string(quoted)+":")
 	if i < 0 {
 		return Report{}, false
 	}
@@ -70,24 +76,34 @@ func ParseReport(tail []byte) (Report, bool) {
 		return Report{}, false
 	}
 
-	var u upstream
-	if err := json.Unmarshal([]byte(line), &u); err != nil {
+	var envelope struct {
+		Usage map[string]json.RawMessage `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(line), &envelope); err != nil {
 		return Report{}, false
 	}
-	if u.Usage.Open.BillingSource == "" && u.Usage.Open.Allowance == 0 && u.Usage.Open.ListCost == 0 {
+	raw, ok := envelope.Usage[usageKey]
+	if !ok {
+		return Report{}, false
+	}
+	var u allowancePayload
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return Report{}, false
+	}
+	if u.BillingSource == "" && u.Allowance == 0 && u.ListCost == 0 {
 		return Report{}, false
 	}
 
 	return Report{
 		Source:        source,
-		Allowance:     u.Usage.Open.Allowance,
-		ListCost:      u.Usage.Open.ListCost,
-		BillingSource: u.Usage.Open.BillingSource,
-		Input:         u.Usage.Open.Tokens.Input,
-		Output:        u.Usage.Open.Tokens.Output,
-		Reasoning:     u.Usage.Open.Tokens.Reasoning,
-		CacheRead:     u.Usage.Open.Tokens.CacheRead,
-		CacheWrite5m:  u.Usage.Open.Tokens.CacheWrite5m,
-		CacheWrite1h:  u.Usage.Open.Tokens.CacheWrite1h,
+		Allowance:     u.Allowance,
+		ListCost:      u.ListCost,
+		BillingSource: u.BillingSource,
+		Input:         u.Tokens.Input,
+		Output:        u.Tokens.Output,
+		Reasoning:     u.Tokens.Reasoning,
+		CacheRead:     u.Tokens.CacheRead,
+		CacheWrite5m:  u.Tokens.CacheWrite5m,
+		CacheWrite1h:  u.Tokens.CacheWrite1h,
 	}, true
 }
