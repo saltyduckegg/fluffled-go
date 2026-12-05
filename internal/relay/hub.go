@@ -319,6 +319,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 	r.Header.Del("Authorization")
 	r.Header.Del(legacyRelay)
+	// A request may arrive from an older node that still forwards the
+	// originating client's identity. Replace it before this hub routes to a
+	// peer; the peer will present its own identity at its final egress.
+	h.edge.ApplyClientIdentity(r.Header)
 	session := r.Header.Get("X-Opencode-Session")
 	moved := edge.Moved(r.Header)
 	source := h.sourceOf(sess)
@@ -379,6 +383,7 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session string, 
 	if l == nil {
 		return false
 	}
+	h.edge.ApplyClientIdentity(r.Header)
 
 	// Only a quota move is summarized. A new session placed on a peer for the
 	// first time keeps its full prefix; no account has seen it yet.

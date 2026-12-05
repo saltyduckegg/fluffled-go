@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/saltyduckegg/fluffled-go/internal/clientidentity"
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/meter"
 	"github.com/saltyduckegg/fluffled-go/internal/session"
@@ -65,10 +66,11 @@ type Forwarder interface {
 }
 
 type Edge struct {
-	cfg    *config.Config
-	key    string
-	salt   []byte
-	client *http.Client
+	cfg      *config.Config
+	key      string
+	salt     []byte
+	client   *http.Client
+	identity *clientidentity.Resolver
 	// OnReport is called once per request that reported its usage.
 	OnReport func(meter.Report)
 	// Fwd, when set, decides whether this session runs elsewhere and moves it.
@@ -97,9 +99,10 @@ func New(cfg *config.Config, key string) (*Edge, error) {
 		return nil, err
 	}
 	return &Edge{
-		cfg:  cfg,
-		key:  key,
-		salt: salt,
+		cfg:      cfg,
+		key:      key,
+		salt:     salt,
+		identity: clientidentity.New(cfg.ClientIdentity, clientidentity.Deps{}),
 		client: &http.Client{
 			Transport: &http.Transport{
 				Proxy:               http.ProxyFromEnvironment,
@@ -108,6 +111,22 @@ func New(cfg *config.Config, key string) (*Edge, error) {
 			},
 		},
 	}, nil
+}
+
+// StartClientIdentity starts the background version refresh, when one is
+// needed. It does not block.
+func (e *Edge) StartClientIdentity(ctx context.Context) {
+	if e != nil && e.identity != nil {
+		e.identity.Start(ctx)
+	}
+}
+
+// ApplyClientIdentity rewrites the identity headers on h. Other packages that
+// relay traffic use it before sending a request to another node.
+func (e *Edge) ApplyClientIdentity(h http.Header) {
+	if e != nil && e.identity != nil {
+		e.identity.Apply(h)
+	}
 }
 
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -129,6 +148,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the legacy header only keeps an old hub or peer working.
 	forwarded := tunnel.Relayed(r.Context()) || r.Header.Get(LegacyHeaderForwarded) == "1"
 	sid := r.Header.Get("X-Opencode-Session")
+
+	// Present this node's identity before any forwarding decision, so the
+	// original client's values never leave this process, even inside the
+	// node-to-hub tunnel. The final upstream copy is rewritten again below.
+	e.ApplyClientIdentity(r.Header)
 
 	// A session that already lives elsewhere goes there, before anything else.
 	if fwd := e.forwarder(); !forwarded && fwd != nil {
@@ -156,7 +180,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(body))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "invalid upstream request", http.StatusBadGateway)
 		return
 	}
 	copyHeader(req.Header, r.Header)
@@ -164,11 +188,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Header.Del("Content-Length")
 	StripHopByHop(req.Header)
 	stripInternal(req.Header)
+	e.ApplyClientIdentity(req.Header)
 
 	resp, err := e.client.Do(req)
 	if err != nil {
 		log.Printf("upstream: %v", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()

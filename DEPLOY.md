@@ -177,6 +177,16 @@ out of version control.
   "key_id": "hub",
   "session_salt": "<hex>",
   "spill_below": 0.15,
+  "client_identity": {
+    "mode": "auto",
+    "version": "",
+    "platform": "",
+    "build": "",
+    "metadata_path": "",
+    "lag": 2,
+    "fallback_version": "2.4.3",
+    "refresh_hours": 24
+  },
   "forward_listen": "0.0.0.0:9443",
   "peers": [
     { "id": "laptop", "token": "<random>" },
@@ -208,6 +218,16 @@ Copy that value into each node's `hub.fingerprint`.
   "key_id": "laptop",
   "session_salt": "<hex>",
   "spill_below": 0.15,
+  "client_identity": {
+    "mode": "auto",
+    "version": "",
+    "platform": "",
+    "build": "",
+    "metadata_path": "",
+    "lag": 2,
+    "fallback_version": "2.4.3",
+    "refresh_hours": 24
+  },
   "hub": {
     "addr": "hub.example.com:9443",
     "token": "<same token the hub lists for this id>",
@@ -217,6 +237,29 @@ Copy that value into each node's `hub.fingerprint`.
 ```
 
 An empty `fingerprint` still encrypts, but does not authenticate the hub. Set it.
+
+### Client identity
+
+Every node presents its own OpenCode identity to upstreams. The defaults are
+shown above: `mode: auto` finds a local installation without executing it,
+otherwise selects a stable GitHub release `lag` versions behind latest, and uses
+`fallback_version` when that lookup fails. `build` is the User-Agent channel
+segment (`latest` by default), and `client` defaults to `cli` for a node with no
+local information. A deployment agent can write the exact identity instead:
+
+```json
+{
+  "version": "2.4.5",
+  "build": "latest",
+  "platform": "windows/amd64",
+  "client": "desktop"
+}
+```
+
+Point `metadata_path` at that file. `mode: fixed` uses `client_identity.version`
+and skips discovery; `mode: off` forwards the original client identity and is
+only for diagnosis. The real client User-Agent has the form
+`opencode/<build>/<version>/<client>` and no platform segment.
 
 ## 3. Point OpenCode at the node
 

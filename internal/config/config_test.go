@@ -37,6 +37,85 @@ func TestMoveTuningIsKept(t *testing.T) {
 	}
 }
 
+func TestClientIdentityDefaults(t *testing.T) {
+	c := &Config{}
+	c.applyDefaults()
+
+	ci := c.ClientIdentity
+	if ci.Mode != "auto" {
+		t.Fatalf("mode = %q", ci.Mode)
+	}
+	if ci.Build != "latest" {
+		t.Fatalf("build = %q", ci.Build)
+	}
+	if ci.Platform == "" {
+		t.Fatal("platform was not defaulted")
+	}
+	if ci.Lag != 2 || ci.RefreshHours != 24 {
+		t.Fatalf("lag/refresh = %d/%d", ci.Lag, ci.RefreshHours)
+	}
+	if ci.FallbackVersion != "2.4.3" {
+		t.Fatalf("fallback = %q", ci.FallbackVersion)
+	}
+	if ci.Version != "" || ci.MetadataPath != "" {
+		t.Fatalf("unexpected defaults: %+v", ci)
+	}
+}
+
+func TestClientIdentityValidation(t *testing.T) {
+	base := ClientIdentity{
+		Mode:            "auto",
+		Platform:        "windows/amd64",
+		Build:           "latest",
+		Lag:             2,
+		FallbackVersion: "2.4.3",
+		RefreshHours:    24,
+	}
+	if err := base.validate(); err != nil {
+		t.Fatalf("valid config: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		edit func(*ClientIdentity)
+	}{
+		{"mode", func(c *ClientIdentity) { c.Mode = "other" }},
+		{"lag low", func(c *ClientIdentity) { c.Lag = 0 }},
+		{"lag high", func(c *ClientIdentity) { c.Lag = 4 }},
+		{"refresh", func(c *ClientIdentity) { c.RefreshHours = -1 }},
+		{"fixed version", func(c *ClientIdentity) { c.Mode = "fixed" }},
+		{"version characters", func(c *ClientIdentity) { c.Version = "1.2.3/evil" }},
+		{"build characters", func(c *ClientIdentity) { c.Build = "latest evil" }},
+		{"fallback characters", func(c *ClientIdentity) { c.FallbackVersion = "2.4.3/evil" }},
+		{"empty platform", func(c *ClientIdentity) { c.Platform = "" }},
+	}
+	for _, tc := range cases {
+		c := base
+		tc.edit(&c)
+		if err := c.validate(); err == nil {
+			t.Fatalf("%s: accepted invalid config %+v", tc.name, c)
+		}
+	}
+
+	for _, lag := range []int{1, 2, 3} {
+		c := base
+		c.Lag = lag
+		if err := c.validate(); err != nil {
+			t.Fatalf("lag %d: %v", lag, err)
+		}
+	}
+	for _, mode := range []string{"auto", "fixed", "off"} {
+		c := base
+		c.Mode = mode
+		if mode == "fixed" {
+			c.Version = "2.4.5"
+		}
+		if err := c.validate(); err != nil {
+			t.Fatalf("mode %s: %v", mode, err)
+		}
+	}
+}
+
 func TestReadSecretPlainAndSealed(t *testing.T) {
 	dir := t.TempDir()
 	plain := filepath.Join(dir, "key.txt")

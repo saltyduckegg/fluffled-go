@@ -4,10 +4,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
+	"strings"
 
 	"github.com/saltyduckegg/fluffled-go/internal/health"
 	"github.com/saltyduckegg/fluffled-go/internal/secret"
 	"github.com/saltyduckegg/fluffled-go/internal/session"
+)
+
+// Client identity defaults. The fallback is deliberately a fixed release
+// version: when GitHub cannot be reached the daemon must never derive a version
+// at runtime.
+const (
+	DefaultClientIdentityMode         = "auto"
+	DefaultClientIdentityBuild        = "latest"
+	DefaultClientIdentityLag          = 2
+	DefaultClientIdentityFallback     = "2.4.3"
+	DefaultClientIdentityRefreshHours = 24
 )
 
 // Peer is another node the hub may relay to.
@@ -35,6 +48,30 @@ type Compact struct {
 	KeepRecent int     `json:"keep_recent"`
 	// CacheSize is how many session summaries are kept before the oldest goes.
 	CacheSize int `json:"cache_size"`
+}
+
+// ClientIdentity controls the OpenCode identity this node presents upstream.
+// The version and build fields describe the node's own client, never the
+// identity that arrived with the request.
+type ClientIdentity struct {
+	// Mode is auto, fixed or off. Off is for diagnosis only: it forwards the
+	// original identity unchanged.
+	Mode string `json:"mode"`
+	// Version is the fixed version, or deploy-agent metadata in auto mode.
+	Version string `json:"version"`
+	// Platform is local platform metadata. It is not part of the real client
+	// User-Agent, which has the form opencode/<build>/<version>/<client>.
+	Platform string `json:"platform"`
+	// Build is the channel/build segment of the User-Agent.
+	Build string `json:"build"`
+	// MetadataPath names a JSON file written by the deployment agent.
+	MetadataPath string `json:"metadata_path"`
+	// Lag selects the stable GitHub release that is Lag versions behind latest.
+	Lag int `json:"lag"`
+	// FallbackVersion is used when no local metadata exists and GitHub fails.
+	FallbackVersion string `json:"fallback_version"`
+	// RefreshHours is how long a successful GitHub lookup is cached.
+	RefreshHours int `json:"refresh_hours"`
 }
 
 // Config is the on-disk configuration of a node.
@@ -78,6 +115,8 @@ type Config struct {
 	TLSKey  string `json:"tls_key,omitempty"`
 	// Compact, when set, summarises spilled conversations before routing them.
 	Compact *Compact `json:"compact,omitempty"`
+	// ClientIdentity controls the identity this node presents to upstreams.
+	ClientIdentity ClientIdentity `json:"client_identity"`
 }
 
 func Load(path string) (*Config, error) {
@@ -142,6 +181,28 @@ func (c *Config) applyDefaults() {
 	if c.TLSKey == "" {
 		c.TLSKey = "hub-key.pem"
 	}
+	c.ClientIdentity.applyDefaults()
+}
+
+func (ci *ClientIdentity) applyDefaults() {
+	if ci.Mode == "" {
+		ci.Mode = DefaultClientIdentityMode
+	}
+	if ci.Platform == "" {
+		ci.Platform = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	if ci.Build == "" {
+		ci.Build = DefaultClientIdentityBuild
+	}
+	if ci.Lag == 0 {
+		ci.Lag = DefaultClientIdentityLag
+	}
+	if ci.FallbackVersion == "" {
+		ci.FallbackVersion = DefaultClientIdentityFallback
+	}
+	if ci.RefreshHours == 0 {
+		ci.RefreshHours = DefaultClientIdentityRefreshHours
+	}
 }
 
 // Policy builds the move policy from the configuration.
@@ -184,7 +245,84 @@ func (c *Config) validate() error {
 			return fmt.Errorf("compact.key_file: %w", err)
 		}
 	}
+	if err := c.ClientIdentity.validate(); err != nil {
+		return fmt.Errorf("client_identity: %w", err)
+	}
 	return nil
+}
+
+func (ci ClientIdentity) validate() error {
+	switch ci.Mode {
+	case "auto", "fixed", "off":
+	default:
+		return fmt.Errorf("mode must be auto, fixed or off, got %q", ci.Mode)
+	}
+	if ci.Lag < 1 || ci.Lag > 3 {
+		return fmt.Errorf("lag must be 1..3, got %d", ci.Lag)
+	}
+	if ci.RefreshHours < 0 {
+		return fmt.Errorf("refresh_hours must not be negative")
+	}
+	if ci.Mode == "fixed" && strings.TrimSpace(ci.Version) == "" {
+		return fmt.Errorf("version is required when mode is fixed")
+	}
+	if v := strings.TrimSpace(ci.Version); v != "" && !validVersion(v) {
+		return fmt.Errorf("version contains invalid characters")
+	}
+	if !validBuild(ci.Build) {
+		return fmt.Errorf("build contains invalid characters")
+	}
+	if !validVersion(ci.FallbackVersion) {
+		return fmt.Errorf("fallback_version contains invalid characters")
+	}
+	if p := strings.TrimSpace(ci.Platform); p == "" || containsSpaceOrControl(p) {
+		return fmt.Errorf("platform must not be empty or contain whitespace")
+	}
+	return nil
+}
+
+func validVersion(v string) bool {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if v == "" {
+		return false
+	}
+	for _, r := range v {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '.', r == '-', r == '+':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validBuild(v string) bool {
+	if v == "" {
+		return false
+	}
+	for _, r := range v {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '.', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func containsSpaceOrControl(s string) bool {
+	for _, r := range s {
+		if r <= ' ' || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // PassphraseEnv names the environment variable holding the key passphrase.
