@@ -78,6 +78,12 @@ clearly further behind. `move_slope` turns the pace difference into a
 probability, capped at `move_cap`. A new session goes to the node with the
 highest pace; an existing one is only reconsidered when its context collapses.
 
+A request that reaches the hub from a node is placed there too: the hub scores
+itself and every connected peer by pace and hands the session to the best one,
+remembering the choice (up to 8192 sessions). A peer's status is read over its
+own tunnel with `GET /status`, so a node serves its whole mux over the tunnel,
+not only the proxy.
+
 ## When a move is summarized
 A session keeps its full prefix while it stays on the account serving it. When
 the router moves an existing session to another account because that account ran
