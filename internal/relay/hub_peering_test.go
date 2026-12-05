@@ -1170,7 +1170,7 @@ func TestHubPeerBurst429PassesThrough(t *testing.T) {
 func TestEpochTableIsBounded(t *testing.T) {
 	h := &Hub{epochs: map[string]epochRecord{}}
 	for i := 0; i < affinityCap+100; i++ {
-		if _, malformed := h.acceptEpoch(fmt.Sprintf("session-%d", i), "boot-1"); malformed {
+		if _, malformed, _ := h.acceptEpoch(fmt.Sprintf("session-%d", i), "boot-1"); malformed {
 			t.Fatal("valid epoch reported malformed")
 		}
 	}
@@ -3032,6 +3032,132 @@ func TestStaleEpochMarksNotServed(t *testing.T) {
 	}
 	if resp.Header.Get(edge.HeaderNotServed) != "1" {
 		t.Fatal("stale-epoch 409 did not carry the not-served marker")
+	}
+}
+
+// R6-C1: a restarted node loses per-conversation state, so its
+// new-conversation marker must not evade a known affinity's move.
+func TestBootChangeIgnoresNewConversationMarker(t *testing.T) {
+	var calls int32
+	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+		{ID: "node-d", Kind: config.KindNode, Token: "ndb"},
+	}, countingCompactor(t, &calls))
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+	nodeDUp := newUpstream(http.StatusOK)
+	defer nodeDUp.srv.Close()
+	nodeDEdge := newEdge(t, "node-d", nodeDUp.srv.URL)
+	nodeDMux := http.NewServeMux()
+	nodeDMux.Handle("/status", identityStatusHandler("node-d", config.KindNode, "node-d", 0.01, 0.99, nil))
+	nodeDMux.Handle("/", nodeDEdge)
+	nodeD := startHubSession(t, b.hub, "node-d", "ndb", nodeDMux)
+	defer nodeD.Close()
+
+	b.hub.mu.Lock()
+	b.hub.affinity["s1"] = "node-c"
+	b.hub.epochs["s1"] = epochRecord{boot: "old-boot", epoch: 5}
+	b.hub.mu.Unlock()
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	send := func(session, epoch string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", session)
+		req.Header.Set(edge.HeaderOwner, "hub-b")
+		req.Header.Set(edge.HeaderHome, "hub-b")
+		req.Header.Set(edge.HeaderEpoch, epoch)
+		req.Header.Set(edge.HeaderNewConversation, "1")
+		resp, err := laptop.Transport().RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	resp := send("s1", "new-boot-1")
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("restarted session status = %d; want 200 summary", resp.StatusCode)
+	}
+	if got := string(<-nodeDUp.bodies); strings.Contains(got, "PREFIX") || !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("restarted session body = %q; want a summary without the prefix", got)
+	}
+
+	// A later request from the same new boot is still a move.
+	resp = send("s1", "new-boot-2")
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("later restarted session status = %d; want 200", resp.StatusCode)
+	}
+	if got := string(<-nodeDUp.bodies); strings.Contains(got, "PREFIX") || !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("later restarted body = %q; want a summary", got)
+	}
+
+	// A genuinely new session has no affinity and still first-places.
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "fresh")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	req.Header.Set(edge.HeaderEpoch, "fresh-boot-1")
+	req.Header.Set(edge.HeaderNewConversation, "1")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fresh session status = %d; want 200", resp.StatusCode)
+	}
+	if got := string(<-nodeDUp.bodies); got != body {
+		t.Fatalf("fresh session body = %q; want the raw first placement", got)
+	}
+}
+
+// R6-C2: a pool-full marker is stripped even on a retry response.
+func TestPoolFullMarkerStrippedOnRetry(t *testing.T) {
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		markWrote(req)
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader("compaction unavailable")),
+		}, nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		markWrote(req)
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header: http.Header{
+				"Content-Type":      []string{"text/plain"},
+				edge.HeaderPoolFull: []string{"1"},
+			},
+			Body: io.NopCloser(strings.NewReader("every node is out of headroom")),
+		}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	owner, _, _ := r.Target("s1", "s1", 100)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	rec := httptest.NewRecorder()
+	r.Forward(rec, req, []byte(`{}`), owner)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d; want the retry hub's 429", rec.Code)
+	}
+	if rec.Header().Get(edge.HeaderPoolFull) != "" {
+		t.Fatal("the pool-full marker reached the client on a retry")
+	}
+	if !strings.Contains(rec.Body.String(), "out of headroom") {
+		t.Fatalf("body = %q; want the pool-full text", rec.Body.String())
 	}
 }
 

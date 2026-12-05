@@ -847,11 +847,17 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 
 		resp, err := tr.RoundTrip(out)
 		wroteRequest := wrote.Load()
-		notServed := resp != nil && resp.Header.Get(edge.HeaderNotServed) == "1"
+		notServed := false
+		poolFull := false
+		if resp != nil {
+			notServed = resp.Header.Get(edge.HeaderNotServed) == "1"
+			poolFull = resp.Header.Get(edge.HeaderPoolFull) == "1"
+			resp.Header.Del(edge.HeaderNotServed)
+			resp.Header.Del(edge.HeaderPoolFull)
+		}
 		if notServed {
 			// The hub refused before routing; nothing was served. Do not let
 			// this attempt count as a sent conversation.
-			resp.Header.Del(edge.HeaderNotServed)
 			wroteRequest = false
 		}
 		if wroteRequest {
@@ -914,8 +920,6 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			// back so the client backs off instead of duplicating the request
 			// on the other hub.
 			if resp.StatusCode == http.StatusTooManyRequests {
-				poolFull := resp.Header.Get(edge.HeaderPoolFull) == "1"
-				resp.Header.Del(edge.HeaderPoolFull)
 				peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 				orig := resp.Body
 				resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}

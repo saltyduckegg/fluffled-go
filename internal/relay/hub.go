@@ -702,7 +702,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	r.Header.Del(edge.HeaderHop)
 	newConversation := r.Header.Get(edge.HeaderNewConversation) == "1"
 	r.Header.Del(edge.HeaderNewConversation)
-	epochOK, malformed := h.acceptEpoch(session, r.Header.Get(edge.HeaderEpoch))
+	epochOK, malformed, bootChanged := h.acceptEpoch(session, r.Header.Get(edge.HeaderEpoch))
 	if malformed {
 		http.Error(w, "malformed epoch", http.StatusBadRequest)
 		return
@@ -711,6 +711,12 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		w.Header().Set(edge.HeaderNotServed, "1")
 		http.Error(w, "stale epoch", http.StatusConflict)
 		return
+	}
+	if bootChanged {
+		// A restarted node lost its per-conversation state. Do not trust its
+		// new-conversation marker; an existing affinity must be re-summarized.
+		newConversation = false
+		log.Printf("hub: node boot changed for session %s; ignoring new-conversation marker", short(session))
 	}
 
 	hint := r.Header.Get(edge.HeaderServedBy)
@@ -782,6 +788,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	h.mu.Lock()
 	prev, known := h.affinity[session]
 	h.mu.Unlock()
+	if known && bootChanged {
+		moved = true
+	}
 	if known {
 		target, ok := h.targetFor(r.Context(), session)
 		if !ok || target == source {
@@ -977,20 +986,21 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 // acceptEpoch records a node's owner-change counter. Within one boot a lower
 // counter is stale; a different boot is a restarted node and resets the record.
 // A non-empty header that does not parse is malformed.
-func (h *Hub) acceptEpoch(session, header string) (ok bool, malformed bool) {
+func (h *Hub) acceptEpoch(session, header string) (ok bool, malformed bool, bootChanged bool) {
 	if header == "" {
-		return true, false // legacy node
+		return true, false, false // legacy node
 	}
 	boot, epoch, parsed := parseEpoch(header)
 	if !parsed {
-		return false, true
+		return false, true, false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	rec, known := h.epochs[session]
 	if known && rec.boot == boot && epoch < rec.epoch {
-		return false, false
+		return false, false, false
 	}
+	bootChanged = known && rec.boot != boot
 	if !known {
 		// sessions are client-supplied, so bound the table the same way the
 		// affinity table is bounded; otherwise the map grows for the life of
@@ -1003,7 +1013,7 @@ func (h *Hub) acceptEpoch(session, header string) (ok bool, malformed bool) {
 		}
 	}
 	h.epochs[session] = epochRecord{boot: boot, epoch: epoch}
-	return true, false
+	return true, false, bootChanged
 }
 
 func parseEpoch(v string) (boot string, epoch uint64, ok bool) {
