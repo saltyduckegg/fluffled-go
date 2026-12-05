@@ -1,6 +1,7 @@
 {
   "id": "laptop",
   "role": "node",
+  "cluster_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
   "listen": "127.0.0.1:8787",
   "provider": {
     "name": "upstream",
@@ -14,7 +15,7 @@
   },
   "key_file": "key.txt",
   "key_id": "laptop",
-  "session_salt": "REPLACE_WITH_32_RANDOM_BYTES_AS_HEX",
+  "session_salt": "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
   "spill_below": 0.15,
   "target": 0.9,
   "stay_bonus": 0.15,
@@ -31,9 +32,18 @@
     "fallback_version": "2.4.3",
     "refresh_hours": 24
   },
-  "hub": {
-    "addr": "hub.example.com:9443",
-    "token": "SHARED_SECRET",
-    "fingerprint": "HUB_CERT_SHA256_HEX"
-  }
+  "hubs": [
+    {
+      "id": "hub-a",
+      "addr": "a.example.com:9443",
+      "token": "LAPTOP_TO_HUB_A_TOKEN",
+      "fingerprint": "HUB_A_CERT_SHA256_HEX"
+    },
+    {
+      "id": "hub-b",
+      "addr": "b.example.com:9443",
+      "token": "LAPTOP_TO_HUB_B_TOKEN",
+      "fingerprint": "HUB_B_CERT_SHA256_HEX"
+    }
+  ]
 }

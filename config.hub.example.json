@@ -1,6 +1,7 @@
 {
-  "id": "hub",
+  "id": "hub-a",
   "role": "hub",
+  "cluster_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
   "listen": "127.0.0.1:8787",
   "provider": {
     "name": "upstream",
@@ -13,8 +14,8 @@
     "auth_scheme": "Bearer"
   },
   "key_file": "key.txt",
-  "key_id": "hub",
-  "session_salt": "REPLACE_WITH_32_RANDOM_BYTES_AS_HEX",
+  "key_id": "hub-a-go",
+  "session_salt": "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999",
   "spill_below": 0.15,
   "target": 0.9,
   "stay_bonus": 0.15,
@@ -32,12 +33,20 @@
     "refresh_hours": 24
   },
   "forward_listen": "0.0.0.0:9443",
-  "peers": [
-    { "id": "laptop", "token": "SHARED_SECRET" },
-    { "id": "node-c", "token": "SHARED_SECRET" }
-  ],
+  "admin_token": "REPLACE_WITH_OPTIONAL_DRAIN_TOKEN",
   "tls_cert": "hub-cert.pem",
   "tls_key": "hub-key.pem",
+  "peers": [
+    { "id": "laptop", "kind": "node", "token": "LAPTOP_TO_HUB_A_TOKEN" },
+    { "id": "node-c", "kind": "node", "token": "NODE_C_TO_HUB_A_TOKEN" },
+    {
+      "id": "hub-b",
+      "kind": "hub",
+      "addr": "b.example.com:9443",
+      "token": "HUB_A_TO_HUB_B_TOKEN",
+      "fingerprint": "HUB_B_CERT_SHA256_HEX"
+    }
+  ],
   "compact": {
     "base": "https://summariser.example.com/v1",
     "model": "summariser-model",

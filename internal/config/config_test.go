@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -330,5 +331,134 @@ func TestReadSecretPlainAndSealed(t *testing.T) {
 	t.Setenv(PassphraseEnv, "")
 	if _, err := ReadSecret(sealed); err == nil {
 		t.Fatal("sealed key opened without a passphrase")
+	}
+}
+
+func baseClusterConfig(t *testing.T) *Config {
+	t.Helper()
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key.txt")
+	if err := os.WriteFile(key, []byte("k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &Config{
+		ID:            "hub-a",
+		Role:          "hub",
+		ClusterID:     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		Listen:        "127.0.0.1:8787",
+		Provider:      testProvider(),
+		KeyFile:       key,
+		KeyID:         "hub-a",
+		SessionSalt:   "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		ForwardListen: "0.0.0.0:9443",
+		TLSCert:       filepath.Join(dir, "cert.pem"),
+		TLSKey:        filepath.Join(dir, "key.pem"),
+	}
+}
+
+func TestClusterConfigValidation(t *testing.T) {
+	base := func() *Config {
+		c := baseClusterConfig(t)
+		c.applyDefaults()
+		return c
+	}
+	if err := base().validate(); err != nil {
+		t.Fatalf("valid hub config: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		edit func(*Config)
+	}{
+		{"bad cluster id", func(c *Config) { c.ClusterID = "xyz" }},
+		{"public edge listen", func(c *Config) { c.Listen = "0.0.0.0:8787" }},
+		{"hubs and hub", func(c *Config) {
+			c.Hubs = []Hub{{ID: "a", Addr: "a:1", Token: "ta"}}
+			c.Hub = &Hub{ID: "b", Addr: "b:1", Token: "tb"}
+		}},
+		{"duplicate hub id", func(c *Config) {
+			c.Role = "node"
+			c.Hubs = []Hub{{ID: "a", Addr: "a:1", Token: "ta"}, {ID: "a", Addr: "b:1", Token: "tb"}}
+		}},
+		{"duplicate hub token", func(c *Config) {
+			c.Role = "node"
+			c.Hubs = []Hub{{ID: "a", Addr: "a:1", Token: "t"}, {ID: "b", Addr: "b:1", Token: "t"}}
+		}},
+		{"hub peer on a node", func(c *Config) {
+			c.Role = "node"
+			c.Peers = []Peer{{ID: "hub-b", Kind: "hub", Token: "t", Addr: "b:1", Fingerprint: "f"}}
+		}},
+		{"hub peer dialer missing addr", func(c *Config) {
+			c.Peers = []Peer{{ID: "hub-b", Kind: "hub", Token: "t", Fingerprint: "f"}}
+		}},
+		{"hub peer dialer missing fingerprint", func(c *Config) {
+			c.Peers = []Peer{{ID: "hub-b", Kind: "hub", Token: "t", Addr: "b:1"}}
+		}},
+		{"duplicate peer id", func(c *Config) {
+			c.Peers = []Peer{{ID: "laptop", Token: "a"}, {ID: "laptop", Token: "b"}}
+		}},
+		{"duplicate peer token", func(c *Config) {
+			c.Peers = []Peer{{ID: "laptop", Token: "a"}, {ID: "node-c", Token: "a"}}
+		}},
+		{"peer is this node", func(c *Config) { c.Peers = []Peer{{ID: "hub-a", Token: "a"}} }},
+		{"bad peer kind", func(c *Config) { c.Peers = []Peer{{ID: "laptop", Kind: "edge", Token: "a"}} }},
+	}
+	for _, tc := range cases {
+		c := base()
+		tc.edit(c)
+		if err := c.validate(); err == nil {
+			t.Fatalf("%s: expected a validation error", tc.name)
+		}
+	}
+}
+
+func TestAccepterHubPeerNeedsNoAddrOrFingerprint(t *testing.T) {
+	c := baseClusterConfig(t)
+	c.applyDefaults()
+	// hub-b > hub-a, so hub-a dials; hub-b only accepts through this config.
+	c.ID = "hub-z"
+	c.Peers = []Peer{{ID: "hub-a", Kind: "hub", Token: "t"}}
+	if err := c.validate(); err != nil {
+		t.Fatalf("accepter peer rejected: %v", err)
+	}
+}
+
+func TestLegacyHubFieldIsOneHub(t *testing.T) {
+	c := baseClusterConfig(t)
+	c.Role = "node"
+	c.ForwardListen = ""
+	c.Hub = &Hub{Addr: "hub.example.com:9443", Token: "t"}
+	c.applyDefaults()
+	if got := c.HubList(); len(got) != 1 || got[0].ID != "hub.example.com:9443" {
+		t.Fatalf("HubList = %+v", got)
+	}
+	if err := c.validate(); err != nil {
+		t.Fatalf("legacy hub config: %v", err)
+	}
+}
+
+func TestExampleConfigsParse(t *testing.T) {
+	for _, path := range []string{"../../config.example.json", "../../config.hub.example.json"} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c Config
+		if err := json.Unmarshal(b, &c); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		dir := t.TempDir()
+		key := filepath.Join(dir, "key.txt")
+		if err := os.WriteFile(key, []byte("k\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if c.Compact != nil {
+			c.Compact.KeyFile = key
+		}
+		c.KeyFile = key
+		c.applyDefaults()
+		if err := c.validate(); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
 	}
 }

@@ -108,3 +108,28 @@ func ClientConfig(fingerprint string) *tls.Config {
 	}
 	return cfg
 }
+
+// ServerConfig returns the TLS configuration for the public forward listener.
+// With an empty clientCAFile it accepts any client and relies on the per-pair
+// token. A configured CA requires and verifies a client certificate, which is
+// the optional mTLS mode; the pin and token still identify the peer.
+func ServerConfig(cert tls.Certificate, clientCAFile string) (*tls.Config, error) {
+	cfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+	if clientCAFile == "" {
+		return cfg, nil
+	}
+	pem, err := os.ReadFile(clientCAFile)
+	if err != nil {
+		return nil, fmt.Errorf("client_ca: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("client_ca: no certificates in %s", clientCAFile)
+	}
+	cfg.ClientCAs = pool
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	return cfg, nil
+}

@@ -67,6 +67,9 @@ func (s *Store) AddReport(r meter.Report) {
 }
 
 type view struct {
+	ID        string         `json:"id,omitempty"`
+	Role      string         `json:"role,omitempty"`
+	Draining  bool           `json:"draining"`
 	Key       string         `json:"key"`
 	OK        bool           `json:"ok"`
 	Error     string         `json:"error,omitempty"`
@@ -77,11 +80,28 @@ type view struct {
 	Spend     Spend          `json:"spend"`
 }
 
+// Options adds this process's identity to the status view. KeyID stays the
+// credential name used by session derivation; ID names the node or hub.
+type Options struct {
+	ID       string
+	Role     string
+	Draining func() bool
+}
+
 // Handler returns the status endpoint.
 func Handler(keyID string, st *Store) http.HandlerFunc {
+	return HandlerWithOptions(Options{}, keyID, st)
+}
+
+// HandlerWithOptions returns the status endpoint with identity fields.
+func HandlerWithOptions(opts Options, keyID string, st *Store) http.HandlerFunc {
+	draining := opts.Draining
+	if draining == nil {
+		draining = func() bool { return false }
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		snap, ok := st.Get()
-		v := view{Key: keyID, OK: ok}
+		v := view{ID: opts.ID, Role: opts.Role, Draining: draining(), Key: keyID, OK: ok}
 		if ok {
 			v.Headroom = snap.Headroom()
 			v.Binding = snap.Binding()

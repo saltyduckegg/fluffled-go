@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"runtime"
@@ -24,15 +26,36 @@ const (
 	DefaultClientIdentityRefreshHours = 24
 )
 
-// Peer is another node the hub may relay to.
+// Peer is another node or hub this hub may relay to.
 type Peer struct {
-	ID    string `json:"id"`
-	Addr  string `json:"addr,omitempty"`
-	Token string `json:"token"`
+	ID string `json:"id"`
+	// Kind is "node" (the default) or "hub". A hub peer is terminal: it only
+	// serves requests with its own key.
+	Kind        string `json:"kind,omitempty"`
+	Addr        string `json:"addr,omitempty"`
+	Token       string `json:"token"`
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
-// Hub is where a node dials to spill.
+// KindNode and KindHub are the two kinds of peer a hub trusts.
+const (
+	KindNode = "node"
+	KindHub  = "hub"
+)
+
+// EffectiveKind returns the peer kind, defaulting to node.
+func (p Peer) EffectiveKind() string {
+	if p.Kind == "" {
+		return KindNode
+	}
+	return p.Kind
+}
+
+// Hub is where a node dials to spill. A node may configure several hubs.
 type Hub struct {
+	// ID names the hub in handshakes, owner headers and logs. When omitted it
+	// is derived from Addr so a legacy single-hub config keeps working.
+	ID          string `json:"id,omitempty"`
 	Addr        string `json:"addr"`
 	Token       string `json:"token"`
 	Fingerprint string `json:"fingerprint,omitempty"`
@@ -131,6 +154,9 @@ type Config struct {
 	ID string `json:"id"`
 	// Role is "node" or "hub".
 	Role string `json:"role"`
+	// ClusterID ties nodes and hubs together. A hello carrying another
+	// cluster_id is refused. Empty is accepted for legacy configurations.
+	ClusterID string `json:"cluster_id,omitempty"`
 	// Listen is the address the local client connects to.
 	Listen string `json:"listen"`
 	// Provider is the upstream this node serves.
@@ -155,17 +181,36 @@ type Config struct {
 	MoveCap float64 `json:"move_cap"`
 	// Hub is where this node spills to. Nil means never spill.
 	Hub *Hub `json:"hub,omitempty"`
+	// Hubs are the hubs this node spills to. hub and hubs are mutually
+	// exclusive; the legacy hub field is treated as a one-element list.
+	Hubs []Hub `json:"hubs,omitempty"`
 	// ForwardListen is the hub's address for incoming node tunnels.
 	ForwardListen string `json:"forward_listen,omitempty"`
-	// Peers are the nodes a hub may relay to, in priority order.
+	// Peers are the nodes and hubs a hub may relay to.
 	Peers []Peer `json:"peers,omitempty"`
 	// TLSCert and TLSKey are the hub's certificate. Created if missing.
 	TLSCert string `json:"tls_cert,omitempty"`
 	TLSKey  string `json:"tls_key,omitempty"`
+	// ClientCA, when set, requires and verifies a client certificate (mTLS).
+	ClientCA string `json:"client_ca,omitempty"`
 	// Compact, when set, summarises spilled conversations before routing them.
 	Compact *Compact `json:"compact,omitempty"`
+	// AdminToken, when set, is required by the loopback drain endpoint.
+	AdminToken string `json:"admin_token,omitempty"`
 	// ClientIdentity controls the identity this node presents to upstreams.
 	ClientIdentity ClientIdentity `json:"client_identity"`
+}
+
+// HubList returns the configured hubs, treating the legacy single hub as a
+// one-element list. An empty result means this node never spills.
+func (c *Config) HubList() []Hub {
+	if len(c.Hubs) > 0 {
+		return c.Hubs
+	}
+	if c.Hub != nil {
+		return []Hub{*c.Hub}
+	}
+	return nil
 }
 
 func Load(path string) (*Config, error) {
@@ -225,7 +270,22 @@ func (c *Config) applyDefaults() {
 	if c.TLSKey == "" {
 		c.TLSKey = "hub-key.pem"
 	}
+	c.applyHubDefaults()
 	c.ClientIdentity.applyDefaults()
+}
+
+// applyHubDefaults names a hub that was configured without an id. A legacy
+// single-hub config keeps working; the address is stable and unique enough for
+// the owner/header fields.
+func (c *Config) applyHubDefaults() {
+	for i := range c.Hubs {
+		if c.Hubs[i].ID == "" {
+			c.Hubs[i].ID = c.Hubs[i].Addr
+		}
+	}
+	if c.Hub != nil && c.Hub.ID == "" {
+		c.Hub.ID = c.Hub.Addr
+	}
 }
 
 func (ci *ClientIdentity) applyDefaults() {
@@ -421,11 +481,25 @@ func (c *Config) validate() error {
 	if _, err := session.ParseSalt(c.SessionSalt); err != nil {
 		return err
 	}
+	if err := validateClusterID(c.ClusterID); err != nil {
+		return err
+	}
+	if err := validateLoopbackListen(c.Listen); err != nil {
+		return err
+	}
 	if c.Role == "hub" && c.ForwardListen == "" {
 		return fmt.Errorf("forward_listen is required for a hub")
 	}
-	if c.Hub != nil && c.Hub.Addr == "" {
-		return fmt.Errorf("hub.addr is required when hub is set")
+	if err := c.validateHubs(); err != nil {
+		return err
+	}
+	if err := c.validatePeers(); err != nil {
+		return err
+	}
+	if c.ClientCA != "" {
+		if _, err := os.Stat(c.ClientCA); err != nil {
+			return fmt.Errorf("client_ca: %w", err)
+		}
 	}
 	if c.Compact != nil {
 		if c.Compact.Base == "" || c.Compact.Model == "" || c.Compact.KeyFile == "" {
@@ -437,6 +511,114 @@ func (c *Config) validate() error {
 	}
 	if err := c.ClientIdentity.validate(); err != nil {
 		return fmt.Errorf("client_identity: %w", err)
+	}
+	return nil
+}
+
+// validateClusterID accepts a 32-byte hex cluster id, or empty for a legacy
+// configuration that has not set one yet.
+func validateClusterID(id string) error {
+	if id == "" {
+		return nil
+	}
+	b, err := hex.DecodeString(id)
+	if err != nil || len(b) != 32 {
+		return fmt.Errorf("cluster_id must be 32 bytes as hex, got %q", id)
+	}
+	return nil
+}
+
+// validateLoopbackListen keeps the client edge on the loopback interface.
+// Public traffic reaches a hub only through forward_listen.
+func validateLoopbackListen(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("listen must be a host:port, got %q", addr)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen must be a loopback address (D4: the edge is not exposed), got %q", addr)
+	}
+	return nil
+}
+
+func (c *Config) validateHubs() error {
+	if len(c.Hubs) > 0 && c.Hub != nil {
+		return fmt.Errorf("hubs and hub are mutually exclusive")
+	}
+	if c.Role == "hub" && len(c.Hubs) > 0 {
+		return fmt.Errorf("hubs configures a node's uplinks; a hub peers through peers with kind hub")
+	}
+	seenID := map[string]bool{}
+	seenToken := map[string]bool{}
+	for _, h := range c.HubList() {
+		if h.Addr == "" {
+			return fmt.Errorf("hub.addr is required when a hub is set")
+		}
+		if h.ID == "" {
+			return fmt.Errorf("hub id is required")
+		}
+		if h.ID == c.ID {
+			return fmt.Errorf("hub %q has the same id as this node", h.ID)
+		}
+		if h.Token == "" {
+			return fmt.Errorf("hub %q has no token", h.ID)
+		}
+		if seenID[h.ID] {
+			return fmt.Errorf("hub id %q is configured more than once", h.ID)
+		}
+		if seenToken[h.Token] {
+			return fmt.Errorf("hub %q reuses another hub's token", h.ID)
+		}
+		seenID[h.ID] = true
+		seenToken[h.Token] = true
+	}
+	return nil
+}
+
+func (c *Config) validatePeers() error {
+	seenID := map[string]bool{}
+	seenToken := map[string]bool{}
+	for _, p := range c.Peers {
+		if p.ID == "" {
+			return fmt.Errorf("peer.id is required")
+		}
+		if p.ID == c.ID {
+			return fmt.Errorf("peer %q has the same id as this node", p.ID)
+		}
+		if seenID[p.ID] {
+			return fmt.Errorf("peer id %q is configured more than once", p.ID)
+		}
+		if p.Token == "" {
+			return fmt.Errorf("peer %q has no token", p.ID)
+		}
+		if seenToken[p.Token] {
+			return fmt.Errorf("peer %q reuses another peer's token", p.ID)
+		}
+		switch p.EffectiveKind() {
+		case KindNode:
+		case KindHub:
+			if c.Role != "hub" {
+				return fmt.Errorf("peer %q is kind hub but this process is role %q", p.ID, c.Role)
+			}
+			// The lexicographically smaller id dials, the larger accepts. Only
+			// the dialer needs the peer's address and pinned fingerprint.
+			if c.ID < p.ID {
+				if p.Addr == "" {
+					return fmt.Errorf("hub peer %q needs addr on the dialing side", p.ID)
+				}
+				if p.Fingerprint == "" {
+					return fmt.Errorf("hub peer %q needs fingerprint on the dialing side", p.ID)
+				}
+			}
+		default:
+			return fmt.Errorf("peer %q has kind %q; want node or hub", p.ID, p.Kind)
+		}
+		seenID[p.ID] = true
+		seenToken[p.Token] = true
 	}
 	return nil
 }
