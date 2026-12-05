@@ -11,8 +11,8 @@ import (
 	"log"
 	"os"
 
-	"github.com/lizz/fluffle/internal/config"
-	"github.com/lizz/fluffle/internal/secret"
+	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/secret"
 )
 
 func main() {

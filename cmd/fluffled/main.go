@@ -15,15 +15,15 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/lizz/fluffle/internal/compact"
-	"github.com/lizz/fluffle/internal/config"
-	"github.com/lizz/fluffle/internal/edge"
-	"github.com/lizz/fluffle/internal/health"
-	"github.com/lizz/fluffle/internal/relay"
-	"github.com/lizz/fluffle/internal/status"
-	"github.com/lizz/fluffle/internal/tlsutil"
-	"github.com/lizz/fluffle/internal/tunnel"
-	"github.com/lizz/fluffle/internal/usage"
+	"github.com/saltyduckegg/fluffled-go/internal/compact"
+	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/edge"
+	"github.com/saltyduckegg/fluffled-go/internal/health"
+	"github.com/saltyduckegg/fluffled-go/internal/relay"
+	"github.com/saltyduckegg/fluffled-go/internal/status"
+	"github.com/saltyduckegg/fluffled-go/internal/tlsutil"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
+	"github.com/saltyduckegg/fluffled-go/internal/usage"
 )
 
 const statusTTL = 20 * time.Minute

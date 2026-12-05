@@ -8,8 +8,8 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/lizz/fluffle/internal/tlsutil"
-	"github.com/lizz/fluffle/internal/tunnel"
+	"github.com/saltyduckegg/fluffled-go/internal/tlsutil"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
 // Join dials the hub, introduces this node, and returns the live session.

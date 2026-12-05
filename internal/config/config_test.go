@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/lizz/fluffle/internal/secret"
+	"github.com/saltyduckegg/fluffled-go/internal/secret"
 )
 
 func TestMoveDefaults(t *testing.T) {

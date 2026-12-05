@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lizz/fluffle/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/config"
 )
 
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"

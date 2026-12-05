@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lizz/fluffle/internal/meter"
+	"github.com/saltyduckegg/fluffled-go/internal/meter"
 )
 
 // Client reads a key's live allowance from the Go usage endpoint.

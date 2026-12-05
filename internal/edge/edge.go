@@ -18,10 +18,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lizz/fluffle/internal/config"
-	"github.com/lizz/fluffle/internal/meter"
-	"github.com/lizz/fluffle/internal/session"
-	"github.com/lizz/fluffle/internal/tunnel"
+	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/meter"
+	"github.com/saltyduckegg/fluffled-go/internal/session"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
 const tailLimit = 256 * 1024

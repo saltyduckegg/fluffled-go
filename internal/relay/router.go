@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lizz/fluffle/internal/edge"
-	"github.com/lizz/fluffle/internal/health"
-	"github.com/lizz/fluffle/internal/tunnel"
+	"github.com/saltyduckegg/fluffled-go/internal/edge"
+	"github.com/saltyduckegg/fluffled-go/internal/health"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
 // NodeRouter decides where a session runs.

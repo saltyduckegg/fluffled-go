@@ -1,4 +1,4 @@
-module github.com/lizz/fluffle
+module github.com/saltyduckegg/fluffled-go
 
 go 1.22
 

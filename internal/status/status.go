@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lizz/fluffle/internal/meter"
+	"github.com/saltyduckegg/fluffled-go/internal/meter"
 )
 
 // Spend is what this process has counted since it started, from the per-request

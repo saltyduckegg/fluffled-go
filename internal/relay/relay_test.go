@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lizz/fluffle/internal/config"
-	"github.com/lizz/fluffle/internal/edge"
-	"github.com/lizz/fluffle/internal/health"
-	"github.com/lizz/fluffle/internal/tlsutil"
-	"github.com/lizz/fluffle/internal/tunnel"
+	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/edge"
+	"github.com/saltyduckegg/fluffled-go/internal/health"
+	"github.com/saltyduckegg/fluffled-go/internal/tlsutil"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"

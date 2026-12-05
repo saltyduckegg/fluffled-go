@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/lizz/fluffle/internal/health"
-	"github.com/lizz/fluffle/internal/secret"
-	"github.com/lizz/fluffle/internal/session"
+	"github.com/saltyduckegg/fluffled-go/internal/health"
+	"github.com/saltyduckegg/fluffled-go/internal/secret"
+	"github.com/saltyduckegg/fluffled-go/internal/session"
 )
 
 // Peer is another node the hub may relay to.
