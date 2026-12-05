@@ -11,20 +11,30 @@ renaming them would force a coordinated redeploy (see
 [Compatibility](#compatibility)).
 
 ```
-laptop ──TLS──▶ hub (public) ──▶ upstream
-node-c ──TLS──▶ hub
+laptop ──TLS──▶ hub A ──▶ upstream
+   └────TLS──▶ hub B ──▶ upstream
+node-c ──TLS──▶ hub A
+   └────TLS──▶ hub B
+hub A ◀──── hub link (TLS pin + per-pair token) ────▶ hub B
 ```
+
+Two hubs may peer. Every node connects to both when it can; a new session picks
+a reachable, non-draining hub uniformly at random as its **owner**. The owner
+places the request by pace in its pool (itself, every node connected to it, and
+the peer hub's own key), and the peer hub is just another account. A hub link is
+terminal: the receiving hub serves with its own key and never routes again.
 
 ## How it behaves
 
 | Moment | What happens |
 |---|---|
-| New session | placed on the node with the highest deadline pressure (see below) |
-| Same session later | stays on that node; only a cold point moves it |
+| New session | picks a reachable, non-draining hub uniformly at random as owner; the owner places it on the account with the highest deadline pressure |
+| Same session later | sticks to its owner hub; only a cold point or a plan-spent `429` moves it |
 | Context collapses (>50%) | that conversation compacted, so the session may move |
-| A plan is spent (`429`) | the session may move to another account |
+| A plan is spent (`429`) | the session may move to another account, or once to the other hub |
 | Burst rate limit (`rate_limit_error`) | passed through unchanged; waiting clears it |
-| A session moves | the receiving account gets a summary when one can be made; if the summarizer is low or fails, the original prefix is forwarded instead |
+| Owner hub down/draining | the node promotes the other hub, advances the epoch, and keeps the `Home`/`Served-By` hint; the old hub never reclaims |
+| A session moves | the receiving account gets a summary when one can be made; if the summarizer is low or fails, the request is refused with `503` and the original prefix is never forwarded |
 
 Deadline pressure is `pace = (target − monthly used) / days until reset`. A node
 that must spend to reach `target` before its reset attracts traffic; one that is
@@ -32,13 +42,21 @@ already there does not. The hub applies the same score to itself and to every
 node connected to it, so a request arriving from a node is placed globally, not
 just locally.
 
-A node compares itself with every account its hub can place on, not with the
-hub's own key: the hub answers `GET /status?pool=1` with its own status and
-each connected node's. A relayed request also comes back marked with the node
-that really served it, so the entry node logs `router: laptop -> hub -> node-c
+A node compares itself with every account the owner hub can place on: the hub
+answers `GET /status?pool=1` with its own status, every connected node's and the
+peer hub's. A relayed request also comes back marked with the node or hub that
+really served it, so the entry node logs `router: laptop -> hub-a -> node-c
 answered 200` rather than naming the gateway that only forwarded it. An older
 hub returns its usual status for the pool query, and the node falls back to
 comparing the gateway alone.
+
+When the owner hub is unreachable, unhealthy or draining, the node fails over to
+the other hub and raises the owner epoch. If the session was served by a still
+reachable node key, the new owner continues on that same account without
+compaction (`Served-By`); if it was served by the dead hub's own key or there is
+no hint, the new owner summarizes first. A request that cannot be summarized is
+refused with `503`. The old hub does not reclaim an existing session when it
+comes back; new sessions may pick it again.
 
 The summary that stands in for a moved conversation is cached per conversation
 (up to a few prefixes each, LRU bounded by `compact.cache_size`), so later turns
@@ -46,8 +64,8 @@ reuse it instead of calling the summariser again. A subagent has its own
 conversation id even though it shares its parent's affinity id, so its short
 prompt neither replaces the parent's summary nor looks like a compaction.
 
-A node rejoins its hub on its own after a drop, with a backoff, and serves
-locally with its own key while the tunnel is down.
+A node rejoins each configured hub on its own after a drop, with a backoff, and
+serves locally with its own key while no hub is reachable.
 
 ## Client identity
 
@@ -124,11 +142,14 @@ files still start with `trinity-key-v1`, and the passphrase variable is still
 `TRINITY_KEY_PASSPHRASE`.
 
 On the wire, a relayed request is identified by the authenticated tunnel rather
-than by a synthetic header. Internal headers are `X-Fluffle-Moved`, which marks
-a quota move so the hub summarizes it, and `X-Fluffle-Want-Served-By` /
-`X-Fluffle-Served-By`, which let the entry node log the node that really served
-a request. The old `X-Trinity-*` names are still read and written while older
-nodes are connected. Remove the legacy names once every node runs this build.
+than by a synthetic header. Internal headers are `X-Fluffle-Moved` (a quota
+move), `X-Fluffle-Owner`/`Epoch`/`Home` (the session's owner and its failover
+generation), `X-Fluffle-Served-By`/`Want-Served-By` (the account that really
+served it), and `X-Fluffle-Hop`/`From` on a hub-peer egress. They are stripped
+before anything reaches an upstream or a client, and a client cannot forge one
+to steer routing. The old `X-Trinity-*` names are still read and written while
+older nodes are connected. Remove the legacy names once every node runs this
+build.
 
 The `provider` block is a clean break from the old top-level `upstream` and
 `path_prefix`. Update the binary and every config together: an old binary
