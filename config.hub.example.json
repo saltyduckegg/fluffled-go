@@ -22,7 +22,7 @@
   "tls_key": "hub-key.pem",
   "compact": {
     "base": "https://api.minimaxi.com/v1",
-    "model": "MiniMax-M3",
+    "model": "MiniMax-M3.1-Flash",
     "key_file": "minimax.txt",
     "quota_floor": 0.2,
     "max_input_tokens": 500000,

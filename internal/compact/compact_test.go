@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func body(msgs ...string) []byte {
@@ -326,6 +328,111 @@ func TestManagerKeepsRewritingAfterTheMove(t *testing.T) {
 	if !strings.Contains(string(out), "THE SUMMARY") {
 		t.Fatalf("later turn lost the summary: %s", out)
 	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("summarize called %d times, want 1", got)
+	}
+}
+
+func TestManagerKeepsSummariesForEachConversation(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	parent := body("p1", "p2", "p3", "p4", "p5", "p6")
+	child := body("c1", "c2", "c3", "c4")
+	if _, err := m.Prepare(context.Background(), "ses_parent", parent, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Prepare(context.Background(), "ses_child", child, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// The child summary must not evict the parent's.
+	out, err := m.Prepare(context.Background(), "ses_parent", body("p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "THE SUMMARY") {
+		t.Fatalf("parent summary was lost: %s", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("summarize called %d times, want 2", got)
+	}
+}
+
+func TestManagerKeepsOldPrefixAfterCompaction(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	oldPrefix := body("a", "b", "c", "d", "e", "f")
+	if _, err := m.Prepare(context.Background(), "s1", oldPrefix, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Prepare(context.Background(), "s1", body("x", "y", "z", "p", "q", "r"), true); err != nil {
+		t.Fatal(err)
+	}
+	// A compaction replaced the prefix; the old summary must still be reusable
+	// if the client returns to it.
+	out, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f", "g", "h"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "THE SUMMARY") {
+		t.Fatalf("old prefix summary was lost: %s", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("summarize called %d times, want 2", got)
+	}
+}
+
+func TestManagerSummarizesOnceUnderConcurrency(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			time.Sleep(20 * time.Millisecond)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	in := body("a", "b", "c", "d", "e", "f")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := m.Prepare(context.Background(), "s1", in, true); err != nil {
+				t.Errorf("prepare: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Fatalf("summarize called %d times, want 1", got)
 	}

@@ -51,12 +51,26 @@ func SetMoved(h http.Header) {
 	h.Set(LegacyHeaderMoved, "1")
 }
 
+// Conversation is the id that names one conversation. OpenCode sends the
+// affinity id in X-Opencode-Session, and a subagent shares it with its parent;
+// the true session id is X-Opencode-Session-Id. Account placement keeps the
+// affinity, but summaries and context-drop detection must use the conversation,
+// or a subagent's short prompt looks like a compaction of its parent.
+func Conversation(h http.Header) string {
+	if id := h.Get("X-Opencode-Session-Id"); id != "" {
+		return id
+	}
+	return h.Get("X-Opencode-Session")
+}
+
 // Forwarder moves a session to another node.
 
 type Forwarder interface {
-	// Target is where the session belongs; "" means here. moved reports that an
-	// existing session is being moved off the account that served it.
-	Target(session string, tokens int) (peer string, moved bool)
+	// Target is where the session belongs; "" means here. affinity is the
+	// account key that a session and its subagents share; conversation is the
+	// one conversation whose context growth is being tracked. moved reports that
+	// an existing session is being moved off the account that served it.
+	Target(affinity, conversation string, tokens int) (peer string, moved bool)
 	// Failover is called after a 429 that is not the burst limiter: the plan is
 	// spent, so the session may move.
 	Failover(ctx context.Context, session string) string
@@ -129,10 +143,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the legacy header only keeps an old hub or peer working.
 	forwarded := tunnel.Relayed(r.Context()) || r.Header.Get(LegacyHeaderForwarded) == "1"
 	sid := r.Header.Get("X-Opencode-Session")
+	conversation := Conversation(r.Header)
 
 	// A session that already lives elsewhere goes there, before anything else.
 	if fwd := e.forwarder(); !forwarded && fwd != nil {
-		if peer, moved := fwd.Target(sid, len(body)/4); peer != "" {
+		if peer, moved := fwd.Target(sid, conversation, len(body)/4); peer != "" {
 			if moved {
 				SetMoved(r.Header)
 			}

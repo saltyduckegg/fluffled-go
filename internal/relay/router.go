@@ -133,26 +133,28 @@ func (r *NodeRouter) maybeMove(ctx context.Context, session, cur string) (string
 	return peer, true
 }
 
-// Target is where a session should go now; "" means this node. moved is true
-// when an existing session is being moved off the account that served it, the
-// case where the prompt must be summarized first.
-func (r *NodeRouter) Target(session string, tokens int) (peer string, moved bool) {
+// Target is where a session should go now; "" means this node. affinity is the
+// account key that a session and its subagents share; conversation is the one
+// conversation whose context growth is tracked. moved is true when an existing
+// session is being moved off the account that served it, the case where the
+// prompt must be summarized first.
+func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer string, moved bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
 	r.mu.Lock()
-	cur, exists := r.affinity[session]
-	last := r.lastTokens[session]
+	cur, exists := r.affinity[affinity]
+	last := r.lastTokens[conversation]
 	r.mu.Unlock()
 
 	if !exists {
 		best := r.bestNode(ctx)
 		r.mu.Lock()
-		r.affinity[session] = best
-		r.home[session] = best
-		r.lastTokens[session] = tokens
+		r.affinity[affinity] = best
+		r.home[affinity] = best
+		r.lastTokens[conversation] = tokens
 		r.mu.Unlock()
-		log.Printf("router: session %s starts on %s", short(session), best)
+		log.Printf("router: session %s starts on %s", short(affinity), best)
 		if best == r.Local {
 			return "", false
 		}
@@ -160,14 +162,15 @@ func (r *NodeRouter) Target(session string, tokens int) (peer string, moved bool
 	}
 
 	// A collapse in the context is a compaction: the cache is being rebuilt
-	// anyway, so this is the cheapest moment to move.
+	// anyway, so this is the cheapest moment to move. The comparison is per
+	// conversation: a subagent's short prompt is not a collapse of its parent.
 	if last > 0 && tokens*2 < last {
-		if peer, moved := r.maybeMove(ctx, session, cur); moved {
+		if peer, moved := r.maybeMove(ctx, affinity, cur); moved {
 			r.mu.Lock()
-			r.affinity[session] = peer
-			r.lastTokens[session] = tokens
+			r.affinity[affinity] = peer
+			r.lastTokens[conversation] = tokens
 			r.mu.Unlock()
-			log.Printf("router: session %s compacted, moves to %s", short(session), peer)
+			log.Printf("router: session %s compacted, moves to %s", short(affinity), peer)
 			if peer == r.Local {
 				return "", true
 			}
@@ -176,7 +179,7 @@ func (r *NodeRouter) Target(session string, tokens int) (peer string, moved bool
 	}
 
 	r.mu.Lock()
-	r.lastTokens[session] = tokens
+	r.lastTokens[conversation] = tokens
 	r.mu.Unlock()
 
 	if cur == r.Local {

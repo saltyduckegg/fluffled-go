@@ -119,7 +119,7 @@ router for the first time and keeps its full conversation.
 ```json
 "compact": {
   "base": "https://api.minimaxi.com/v1",
-  "model": "MiniMax-M3",
+  "model": "MiniMax-M3.1-Flash",
   "key_file": "minimax.txt",
   "quota_floor": 0.2,
   "max_input_tokens": 500000,
@@ -310,7 +310,7 @@ so the second account never sees the original.
 ```json
 "compact": {
   "base": "https://api.minimaxi.com/v1",
-  "model": "MiniMax-M3",
+  "model": "MiniMax-M3.1-Flash",
   "key_file": "minimax.txt",
   "quota_floor": 0.2,
   "max_input_tokens": 500000,
@@ -319,25 +319,28 @@ so the second account never sees the original.
 }
 ```
 
-- The summary covers a fixed cut and is cached per session. Later turns resend
-  the same prefix plus new messages, so the cached summary is reused as long as
-  that prefix is byte-identical; only a client-side compaction (a different
-  prefix) pays for a new summary.
+- The summary covers a fixed cut and is cached per conversation. Later turns
+  resend the same prefix plus new messages, so the cached summary is reused as
+  long as that prefix is byte-identical; only a client-side compaction (a
+  different prefix) pays for a new summary. A subagent shares its parent's
+  affinity id but has its own conversation id, so its short prompt neither
+  replaces the parent's summary nor triggers a move.
 - The rewrite stays on for a session that moved: later turns carry no move
   marker, but the hub keeps replacing that prefix, so the original conversation
   does not come back.
 - `cache_size` bounds that cache. When it is full the least recently used
-  session is dropped, so memory does not grow with the number of sessions.
+  conversation is dropped, so memory does not grow with the number of sessions.
 - `quota_floor` is the five-hour percentage of the MiniMax plan below which the
-  hub refuses to compact and returns `429` instead. This protects the plan.
+  hub skips the summary and forwards the original request. A summary is an
+  optimization; a low plan must not turn the user's request into a `429`.
 - `max_input_tokens` keeps each summarization call under the long-context
   surcharge. Text above it is split and summarised in parts.
 - `keep_recent` messages stay verbatim; the cut never lands on a tool result.
 
-Measured on the China endpoint (`api.minimaxi.com`, `MiniMax-M3`), one percent of
-the five-hour window is about 66k tokens below 512k of context, and about half
-that above it. A 260k-token session therefore costs roughly 4% of the window per
-compaction.
+Measured on the China endpoint with `MiniMax-M3` (the default before
+`MiniMax-M3.1-Flash`), one percent of the five-hour window is about 66k tokens
+below 512k of context, and about half that above it. A 260k-token session
+therefore costs roughly 4% of the window per compaction.
 
 ## Third node (node-c)
 
