@@ -223,16 +223,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	forwarded := tunnel.Relayed(r.Context())
 	if !forwarded {
 		// Internal markers are ours. A client that sends one is stripped here,
-		// before it can influence routing or reach another node. Want-Served-By
-		// is the one marker an old relay still asks for, so it is kept.
+		// before it can influence routing or reach another node.
 		stripForgedInternal(r.Header)
 	}
-	if r.Header.Get(HeaderWantServedBy) == "1" {
-		id := e.cfg.ID
-		if id == "" {
-			id = e.cfg.KeyID
+	wantServedBy := r.Header.Get(HeaderWantServedBy) == "1"
+	servedByID := ""
+	if wantServedBy {
+		servedByID = e.cfg.ID
+		if servedByID == "" {
+			servedByID = e.cfg.KeyID
 		}
-		w.Header().Set(HeaderServedBy, id)
 	}
 	sid := ""
 	if h := e.cfg.Provider.SessionHeader; h != "" {
@@ -324,6 +324,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			copyHeader(w.Header(), resp.Header)
 			StripHopByHop(w.Header())
+			stripInternal(w.Header())
+			if wantServedBy {
+				w.Header().Set(HeaderServedBy, servedByID)
+			}
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(peek)
 			return
@@ -334,6 +338,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	copyHeader(w.Header(), resp.Header)
 	StripHopByHop(w.Header())
+	stripInternal(w.Header())
+	if wantServedBy {
+		w.Header().Set(HeaderServedBy, servedByID)
+	}
 	w.WriteHeader(resp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)

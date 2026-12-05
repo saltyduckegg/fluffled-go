@@ -3161,6 +3161,56 @@ func TestPoolFullMarkerStrippedOnRetry(t *testing.T) {
 	}
 }
 
+// C3: a marked first refusal must still respect an earlier Sent for the same
+// conversation; the current refusal is not proof that no prior attempt served.
+func TestMarkedFirstRefusalWithPriorSentMoves(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		header http.Header
+	}{
+		{"409", http.StatusConflict, nil},
+		{"draining503", http.StatusServiceUnavailable, http.Header{"Retry-After": []string{"30"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var home, moved string
+			linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				markWrote(req)
+				h := http.Header{}
+				for k, v := range tc.header {
+					h[k] = append([]string(nil), v...)
+				}
+				h.Set(edge.HeaderNotServed, "1")
+				return &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(strings.NewReader("refused"))}, nil
+			})}
+			linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				home = req.Header.Get(edge.HeaderHome)
+				moved = req.Header.Get(edge.HeaderMoved)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+			})}
+			r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+				func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+			r.SessionHeader = "X-Opencode-Session"
+			r.Rnd = func() float64 { return 0 }
+			r.sessions["s1"] = &sessionRecord{
+				OwnerHub: "hub-a",
+				Sent:     map[string]bool{"s1": true},
+				Boot:     r.boot, Epoch: 1,
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+			req.Header.Set("X-Opencode-Session", "s1")
+			rec := httptest.NewRecorder()
+			r.Forward(rec, req, []byte(`{}`), "hub-a")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d; want the retry to succeed", rec.Code)
+			}
+			if home != "hub-a" || moved != "1" {
+				t.Fatalf("retry Home=%q Moved=%q; an earlier Sent must retry as a move", home, moved)
+			}
+		})
+	}
+}
+
 func markWrote(req *http.Request) {
 	if tr := httptrace.ContextClientTrace(req.Context()); tr != nil && tr.WroteRequest != nil {
 		tr.WroteRequest(httptrace.WroteRequestInfo{})

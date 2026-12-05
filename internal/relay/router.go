@@ -936,7 +936,11 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != ""))
 			var next string
 			if first {
-				next = r.failoverToFirst(key, peer)
+				// The current attempt was refused before routing, but an
+				// earlier written attempt may still have reached an account.
+				// failoverTo is Served/Sent aware: a fresh conversation is a
+				// first placement, a previously sent one is a move.
+				next = r.failoverTo(key, peer, conversation)
 			} else {
 				next = r.failoverToMoved(key, peer, conversation)
 			}
@@ -966,23 +970,6 @@ func (r *NodeRouter) currentOwner(key string) string {
 }
 
 // failoverTo moves a record to a reachable hub other than from and returns it.
-// failoverToFirst retries on another hub as a proven first placement: the
-// first hub rejected the request without serving it, so nothing is marked moved.
-func (r *NodeRouter) failoverToFirst(key, from string) string {
-	next := r.pickOther(from)
-	if next == "" {
-		return ""
-	}
-	r.update(key, func(rec *sessionRecord) {
-		rec.HomeHub = next
-		rec.OwnerHub = next
-		rec.Epoch++
-		rec.LastSeen = time.Now()
-	})
-	log.Printf("router: session %s first placement moves %q -> %q", short(key), from, next)
-	return next
-}
-
 func (r *NodeRouter) failoverTo(key, from, conversation string) string {
 	next := r.pickOther(from)
 	if next == "" {

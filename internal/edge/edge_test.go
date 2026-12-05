@@ -266,6 +266,54 @@ func TestClientWantServedByIsStripped(t *testing.T) {
 	}
 }
 
+// An upstream response cannot spoof internal routing markers; the edge strips
+// them and sets its own Served-By when asked.
+func TestUpstreamCannotSpoofInternalResponseHeaders(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(HeaderNotServed, "1")
+		w.Header().Set(HeaderPoolFull, "1")
+		w.Header().Set(HeaderServedBy, "evil")
+		w.Header().Set("X-Trinity-Moved", "1")
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer up.Close()
+	e, err := New(&config.Config{
+		ID:          "node-c",
+		KeyID:       "node-c",
+		Provider:    config.Provider{BaseURL: up.URL, SessionHeader: "X-Opencode-Session"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req = req.WithContext(tunnel.WithRelayed(req.Context()))
+	req.Header.Set(HeaderWantServedBy, "1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d; want 409", rec.Code)
+	}
+	for _, h := range []string{HeaderNotServed, HeaderPoolFull, "X-Trinity-Moved"} {
+		if got := rec.Header().Get(h); got != "" {
+			t.Fatalf("client saw spoofed internal header %s=%q", h, got)
+		}
+	}
+	if got := rec.Header().Get(HeaderServedBy); got != "node-c" {
+		t.Fatalf("served-by = %q; want the edge's own id", got)
+	}
+	for k := range rec.Header() {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-fluffle-") && lk != strings.ToLower(HeaderServedBy) {
+			t.Fatalf("client saw internal response header %s", k)
+		}
+		if strings.HasPrefix(lk, "x-trinity-") {
+			t.Fatalf("client saw legacy internal response header %s", k)
+		}
+	}
+}
+
 func TestShortTermLimitClassification(t *testing.T) {
 	cases := []struct {
 		name string
