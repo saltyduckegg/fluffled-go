@@ -36,8 +36,9 @@ const HeaderMoved = "X-Fluffle-Moved"
 // while older nodes are connected; remove it once every node runs this build.
 const LegacyHeaderMoved = "X-Trinity-Moved"
 
-// LegacyHeaderForwarded is the pre-rename relay marker. A new node reads it so
-// an old hub can still send traffic; the new hub writes it to an old peer.
+// LegacyHeaderForwarded is the pre-rename relay marker. A hub still writes it
+// to an old peer; a new node no longer needs to read it because every relayed
+// request already carries the tunnel mark.
 const LegacyHeaderForwarded = "X-Trinity-Forwarded"
 
 // HeaderWantServedBy asks a relay to report which node served the request.
@@ -205,8 +206,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Only traffic relayed from another node is re-identified. A session this
 	// node started keeps the id the client sent. The tunnel mark is
-	// authoritative; the legacy header only keeps an old hub or peer working.
-	forwarded := tunnel.Relayed(r.Context()) || r.Header.Get(LegacyHeaderForwarded) == "1"
+	// authoritative: every relayed request arrives over a tunnel, so a
+	// client-supplied legacy marker must not be trusted.
+	forwarded := tunnel.Relayed(r.Context())
 	if !forwarded {
 		// Internal markers are ours. A client that sends one is stripped here,
 		// before it can influence routing or reach another node. Want-Served-By
@@ -402,6 +404,11 @@ func shortTermLimit(body []byte) bool {
 	return strings.HasPrefix(strings.ToLower(v.Error.Message), "rate limit exceeded")
 }
 
+// ShortTermLimit reports whether a 429 body is the provider's burst limiter.
+// A router uses it to pass the burst limit back to the client rather than
+// spending another account on the same request.
+func ShortTermLimit(body []byte) bool { return shortTermLimit(body) }
+
 // stripInternal removes headers that belong to this network, not to the request.
 // Both prefixes go while old nodes are still connected.
 func stripInternal(h http.Header) {
@@ -413,19 +420,11 @@ func stripInternal(h http.Header) {
 	}
 }
 
-// stripForgedInternal removes client-supplied internal markers before routing,
-// leaving the one legacy request marker a relay is allowed to ask for.
+// stripForgedInternal removes every client-supplied internal marker before
+// routing. Relayed requests arrive over a tunnel and are not passed here, so
+// Want-Served-By from a relay is still honoured.
 func stripForgedInternal(h http.Header) {
-	for k := range h {
-		lk := strings.ToLower(k)
-		if !strings.HasPrefix(lk, "x-fluffle-") && !strings.HasPrefix(lk, "x-trinity-") {
-			continue
-		}
-		if lk == strings.ToLower(HeaderWantServedBy) {
-			continue
-		}
-		delete(h, k)
-	}
+	stripInternal(h)
 }
 
 // ring keeps the last max bytes written to it.

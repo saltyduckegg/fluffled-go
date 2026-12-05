@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
@@ -129,6 +130,7 @@ func TestServedByHeaderIsSetAndTheMarkerIsStripped(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req = req.WithContext(tunnel.WithRelayed(req.Context()))
 	req.Header.Set(HeaderWantServedBy, "1")
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
@@ -200,6 +202,67 @@ func TestBlockedTargetReturns503(t *testing.T) {
 	}
 	if fwd.called {
 		t.Fatal("a blocked session was forwarded")
+	}
+}
+
+// A client-supplied legacy relay marker must not bypass routing; forged
+// internal headers are stripped on the local path.
+func TestClientLegacyForwardedDoesNotBypassRouting(t *testing.T) {
+	fwd := &recordingFwd{peer: "hub"}
+	e, err := New(&config.Config{
+		ID:          "n",
+		KeyID:       "n",
+		Provider:    config.Provider{BaseURL: "http://127.0.0.1:1", SessionHeader: "X-Session-Id"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Fwd = fwd
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Session-Id", "s1")
+	req.Header.Set(LegacyHeaderForwarded, "1")
+	req.Header.Set(HeaderOwner, "forged")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if !fwd.called {
+		t.Fatal("a client-sent X-Trinity-Forwarded bypassed the router")
+	}
+	if fwd.affinity != "s1" {
+		t.Fatalf("router affinity = %q; want s1", fwd.affinity)
+	}
+}
+
+// A client-supplied Want-Served-By is not honoured on the local edge.
+func TestClientWantServedByIsStripped(t *testing.T) {
+	var sawWant string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawWant = r.Header.Get(HeaderWantServedBy)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		ID:          "node-c",
+		KeyID:       "node-c",
+		Provider:    config.Provider{BaseURL: up.URL, SessionHeader: "X-Opencode-Session"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set(HeaderWantServedBy, "1")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(HeaderServedBy); got != "" {
+		t.Fatalf("local response carried Served-By=%q", got)
+	}
+	if sawWant != "" {
+		t.Fatalf("upstream saw the internal marker %q", sawWant)
 	}
 }
 

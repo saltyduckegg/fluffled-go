@@ -35,6 +35,10 @@ type Peer struct {
 	Addr        string `json:"addr,omitempty"`
 	Token       string `json:"token"`
 	Fingerprint string `json:"fingerprint,omitempty"`
+	// ClientCert and ClientKey are presented when this hub dials the peer and
+	// the peer's listener requires mTLS.
+	ClientCert string `json:"client_cert,omitempty"`
+	ClientKey  string `json:"client_key,omitempty"`
 }
 
 // KindNode and KindHub are the two kinds of peer a hub trusts.
@@ -59,6 +63,9 @@ type Hub struct {
 	Addr        string `json:"addr"`
 	Token       string `json:"token"`
 	Fingerprint string `json:"fingerprint,omitempty"`
+	// ClientCert and ClientKey are presented when a listener requires mTLS.
+	ClientCert string `json:"client_cert,omitempty"`
+	ClientKey  string `json:"client_key,omitempty"`
 }
 
 // Compact configures summarising a conversation that moves to another key.
@@ -528,6 +535,23 @@ func validateClusterID(id string) error {
 	return nil
 }
 
+// validateClientCertificate checks the optional mTLS client cert pair.
+func validateClientCertificate(certPath, keyPath string) error {
+	if certPath == "" && keyPath == "" {
+		return nil
+	}
+	if certPath == "" || keyPath == "" {
+		return fmt.Errorf("client_cert and client_key must be set together")
+	}
+	if _, err := os.Stat(certPath); err != nil {
+		return fmt.Errorf("client_cert: %w", err)
+	}
+	if _, err := os.Stat(keyPath); err != nil {
+		return fmt.Errorf("client_key: %w", err)
+	}
+	return nil
+}
+
 // validateLoopbackListen keeps the client edge on the loopback interface.
 // Public traffic reaches a hub only through forward_listen.
 func validateLoopbackListen(addr string) error {
@@ -561,6 +585,12 @@ func (c *Config) validateHubs() error {
 		if h.ID == "" {
 			return fmt.Errorf("hub id is required")
 		}
+		// The legacy single hub may omit the pin for old deployments, but a
+		// hubs list is new: an empty pin encrypts without authenticating the
+		// hub, so a typo there must not silently accept any certificate.
+		if len(c.Hubs) > 0 && h.Fingerprint == "" {
+			return fmt.Errorf("hub %q needs a fingerprint: an empty pin encrypts but does not authenticate the hub", h.ID)
+		}
 		if h.ID == c.ID {
 			return fmt.Errorf("hub %q has the same id as this node", h.ID)
 		}
@@ -572,6 +602,9 @@ func (c *Config) validateHubs() error {
 		}
 		if seenToken[h.Token] {
 			return fmt.Errorf("hub %q reuses another hub's token", h.ID)
+		}
+		if err := validateClientCertificate(h.ClientCert, h.ClientKey); err != nil {
+			return fmt.Errorf("hub %q: %w", h.ID, err)
 		}
 		seenID[h.ID] = true
 		seenToken[h.Token] = true
@@ -616,6 +649,9 @@ func (c *Config) validatePeers() error {
 			}
 		default:
 			return fmt.Errorf("peer %q has kind %q; want node or hub", p.ID, p.Kind)
+		}
+		if err := validateClientCertificate(p.ClientCert, p.ClientKey); err != nil {
+			return fmt.Errorf("peer %q: %w", p.ID, err)
 		}
 		seenID[p.ID] = true
 		seenToken[p.Token] = true

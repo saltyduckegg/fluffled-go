@@ -40,21 +40,23 @@ type Hub struct {
 	ClusterID string
 	SaltFP    string
 
-	mu        sync.Mutex
-	tokens    map[string]string // token -> node id
-	peers     map[string]config.Peer
-	links     map[string]*link // node/hub id -> session
-	bySession map[*tunnel.Session]string
-	kinds     map[*tunnel.Session]string
-	priority  []string
-	keyIDs    map[string]string // key id -> peer id
-	saltFPs   map[string]string // session-salt fingerprint -> peer id
-	epochs    map[string]epochRecord
-	affinity  map[string]string // session -> node id, "" is the hub
-	order     []string          // sessions in the order they were first seen
-	cached    map[string]statusEntry
-	draining  bool
-	compactor *compact.Manager
+	mu         sync.Mutex
+	tokens     map[string]string // token -> node id
+	peers      map[string]config.Peer
+	links      map[string]*link // node/hub id -> session
+	bySession  map[*tunnel.Session]string
+	kinds      map[*tunnel.Session]string
+	priority   []string
+	keyIDs     map[string]string // key id -> peer id
+	saltFPs    map[string]string // session-salt fingerprint -> peer id
+	epochs     map[string]epochRecord
+	epochOrder []string          // sessions in the order their epoch record was first seen
+	affinity   map[string]string // session -> node id, "" is the hub
+	order      []string          // sessions in the order they were first seen
+	orderSet   map[string]bool   // sessions currently in order
+	cached     map[string]statusEntry
+	draining   bool
+	compactor  *compact.Manager
 	// Status answers a node's request for this hub's headroom.
 	Status http.Handler
 }
@@ -110,6 +112,7 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(c
 		bySession:  map[*tunnel.Session]string{},
 		kinds:      map[*tunnel.Session]string{},
 		affinity:   map[string]string{},
+		orderSet:   map[string]bool{},
 		keyIDs:     map[string]string{},
 		saltFPs:    map[string]string{},
 		epochs:     map[string]epochRecord{},
@@ -372,11 +375,16 @@ func (h *Hub) targetFor(ctx context.Context, session string) (string, bool) {
 func (h *Hub) remember(session, node string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, ok := h.affinity[session]; !ok {
+	if h.orderSet == nil {
+		h.orderSet = map[string]bool{}
+	}
+	if !h.orderSet[session] {
+		h.orderSet[session] = true
 		h.order = append(h.order, session)
 		if len(h.order) > affinityCap {
 			oldest := h.order[0]
 			h.order = h.order[1:]
+			delete(h.orderSet, oldest)
 			delete(h.affinity, oldest)
 		}
 	}
@@ -384,6 +392,8 @@ func (h *Hub) remember(session, node string) {
 }
 
 func (h *Hub) forget(session string) {
+	// Keep the session's place in order: a later remember is a move, not a
+	// new session, so repeated moves must not append duplicate entries.
 	h.mu.Lock()
 	delete(h.affinity, session)
 	h.mu.Unlock()
@@ -662,10 +672,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		}
 		if e, ok := h.entryOf(r.Context(), hint); ok && hint != source {
 			if e.role == config.KindHub {
-				if h.servePeer(w, r, session, conversation, body, hint, false, true) {
+				if handled, _ := h.servePeer(w, r, session, conversation, body, hint, false, true); handled {
 					return
 				}
-			} else if h.servePeer(w, r, session, conversation, body, hint, false, false) {
+			} else if handled, _ := h.servePeer(w, r, session, conversation, body, hint, false, false); handled {
 				return
 			}
 			// The hinted account was there a moment ago but the link just
@@ -688,7 +698,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 
 	h.mu.Lock()
-	_, known := h.affinity[session]
+	prev, known := h.affinity[session]
 	h.mu.Unlock()
 	if known {
 		target, ok := h.targetFor(r.Context(), session)
@@ -704,7 +714,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			}
 			h.remember(session, target)
 		}
-		h.serveTarget(w, r, session, conversation, body, target, false, false)
+		// The hub already placed this session, but the node sent no serving
+		// hint. Re-placing it on a different account is a move: summarize (or
+		// refuse) before another account sees the raw prefix.
+		h.serveTarget(w, r, session, conversation, body, target, target != prev, false)
 		return
 	}
 
@@ -742,7 +755,8 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	l := h.links[target]
 	h.mu.Unlock()
 	hubPeer := l != nil && l.kind == config.KindHub
-	if h.servePeer(w, r, session, conversation, body, target, moved, hubPeer) {
+	handled, sent := h.servePeer(w, r, session, conversation, body, target, moved, hubPeer)
+	if handled {
 		return
 	}
 	// The peer was in the pool a moment ago but is unreachable now. Drop its
@@ -751,14 +765,15 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	delete(h.cached, target)
 	h.mu.Unlock()
 
-	if first {
+	if first && !sent {
 		// No account has seen this conversation yet: the hub's own key is a
 		// safe first placement and needs no summary.
 		h.serveHere(w, r, session, conversation, body, false)
 		return
 	}
-	// The session already has a serving account: serving here is a move, so
-	// prepare must summarize it or refuse with 503.
+	// The session already has a serving account, or the peer may have received
+	// the prefix before failing (a transport error or a 429). Serving here is a
+	// move either way: prepare must summarize it or refuse with 503.
 	h.serveHere(w, r, session, conversation, body, true)
 }
 
@@ -804,23 +819,24 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 
 // servePeer hands the request to another node or peer hub. A moved request is
 // summarized so the peer never receives the original prefix; a first placement
-// is not.
-func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool) bool {
+// is not. handled reports that a response was written; sent reports that the
+// request may have reached the peer (so its account may have seen the prefix).
+func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool) (handled, sent bool) {
 	h.mu.Lock()
 	l := h.links[id]
 	h.mu.Unlock()
 	if l == nil {
-		return false
+		return false, false
 	}
 	h.edge.ApplyClientIdentity(r.Header)
 
 	next, ok := h.prepare(w, r, conversation, body, moved)
 	if !ok {
-		return true
+		return true, false
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://"+id+r.URL.RequestURI(), bytes.NewReader(next))
 	if err != nil {
-		return false
+		return false, false
 	}
 	copyHeader(req.Header, r.Header)
 	req.Header.Del(edge.HeaderMoved)
@@ -839,16 +855,25 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 	resp, err := l.tr.RoundTrip(req)
 	if err != nil {
 		log.Printf("hub: %s %q unreachable: %v", l.kind, id, err)
-		return false
+		return false, true
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
+		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 		_ = resp.Body.Close()
+		if edge.ShortTermLimit(peek) {
+			// A burst limiter clears by waiting; passing it through avoids
+			// duplicating the request on another account.
+			resp.Body = io.NopCloser(bytes.NewReader(peek))
+			log.Printf("hub: %s %q hit a burst limit; passing it through", l.kind, id)
+			writeResponse(w, resp)
+			return true, true
+		}
 		log.Printf("hub: %s %q is rate limited", l.kind, id)
-		return false
+		return false, true
 	}
 	log.Printf("hub: relayed to %s %q -> %d", l.kind, id, resp.StatusCode)
 	writeResponse(w, resp)
-	return true
+	return true, true
 }
 
 // acceptEpoch records a node's owner-change counter. Within one boot a lower
@@ -867,6 +892,17 @@ func (h *Hub) acceptEpoch(session, header string) (ok bool, malformed bool) {
 	rec, known := h.epochs[session]
 	if known && rec.boot == boot && epoch < rec.epoch {
 		return false, false
+	}
+	if !known {
+		// sessions are client-supplied, so bound the table the same way the
+		// affinity table is bounded; otherwise the map grows for the life of
+		// the process.
+		h.epochOrder = append(h.epochOrder, session)
+		if len(h.epochOrder) > affinityCap {
+			oldest := h.epochOrder[0]
+			h.epochOrder = h.epochOrder[1:]
+			delete(h.epochs, oldest)
+		}
 	}
 	h.epochs[session] = epochRecord{boot: boot, epoch: epoch}
 	return true, false

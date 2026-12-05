@@ -36,10 +36,20 @@ func SaltFingerprint(salt string) string {
 // Join dials the hub, introduces this node or peer hub, and returns the live
 // session and the id the hub answered with.
 func Join(ctx context.Context, addr, fingerprint, host string, info HelloInfo) (*tunnel.Session, string, error) {
+	return JoinWithConfig(ctx, addr, fingerprint, "", "", host, info)
+}
+
+// JoinWithConfig is Join with an optional client certificate for an mTLS
+// listener.
+func JoinWithConfig(ctx context.Context, addr, fingerprint, clientCert, clientKey, host string, info HelloInfo) (*tunnel.Session, string, error) {
 	if host == "" {
 		host = "fluffle"
 	}
-	sess, err := tunnel.Dial(ctx, addr, tlsutil.ClientConfig(fingerprint))
+	tlsCfg, err := tlsutil.ClientConfigWithCert(fingerprint, clientCert, clientKey)
+	if err != nil {
+		return nil, "", err
+	}
+	sess, err := tunnel.Dial(ctx, addr, tlsCfg)
 	if err != nil {
 		return nil, "", err
 	}
@@ -79,7 +89,7 @@ func Join(ctx context.Context, addr, fingerprint, host string, info HelloInfo) (
 // all, and the hub may call itself something else.
 func (r *NodeRouter) JoinLink(ctx context.Context, l *HubLink, info HelloInfo) (*tunnel.Session, error) {
 	info.Token = l.Token
-	sess, peerID, err := Join(ctx, l.Addr, l.Fingerprint, l.ID, info)
+	sess, peerID, err := JoinWithConfig(ctx, l.Addr, l.Fingerprint, l.ClientCert, l.ClientKey, l.ID, info)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +115,7 @@ func (h *Hub) DialPeer(ctx context.Context, p config.Peer) (*tunnel.Session, err
 		ClusterID: h.ClusterID,
 		SaltFP:    h.SaltFP,
 	}
-	sess, peerID, err := Join(ctx, p.Addr, p.Fingerprint, p.ID, info)
+	sess, peerID, err := JoinWithConfig(ctx, p.Addr, p.Fingerprint, p.ClientCert, p.ClientKey, p.ID, info)
 	if err != nil {
 		return nil, err
 	}

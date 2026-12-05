@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math/rand/v2"
 	"net/http"
@@ -25,6 +26,8 @@ type HubLink struct {
 	Addr        string
 	Token       string
 	Fingerprint string
+	ClientCert  string
+	ClientKey   string
 
 	Session   *tunnel.Session
 	Transport http.RoundTripper
@@ -35,11 +38,12 @@ type HubLink struct {
 
 // sessionRecord is a node's authoritative owner record for one affinity id.
 type sessionRecord struct {
-	OwnerHub   string // current owner hub id; "" means local
-	ServingKey string // node/hub id from the last response's Served-By
-	HomeHub    string // owner the session started on, or the previous owner
-	Boot       string // this node process's random boot id
-	Epoch      uint64 // owner changes
+	OwnerHub   string            // current owner hub id; "" means local
+	ServingKey string            // node/hub id from the last response's Served-By
+	Served     map[string]string // conversation -> account that last served it
+	HomeHub    string            // owner the session started on, or the previous owner
+	Boot       string            // this node process's random boot id
+	Epoch      uint64            // owner changes
 	LastSeen   time.Time
 }
 
@@ -95,7 +99,7 @@ func newBoot() string {
 	return hex.EncodeToString(b[:])
 }
 
-// link returns one configured hub link by id.
+// link returns one configured hub link by id. The caller must hold r.mu.
 func (r *NodeRouter) link(id string) *HubLink {
 	for _, l := range r.Links {
 		if l.ID == id {
@@ -109,21 +113,24 @@ func (r *NodeRouter) link(id string) *HubLink {
 // id is only a provisional label until /hello tells us what the hub calls
 // itself.
 func (r *NodeRouter) RenameLink(l *HubLink, id string) {
-	if l == nil || id == "" || l.ID == id {
+	if l == nil || id == "" {
 		return
 	}
 	r.mu.Lock()
-	l.ID = id
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	if l.ID != id {
+		l.ID = id
+	}
 }
 
 // SetLink records a freshly dialed session for a hub.
 func (r *NodeRouter) SetLink(id string, sess *tunnel.Session, healthy bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	l := r.link(id)
 	if l == nil {
 		return
 	}
-	r.mu.Lock()
 	l.Session = sess
 	if sess != nil {
 		l.Transport = sess.Transport()
@@ -134,7 +141,6 @@ func (r *NodeRouter) SetLink(id string, sess *tunnel.Session, healthy bool) {
 	if healthy {
 		l.LastOK = time.Now()
 	}
-	r.mu.Unlock()
 }
 
 // SetLinkHealthy marks a link up or down.
@@ -253,17 +259,30 @@ func (r *NodeRouter) PollLink(ctx context.Context, id string, interval, timeout,
 	}
 }
 
-// availableLinks returns the hubs a new session may pick.
-func (r *NodeRouter) availableLinks() []*HubLink {
+// availableIDs returns the ids of hubs a new session may pick, with the link
+// id copied under the lock so a concurrent RenameLink cannot race the caller.
+func (r *NodeRouter) availableIDs(except string) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var out []*HubLink
+	var out []string
 	for _, l := range r.Links {
+		if l.ID == except {
+			continue
+		}
 		if l.Healthy && !l.Draining && l.Transport != nil {
-			out = append(out, l)
+			out = append(out, l.ID)
 		}
 	}
 	return out
+}
+
+// pickOwner chooses a reachable, non-draining hub uniformly.
+func (r *NodeRouter) pickOwner(except string) (string, bool) {
+	ids := r.availableIDs(except)
+	if len(ids) == 0 {
+		return "", false
+	}
+	return ids[r.pick(len(ids))], true
 }
 
 func (r *NodeRouter) pick(n int) int {
@@ -316,6 +335,26 @@ func (r *NodeRouter) record(key string) *sessionRecord {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.sessions[key]
+}
+
+// snapshot returns a copy of a session record under the router lock. Callers
+// must not keep a *sessionRecord across a lock release: another request for the
+// same session updates it, and reads outside the lock race those writes.
+func (r *NodeRouter) snapshot(key string) (sessionRecord, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec, ok := r.sessions[key]
+	if !ok {
+		return sessionRecord{}, false
+	}
+	copy := *rec
+	if rec.Served != nil {
+		copy.Served = make(map[string]string, len(rec.Served))
+		for k, v := range rec.Served {
+			copy.Served[k] = v
+		}
+	}
+	return copy, true
 }
 
 // update applies fn to a record under the router lock.
@@ -396,20 +435,20 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 		}
 		return "", false
 	}
-	var best *HubLink
+	var bestID string
 	bestPace := -1.0
 	now := time.Now()
-	for _, l := range r.availableLinks() {
-		s, ok := r.statusOf(ctx, l.ID)
+	for _, id := range r.availableIDs("") {
+		s, ok := r.statusOf(ctx, id)
 		if !ok || !health.Usable(s, 0.02) {
 			continue
 		}
 		p := health.Pace(s, r.TargetPct, now)
 		if p > bestPace {
-			best, bestPace = l, p
+			bestID, bestPace = id, p
 		}
 	}
-	if best == nil {
+	if bestID == "" {
 		return "", false
 	}
 	lp := health.Pace(ls, r.TargetPct, now)
@@ -418,26 +457,20 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 	}
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = rec.OwnerHub
-		rec.OwnerHub = best.ID
+		rec.OwnerHub = bestID
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
-	return best.ID, true
+	return bestID, true
 }
 
 // pickOther picks a reachable, non-draining hub other than except.
 func (r *NodeRouter) pickOther(except string) string {
-	links := r.availableLinks()
-	cands := links[:0]
-	for _, l := range links {
-		if l.ID != except {
-			cands = append(cands, l)
-		}
-	}
-	if len(cands) == 0 {
+	ids := r.availableIDs(except)
+	if len(ids) == 0 {
 		return ""
 	}
-	return cands[r.pick(len(cands))].ID
+	return ids[r.pick(len(ids))]
 }
 
 // Target is where a session should go now; "" means this node. affinity is the
@@ -450,19 +483,27 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	defer cancel()
 
 	key := r.sessionKey(affinity, conversation)
-	rec := r.record(key)
+	rec, exists := r.snapshot(key)
+	serving := ""
+	if exists {
+		serving = rec.ServingKey
+		if v, ok := rec.Served[conversation]; ok && v != "" {
+			serving = v
+		}
+	}
 
 	r.mu.Lock()
 	last := r.lastTokens[conversation]
 	r.mu.Unlock()
 
-	if rec == nil {
-		links := r.availableLinks()
-		if len(links) == 0 {
+	if !exists {
+		owner, ok := r.pickOwner("")
+		if !ok {
 			// No hub is reachable: this node keeps serving with its own key.
 			r.store(key, &sessionRecord{
 				OwnerHub:   "",
 				ServingKey: r.Local,
+				Served:     map[string]string{conversation: r.Local},
 				Boot:       r.boot,
 				Epoch:      1,
 				LastSeen:   time.Now(),
@@ -473,7 +514,6 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 			log.Printf("router: session %s starts locally (no hub reachable)", short(key))
 			return "", false, false
 		}
-		owner := links[r.pick(len(links))].ID
 		r.store(key, &sessionRecord{
 			OwnerHub: owner,
 			HomeHub:  owner,
@@ -492,7 +532,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	// anyway, so this is the cheapest moment to move. The comparison is per
 	// conversation: a subagent's short prompt is not a collapse of its parent.
 	if last > 0 && tokens*2 < last && (rec.OwnerHub == "" || rec.OwnerHub == r.Local) {
-		if owner, moved := r.maybeMoveLocal(ctx, rec, key); moved {
+		if owner, moved := r.maybeMoveLocal(ctx, &rec, key); moved {
 			r.mu.Lock()
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
@@ -504,11 +544,11 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	// A local session whose last serving account is this node continues here
 	// with the same key, without compaction.
 	if rec.OwnerHub == "" || rec.OwnerHub == r.Local {
-		if rec.ServingKey == "" || rec.ServingKey == r.Local {
+		if serving == "" || serving == r.Local {
 			r.mu.Lock()
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
-			rec.LastSeen = time.Now()
+			r.update(key, func(rec *sessionRecord) { rec.LastSeen = time.Now() })
 			return "", false, false
 		}
 	}
@@ -530,7 +570,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 		// The last account was remote, and this node cannot reach any hub to
 		// continue on it. Serving the raw prefix here would give a second
 		// account the conversation, so refuse instead.
-		if rec.ServingKey != "" && rec.ServingKey != r.Local {
+		if serving != "" && serving != r.Local {
 			r.update(key, func(rec *sessionRecord) {
 				rec.OwnerHub = ""
 				rec.HomeHub = old
@@ -540,7 +580,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 			r.mu.Lock()
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
-			log.Printf("router: session %s blocked; serving account %q is unreachable and no hub remains", short(key), rec.ServingKey)
+			log.Printf("router: session %s blocked; serving account %q is unreachable and no hub remains", short(key), serving)
 			return "", false, true
 		}
 		r.update(key, func(rec *sessionRecord) {
@@ -557,9 +597,9 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer str
 	}
 	var epoch uint64
 	r.update(key, func(rec *sessionRecord) {
-		// Nothing has served this session yet: the new hub is its first
+		// Nothing has served this conversation yet: the new hub is its first
 		// placement, not a move from the failed one.
-		if rec.ServingKey == "" {
+		if serving == "" {
 			rec.HomeHub = next
 		} else {
 			rec.HomeHub = old
@@ -597,8 +637,8 @@ func (r *NodeRouter) Failover(ctx context.Context, session string) string {
 	if key == "" {
 		return ""
 	}
-	rec := r.record(key)
-	if rec == nil {
+	rec, exists := r.snapshot(key)
+	if !exists {
 		return ""
 	}
 	// A session already owned by a hub is the hub's to place.
@@ -628,6 +668,7 @@ const legacyRelay = "X-Trinity-Relay"
 // never names the gateway as the account that spent the allowance.
 func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []byte, peer string) bool {
 	key := r.requestKey(req)
+	conversation := edge.Conversation(req.Header, r.SessionHeader)
 
 	for attempt := 0; attempt < 2; attempt++ {
 		if peer == "" {
@@ -651,15 +692,19 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		} {
 			out.Header.Del(h)
 		}
-		rec := r.record(key)
-		if rec != nil {
+		rec, hasRec := r.snapshot(key)
+		if hasRec {
 			out.Header.Set(edge.HeaderOwner, rec.OwnerHub)
 			out.Header.Set(edge.HeaderEpoch, fmt.Sprintf("%s-%d", rec.Boot, rec.Epoch))
 			if rec.HomeHub != "" {
 				out.Header.Set(edge.HeaderHome, rec.HomeHub)
 			}
-			if rec.ServingKey != "" {
-				out.Header.Set(edge.HeaderServedBy, rec.ServingKey)
+			hint := rec.ServingKey
+			if v, ok := rec.Served[conversation]; ok && v != "" {
+				hint = v
+			}
+			if hint != "" {
+				out.Header.Set(edge.HeaderServedBy, hint)
 			}
 		}
 		out.Header.Set(edge.HeaderWantServedBy, "1")
@@ -686,6 +731,10 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		if servedBy != "" {
 			r.update(key, func(rec *sessionRecord) {
 				rec.ServingKey = servedBy
+				if rec.Served == nil {
+					rec.Served = map[string]string{}
+				}
+				rec.Served[conversation] = servedBy
 				rec.LastSeen = time.Now()
 			})
 		}
@@ -702,8 +751,29 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		if (resp.StatusCode == http.StatusConflict ||
 			resp.StatusCode == http.StatusTooManyRequests ||
 			resp.StatusCode == http.StatusServiceUnavailable) && attempt == 0 {
+			// A provider burst limiter is not a spent account. Pass the 429
+			// back so the client backs off instead of duplicating the request
+			// on the other hub.
+			if resp.StatusCode == http.StatusTooManyRequests {
+				peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+				if edge.ShortTermLimit(peek) {
+					resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), resp.Body))
+					writeResponse(w, resp)
+					return true
+				}
+			}
 			_ = resp.Body.Close()
-			next := r.failoverTo(key, peer)
+			// A 503 without Retry-After is a fail-closed compaction refusal
+			// for a session that already has a serving account: retrying it is
+			// a move, not a first placement. A draining hub sets Retry-After
+			// and has served nothing, so that retry may stay a first placement.
+			first := resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != ""
+			var next string
+			if first {
+				next = r.failoverTo(key, peer)
+			} else {
+				next = r.failoverToMoved(key, peer)
+			}
 			if next != "" {
 				peer = next
 				continue
@@ -718,8 +788,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 
 // currentOwner reads the current owner for a record.
 func (r *NodeRouter) currentOwner(key string) string {
-	rec := r.record(key)
-	if rec == nil {
+	rec, ok := r.snapshot(key)
+	if !ok {
 		return ""
 	}
 	return rec.OwnerHub
@@ -742,6 +812,25 @@ func (r *NodeRouter) failoverTo(key, from string) string {
 		rec.LastSeen = time.Now()
 	})
 	log.Printf("router: session %s owner %q -> %q", short(key), from, next)
+	return next
+}
+
+// failoverToMoved moves a record to another hub as a move: Home names the old
+// owner, so the next hub summarizes before another account sees the prefix.
+// It is for a hub that refused to serve the session, not one whose pool was
+// merely full.
+func (r *NodeRouter) failoverToMoved(key, from string) string {
+	next := r.pickOther(from)
+	if next == "" {
+		return ""
+	}
+	r.update(key, func(rec *sessionRecord) {
+		rec.HomeHub = from
+		rec.OwnerHub = next
+		rec.Epoch++
+		rec.LastSeen = time.Now()
+	})
+	log.Printf("router: session %s moves %q -> %q", short(key), from, next)
 	return next
 }
 

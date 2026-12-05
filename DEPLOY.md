@@ -289,7 +289,9 @@ into the hub peer's `fingerprint` on the other hub.
 }
 ```
 
-An empty `fingerprint` still encrypts, but does not authenticate the hub. Set it.
+An empty `fingerprint` still encrypts, but does not authenticate the hub. A
+`hubs` list requires one; only the legacy single `hub` block is allowed to omit
+it.
 
 ### Client identity
 
@@ -517,7 +519,8 @@ Hub A config (`hub B` is symmetric):
   salt, cluster).
 - The client edge (`listen`) stays on loopback. Only `forward_listen` is
   public; optionally require mTLS with `client_ca` and restrict the source IPs
-  at the firewall.
+  at the firewall. A dialer presents `client_cert`/`client_key` on its `hubs[]`
+  entry or hub peer; both paths are required together.
 - `POST /admin/drain` on the loopback listener marks a hub as draining. New
   sessions get `503` with `Retry-After`; existing sessions and hub-peer egress
   continue. Set `admin_token` to require `X-Admin-Token`, or add `?off=1` to
@@ -620,8 +623,9 @@ router runs. Measured on the laptop: `upstream.example.com:443` and
 
 - The key file is read from disk and never leaves the machine. Use `0600`.
 - The tunnel is TLS, authenticated by a pinned certificate and a per-pair token.
-  Optional mTLS (`client_ca`) adds a verified client certificate. The client
-  edge stays on loopback; only the hub's `forward_listen` is public.
+  Optional mTLS (`client_ca`) adds a verified client certificate; the dialer
+  supplies it with `client_cert`/`client_key`. The client edge stays on
+  loopback; only the hub's `forward_listen` is public.
 - A relayed request is identified by the authenticated tunnel, not by a
   client-supplied header. `X-Fluffle-Owner`/`Epoch`/`Home`/`Served-By`/`Hop`/
   `From` are stripped before anything goes upstream, and a client cannot forge

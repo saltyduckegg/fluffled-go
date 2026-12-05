@@ -127,6 +127,8 @@ func startNode(cfg *config.Config, e *edge.Edge, handler http.Handler, localStat
 			Addr:        h.Addr,
 			Token:       h.Token,
 			Fingerprint: h.Fingerprint,
+			ClientCert:  h.ClientCert,
+			ClientKey:   h.ClientKey,
 		})
 	}
 	router := relay.NewNodeRouter(cfg.ID, links, cfg.Target, cfg.Policy(), localStatus)

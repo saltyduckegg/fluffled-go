@@ -402,6 +402,13 @@ func TestClusterConfigValidation(t *testing.T) {
 		}},
 		{"peer is this node", func(c *Config) { c.Peers = []Peer{{ID: "hub-a", Token: "a"}} }},
 		{"bad peer kind", func(c *Config) { c.Peers = []Peer{{ID: "laptop", Kind: "edge", Token: "a"}} }},
+		{"hubs missing fingerprint", func(c *Config) {
+			c.Role = "node"
+			c.Hubs = []Hub{{ID: "hub-x", Addr: "a.example.com:9443", Token: "t"}}
+		}},
+		{"client cert without key", func(c *Config) {
+			c.Peers = []Peer{{ID: "hub-b", Kind: "hub", Token: "t", Addr: "b:1", Fingerprint: "f", ClientCert: "cert.pem"}}
+		}},
 	}
 	for _, tc := range cases {
 		c := base()
@@ -460,5 +467,25 @@ func TestExampleConfigsParse(t *testing.T) {
 		if err := c.validate(); err != nil {
 			t.Fatalf("%s: %v", path, err)
 		}
+	}
+}
+
+func TestClientCertificatePairIsAccepted(t *testing.T) {
+	c := baseClusterConfig(t)
+	c.applyDefaults()
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "client-cert.pem")
+	keyPath := filepath.Join(dir, "client-key.pem")
+	for _, p := range []string{certPath, keyPath} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Peers = []Peer{{
+		ID: "hub-b", Kind: "hub", Token: "t", Addr: "b:1", Fingerprint: "f",
+		ClientCert: certPath, ClientKey: keyPath,
+	}}
+	if err := c.validate(); err != nil {
+		t.Fatalf("client certificate pair rejected: %v", err)
 	}
 }
