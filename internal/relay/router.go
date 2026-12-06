@@ -548,7 +548,7 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 				rec.Epoch++
 				rec.LastSeen = time.Now()
 			})
-			return l, true, oldPace, -1, reason
+			return l, true, oldPace, r.cachedPace(l), reason
 		}
 		return "", false, 0, 0, ""
 	}
@@ -779,6 +779,12 @@ func (r *NodeRouter) Failover(ctx context.Context, session, conversation string)
 		return ""
 	}
 	old := rec.OwnerHub
+	oldName, oldPace := old, r.cachedPace(old)
+	if old == "" {
+		// A locally served session has no owner hub; name the local account
+		// and show its last known pace rather than an empty old side.
+		oldName, oldPace = r.Local, r.cachedPace(r.Local)
+	}
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = next
@@ -787,7 +793,7 @@ func (r *NodeRouter) Failover(ctx context.Context, session, conversation string)
 		rec.LastSeen = time.Now()
 	})
 	log.Printf("router: %s failed over to hub %q (old=%q old_pace=%s new_pace=%s reason=plan spent)",
-		sessionFields(key, conversation), next, old, paceValue(r.cachedPace(old)), paceValue(r.cachedPace(next)))
+		sessionFields(key, conversation), next, oldName, paceValue(oldPace), paceValue(r.cachedPace(next)))
 	return next
 }
 
@@ -891,7 +897,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			if wroteRequest {
 				next = r.failoverToMoved(key, peer, conversation)
 			} else {
-				next = r.failoverTo(key, peer, conversation)
+				next = r.failoverTo(key, peer, conversation, "hub unreachable")
 			}
 			if next == "" {
 				http.Error(w, "hub unreachable", http.StatusBadGateway)
@@ -956,7 +962,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				// earlier written attempt may still have reached an account.
 				// failoverTo is Served/Sent aware: a fresh conversation is a
 				// first placement, a previously sent one is a move.
-				next = r.failoverTo(key, peer, conversation)
+				next = r.failoverTo(key, peer, conversation, "hub refused before routing")
 			} else {
 				next = r.failoverToMoved(key, peer, conversation)
 			}
@@ -986,7 +992,8 @@ func (r *NodeRouter) currentOwner(key string) string {
 }
 
 // failoverTo moves a record to a reachable hub other than from and returns it.
-func (r *NodeRouter) failoverTo(key, from, conversation string) string {
+// reason says why the old hub is being left; it is logged, never routed on.
+func (r *NodeRouter) failoverTo(key, from, conversation, reason string) string {
 	next := r.pickOther(from)
 	if next == "" {
 		return ""
@@ -1007,8 +1014,8 @@ func (r *NodeRouter) failoverTo(key, from, conversation string) string {
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
-	log.Printf("router: %s owner %q -> %q (old_pace=%s new_pace=%s reason=hub refused before routing)",
-		sessionFields(key, conversation), from, next, paceValue(r.cachedPace(from)), paceValue(r.cachedPace(next)))
+	log.Printf("router: %s owner %q -> %q (old_pace=%s new_pace=%s reason=%s)",
+		sessionFields(key, conversation), from, next, paceValue(r.cachedPace(from)), paceValue(r.cachedPace(next)), reason)
 	return next
 }
 

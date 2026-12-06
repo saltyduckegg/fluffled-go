@@ -87,6 +87,7 @@ func statusAt(pct, headroom float64) health.Status {
 		MonthlyPct: pct,
 		Headroom:   headroom,
 		ResetAt:    time.Now().Add(8 * 24 * time.Hour),
+		At:         time.Now(),
 	}
 }
 
@@ -344,7 +345,7 @@ func TestHubPlacesNewSessionOnTheUrgentNode(t *testing.T) {
 		priority:  []string{"peer"},
 	}
 
-	got, ok := h.targetFor(context.Background(), "s1", "s1")
+	got, ok := h.targetFor(context.Background(), "s1", "s1", "")
 	if !ok || got != "peer" {
 		t.Fatalf("placement = %q, %v; want peer", got, ok)
 	}
@@ -353,7 +354,7 @@ func TestHubPlacesNewSessionOnTheUrgentNode(t *testing.T) {
 	h.mu.Lock()
 	h.cached[""] = statusEntry{s: statusAt(0.0, 0.95), at: time.Now()}
 	h.mu.Unlock()
-	if got, _ := h.targetFor(context.Background(), "s1", "s1"); got != "peer" {
+	if got, _ := h.targetFor(context.Background(), "s1", "s1", ""); got != "peer" {
 		t.Fatalf("session moved to %q, want peer", got)
 	}
 }
@@ -448,7 +449,7 @@ func TestHubRefusesMovedWhenQuotaIsLow(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(in)))
 
-	out, ok := h.prepare(rec, req, "conv", in, true)
+	out, ok := h.prepare(rec, req, "sess", "conv", in, true)
 	if ok {
 		t.Fatalf("prepare forwarded the original: %s", out)
 	}
@@ -475,7 +476,7 @@ func TestHubRefusesMovedWhenSummaryFails(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(in)))
 
-	out, ok := h.prepare(rec, req, "conv", in, true)
+	out, ok := h.prepare(rec, req, "sess", "conv", in, true)
 	if ok {
 		t.Fatalf("prepare forwarded the original: %s", out)
 	}
@@ -490,7 +491,7 @@ func TestHubRefusesMovedWhenNoCompactor(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(in)))
 
-	if _, ok := h.prepare(rec, req, "conv", in, true); ok {
+	if _, ok := h.prepare(rec, req, "sess", "conv", in, true); ok {
 		t.Fatal("prepare forwarded a moved request with no compactor")
 	}
 	if rec.Code != http.StatusServiceUnavailable {
@@ -661,7 +662,7 @@ func TestStickySessionDoesNotRepeatCandidates(t *testing.T) {
 		priority: []string{"node-c"},
 	}
 
-	if got, ok := h.targetFor(context.Background(), "ses_sticky_0011223344", "conv"); !ok || got != "node-c" {
+	if got, ok := h.targetFor(context.Background(), "ses_sticky_0011223344", "conv", ""); !ok || got != "node-c" {
 		t.Fatalf("first placement = %q, %v; want node-c", got, ok)
 	}
 	first := strings.Count(buf.String(), "place candidate")
@@ -669,12 +670,119 @@ func TestStickySessionDoesNotRepeatCandidates(t *testing.T) {
 		t.Fatal("the first placement logged no candidates")
 	}
 	for i := 0; i < 2; i++ {
-		if got, ok := h.targetFor(context.Background(), "ses_sticky_0011223344", "conv"); !ok || got != "node-c" {
+		if got, ok := h.targetFor(context.Background(), "ses_sticky_0011223344", "conv", ""); !ok || got != "node-c" {
 			t.Fatalf("sticky turn %d = %q, %v; want node-c", i+2, got, ok)
 		}
 	}
 	if got := strings.Count(buf.String(), "place candidate"); got != first {
 		t.Fatalf("candidate lines went from %d to %d on sticky turns: %q", first, got, buf.String())
+	}
+}
+
+// A known session that stays put logs the kept node and its health fields,
+// without dumping the candidate list again.
+func TestHubKeepLogsTheKeptNode(t *testing.T) {
+	buf := captureLog(t)
+	now := time.Now()
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		targetPct: 0.90,
+		status:    hubStatus(0.90, 0.50),
+		affinity:  map[string]string{"ses_keep_0011223344": "node-c"},
+		cached: map[string]statusEntry{
+			"node-c": {s: health.Status{MonthlyPct: 0.42, ResetAt: now.Add(30 * 24 * time.Hour), Headroom: 0.95}, at: now},
+		},
+		priority: []string{"node-c"},
+	}
+	if got, ok := h.targetFor(context.Background(), "ses_keep_0011223344", "conv-child", ""); !ok || got != "node-c" {
+		t.Fatalf("keep = %q, %v; want node-c", got, ok)
+	}
+	log := buf.String()
+	for _, want := range []string{
+		"hub: place kept node-c month=42% reset=",
+		"headroom=0.95",
+		"session=ses_keep_0011223344 conversation=conv-child",
+		"reason=current node usable",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("log = %q; missing %q", log, want)
+		}
+	}
+	if strings.Contains(log, "place candidate") {
+		t.Fatalf("kept placement dumped candidates: %q", log)
+	}
+}
+
+// A known session whose old node is unusable selects and logs only the target
+// that is actually used: the request source is skipped in the same pass.
+func TestHubSingleSelectionSkipsSource(t *testing.T) {
+	buf := captureLog(t)
+	now := time.Now()
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		targetPct: 0.90,
+		status:    hubStatus(0.90, 0.50),
+		affinity:  map[string]string{"ses_src_0011223344": "node-dead"},
+		cached: map[string]statusEntry{
+			"node-dead": {s: health.Status{MonthlyPct: 0.10, ResetAt: now.Add(30 * 24 * time.Hour), Headroom: 0.01}, at: now},
+			"laptop":    {s: health.Status{MonthlyPct: 0.20, ResetAt: now.Add(30 * 24 * time.Hour), Headroom: 0.90}, at: now},
+			"node-c":    {s: health.Status{MonthlyPct: 0.60, ResetAt: now.Add(30 * 24 * time.Hour), Headroom: 0.50}, at: now},
+		},
+		priority: []string{"laptop", "node-c"},
+	}
+
+	got, ok := h.targetFor(context.Background(), "ses_src_0011223344", "conv", "laptop")
+	if !ok || got != "node-c" {
+		t.Fatalf("targetFor = %q, %v; want node-c", got, ok)
+	}
+	log := buf.String()
+	if n := strings.Count(log, "place selected"); n != 1 {
+		t.Fatalf("selected lines = %d; want one placement: %q", n, log)
+	}
+	if strings.Contains(log, "place selected laptop") {
+		t.Fatalf("the source was selected and then discarded: %q", log)
+	}
+	for _, want := range []string{"place selected node-c", "skipped source laptop"} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("log = %q; missing %q", log, want)
+		}
+	}
+}
+
+// A skipped source with no cached status is labelled unavailable instead of
+// inventing health fields, and no status is fetched to fill them.
+func TestHubSkippedUncachedSourceIsUnavailable(t *testing.T) {
+	buf := captureLog(t)
+	now := time.Now()
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		targetPct: 0.90,
+		status:    hubStatus(0.50, 0.50),
+		affinity:  map[string]string{},
+		cached: map[string]statusEntry{
+			"node-c": {s: health.Status{MonthlyPct: 0.42, ResetAt: now.Add(24 * time.Hour), Headroom: 0.95}, at: now},
+		},
+		priority: []string{"laptop", "node-c"},
+	}
+
+	got, ok := h.bestNodeExcept(context.Background(), "laptop", "ses_uncached_0011223344", "conv")
+	if !ok || got != "node-c" {
+		t.Fatalf("placement = %q, %v; want node-c", got, ok)
+	}
+	log := buf.String()
+	for _, want := range []string{
+		"hub: place candidate laptop session=ses_uncached_0011223344 conversation=conv",
+		"reason=source; status unavailable",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("log = %q; missing %q", log, want)
+		}
+	}
+	if strings.Contains(log, "candidate laptop month=") {
+		t.Fatalf("log = %q; fabricated metrics for an uncached source", log)
 	}
 }
 
@@ -696,22 +804,114 @@ func TestHubMoveLogsOldAndNewPace(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-	h.placeMoved(rec, req, "ses_move_0011223344", "conv-child", []byte(`{}`), "laptop", "laptop")
+	h.placeMoved(rec, req, "ses_move_0011223344", "conv-child", []byte(`{}`), "laptop", "laptop", true)
 
 	log := buf.String()
 	for _, want := range []string{
 		"hub: place session=ses_move_0011223344 conversation=conv-child move laptop -> hub",
-		"old_pace=",
-		"new_pace=",
+		"old_pace=0.0050",
+		"new_pace=0.111",
 		"reason=serving account moved",
 	} {
 		if !strings.Contains(log, want) {
 			t.Fatalf("log = %q; missing %q", log, want)
 		}
 	}
-	if strings.Contains(log, "old_pace=unknown") {
-		t.Fatalf("cached old pace was dropped: %q", log)
+	if strings.Contains(log, "old_pace=unknown") || strings.Contains(log, "new_pace=unknown") {
+		t.Fatalf("cached paces were dropped: %q", log)
 	}
+}
+
+// A compaction move off an unusable local key names the selected hub's cached
+// pace instead of dropping it.
+func TestCompactionMoveLogsTheTargetPace(t *testing.T) {
+	buf := captureLog(t)
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(10, 0.90), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	const key = "ses_compaction_0011223344"
+	r.store(key, &sessionRecord{
+		OwnerHub: "", ServingKey: "laptop", Served: map[string]string{key: "laptop"},
+		ServedOrder: []string{key}, Boot: r.boot, Epoch: 1, LastSeen: time.Now(),
+	})
+	r.Cache.Put("hub-a", statusAt(0.10, 0.90))
+	r.mu.Lock()
+	r.lastTokens[key] = 1000
+	r.mu.Unlock()
+
+	owner, moved, blocked := r.Target(key, key, 100)
+	if owner != "hub-a" || !moved || blocked {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-a, moved", owner, moved, blocked)
+	}
+	log := buf.String()
+	for _, want := range []string{
+		"router: session=" + key + " compacted, moves to hub",
+		"old_pace=0.0000",
+		"new_pace=0.1000",
+		"reason=local key unusable",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("log = %q; missing %q", log, want)
+		}
+	}
+	if strings.Contains(log, "new_pace=unknown") {
+		t.Fatalf("target pace was dropped: %q", log)
+	}
+}
+
+// A move with no known old side says unknown and never invents this hub; a
+// known hub-self old side reads the hub's own status instead.
+func TestHubMoveUnknownOldSideVersusHubSelf(t *testing.T) {
+	now := time.Now()
+	newHub := func() *Hub {
+		return &Hub{
+			ID:        "hub",
+			KeyID:     "hub",
+			targetPct: 0.90,
+			status: func(context.Context) (health.Status, bool) {
+				return health.Status{MonthlyPct: 0.01, ResetAt: now.Add(8 * 24 * time.Hour), Headroom: 0.99}, true
+			},
+			affinity: map[string]string{},
+			cached: map[string]statusEntry{
+				"laptop": {s: health.Status{MonthlyPct: 0.80, ResetAt: now.Add(20 * 24 * time.Hour), Headroom: 0.10}, at: now},
+			},
+			priority: []string{"laptop"},
+		}
+	}
+
+	t.Run("unknown", func(t *testing.T) {
+		buf := captureLog(t)
+		h := newHub()
+		h.placeMoved(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)),
+			"ses_unknown_0011223344", "conv", []byte(`{}`), "hub", "", false)
+		log := buf.String()
+		if !strings.Contains(log, "move unknown -> hub old_pace=unknown") {
+			t.Fatalf("log = %q; want an unknown old side", log)
+		}
+		if strings.Contains(log, "kept current node") {
+			t.Fatalf("log = %q; an unknown old side claimed the node was kept", log)
+		}
+	})
+
+	t.Run("hub-self", func(t *testing.T) {
+		buf := captureLog(t)
+		h := newHub()
+		h.placeMoved(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)),
+			"ses_self_0011223344", "conv", []byte(`{}`), "hub", "", true)
+		log := buf.String()
+		for _, want := range []string{"move hub -> hub", "old_pace=0.111", "kept current node"} {
+			if !strings.Contains(log, want) {
+				t.Fatalf("log = %q; missing %q", log, want)
+			}
+		}
+		if strings.Contains(log, "old_pace=unknown") {
+			t.Fatalf("log = %q; the hub's own status was not used", log)
+		}
+	})
 }
 
 // A node failover names the old and new hub, both paces and the reason.
@@ -742,13 +942,161 @@ func TestRouterFailoverLogsPacesAndReason(t *testing.T) {
 	log := buf.String()
 	for _, want := range []string{
 		"router: session=ses_fail_0011223344 conversation=conv-child failed over \"hub-a\" -> \"hub-b\"",
-		"old_pace=",
-		"new_pace=",
+		"old_pace=0.0125",
+		"new_pace=0.1000",
 		"reason=owner hub unreachable",
 	} {
 		if !strings.Contains(log, want) {
 			t.Fatalf("log = %q; missing %q", log, want)
 		}
+	}
+	if strings.Contains(log, "old_pace=unknown") || strings.Contains(log, "new_pace=unknown") {
+		t.Fatalf("cached paces were dropped: %q", log)
+	}
+}
+
+// Failover is the plan-spent path: a locally served session has no owner hub,
+// so the old side is this node and its cached pace is known.
+func TestFailoverPlanSpentLogsOldLocal(t *testing.T) {
+	buf := captureLog(t)
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.5), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.80, 0.20), true })
+	r.Cache.Put(r.Local, statusAt(0.80, 0.20))
+	r.Cache.Put("hub-a", statusAt(0.10, 0.90))
+	r.sessions["ses_plan_0011223344"] = &sessionRecord{
+		OwnerHub: "", ServingKey: r.Local, Served: map[string]string{"conv-child": r.Local},
+		Boot: r.boot, Epoch: 1,
+	}
+	if got := r.Failover(context.Background(), "ses_plan_0011223344", "conv-child"); got != "hub-a" {
+		t.Fatalf("Failover = %q; want hub-a", got)
+	}
+	log := buf.String()
+	if !strings.Contains(log, "router: session=ses_plan_0011223344 conversation=conv-child failed over to hub \"hub-a\" (old=\"laptop\"") {
+		t.Fatalf("log = %q; want the local node named as the old side", log)
+	}
+	if !strings.Contains(log, "old_pace=0.0125") || !strings.Contains(log, "new_pace=0.1000") {
+		t.Fatalf("log = %q; want both cached paces", log)
+	}
+	if strings.Contains(log, "old_pace=unknown") || strings.Contains(log, "new_pace=unknown") {
+		t.Fatalf("cached paces were dropped: %q", log)
+	}
+}
+
+// A dial failure is a transport error, so the failover log says the hub was
+// unreachable, not that it refused before routing.
+func TestForwardLogsDialFailoverReason(t *testing.T) {
+	buf := captureLog(t)
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("dial tcp 127.0.0.1:443: connection refused")
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.50, 0.50), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	const session = "ses_dial_0011223344"
+	r.sessions[session] = &sessionRecord{OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", session)
+	if !r.Forward(rec, req, []byte(`{}`), "hub-a") {
+		t.Fatal("Forward did not handle the request")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want the retry to succeed", rec.Code)
+	}
+	log := buf.String()
+	for _, want := range []string{
+		"router: session=" + session + " owner \"hub-a\" -> \"hub-b\"",
+		"reason=hub unreachable",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("log = %q; missing %q", log, want)
+		}
+	}
+	if strings.Contains(log, "reason=hub refused before routing") {
+		t.Fatalf("log = %q; a transport error was logged as a refusal", log)
+	}
+}
+
+// A peer that fails after selection is logged as a fallback to the hub with the
+// discarded target and cached metrics, or as not served when prepare refuses.
+func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
+	const session = "ses_fallback_0011223344"
+	newTestHub := func(tr http.RoundTripper) *Hub {
+		up := newUpstream(http.StatusOK)
+		t.Cleanup(up.srv.Close)
+		return &Hub{
+			ID:        "hub",
+			KeyID:     "hub",
+			edge:      newEdge(t, "hub", up.srv.URL),
+			targetPct: 0.90,
+			status:    hubStatus(0.50, 0.50),
+			affinity:  map[string]string{},
+			cached:    map[string]statusEntry{"peer": {s: statusAt(0.10, 0.90), at: time.Now()}},
+			links:     map[string]*link{"peer": {kind: config.KindNode, tr: tr}},
+		}
+	}
+	newReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("X-Opencode-Session", session)
+		return req
+	}
+
+	t.Run("unreachable", func(t *testing.T) {
+		buf := captureLog(t)
+		h := newTestHub(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("peer link closed")
+		}))
+		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", false, true)
+		log := buf.String()
+		for _, want := range []string{
+			"hub: place session=" + session + " conversation=conv-child fallback peer -> hub",
+			"old_pace=0.1000",
+			"reason=peer unreachable",
+		} {
+			if !strings.Contains(log, want) {
+				t.Fatalf("log = %q; missing %q", log, want)
+			}
+		}
+	})
+
+	t.Run("refused", func(t *testing.T) {
+		buf := captureLog(t)
+		h := newTestHub(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return statusResponse(10, 0.90), nil
+		}))
+		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", true, false)
+		log := buf.String()
+		for _, want := range []string{
+			"hub: place session=" + session + " conversation=conv-child not served peer",
+			"reason=peer refused preparation",
+		} {
+			if !strings.Contains(log, want) {
+				t.Fatalf("log = %q; missing %q", log, want)
+			}
+		}
+	})
+}
+
+// A prepare refusal names the session it belongs to.
+func TestPrepareLogsSession(t *testing.T) {
+	buf := captureLog(t)
+	h := &Hub{}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	if _, ok := h.prepare(rec, req, "ses_prepare_0011223344", "conv-child", []byte(`{}`), true); ok {
+		t.Fatal("prepare forwarded a moved request with no compactor")
+	}
+	want := "hub: session=ses_prepare_0011223344 conversation=conv-child moved request but no compactor configured; refusing"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("log = %q; want %q", buf.String(), want)
 	}
 }
 
@@ -882,7 +1230,7 @@ func TestHubKeepsSessionLocalWhenItIsTheUrgentOne(t *testing.T) {
 		priority:  []string{"peer"},
 	}
 
-	got, ok := h.targetFor(context.Background(), "s1", "s1")
+	got, ok := h.targetFor(context.Background(), "s1", "s1", "")
 	if !ok || got != "" {
 		t.Fatalf("placement = %q, %v; want the hub", got, ok)
 	}
