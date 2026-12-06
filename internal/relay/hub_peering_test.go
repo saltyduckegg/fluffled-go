@@ -889,7 +889,7 @@ func TestRouteDoesNotKeepTheSourceNode(t *testing.T) {
 		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
 		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
 	}, nil)
-	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	laptop := startHubSession(t, b.hub, "laptop", "lb", identityStatusHandler("laptop", config.KindNode, "laptop", 0.50, 0.50, nil))
 	defer laptop.Close()
 
 	nodeCUp := newUpstream(http.StatusOK)
@@ -968,6 +968,81 @@ func TestRouteLogsKnownHubSelfOldSide(t *testing.T) {
 	if strings.Contains(log, "move unknown ->") || strings.Contains(log, "old status unavailable") {
 		t.Fatalf("log = %q; a Home header naming this hub is not unknown", log)
 	}
+}
+
+// A Home header naming this hub is the previous owner, not necessarily the
+// serving account: a surviving affinity record is the old side.
+func TestRouteHomeSelfUsesAffinityOldSide(t *testing.T) {
+	const session = "ses_home_self_affinity_0011223344"
+
+	run := func(t *testing.T, hubPct float64, nodePct, nodeHeadroom float64) (string, *hubRig) {
+		t.Helper()
+		buf := captureLog(t)
+		b := newHubRig(t, "hub-b", hubPct, 1-hubPct, []config.Peer{
+			{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+			{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+		}, nil)
+		laptop := startHubSession(t, b.hub, "laptop", "lb",
+			identityStatusHandler("laptop", config.KindNode, "laptop", 0.50, 0.50, nil))
+		defer laptop.Close()
+
+		nodeCUp := newUpstream(http.StatusOK)
+		defer nodeCUp.srv.Close()
+		nodeCEdge := newEdge(t, "node-c", nodeCUp.srv.URL)
+		nodeCMux := http.NewServeMux()
+		nodeCMux.Handle("/status", identityStatusHandler("node-c", config.KindNode, "node-c", nodePct, nodeHeadroom, nil))
+		nodeCMux.Handle("/", nodeCEdge)
+		nodeC := startHubSession(t, b.hub, "node-c", "ncb", nodeCMux)
+		defer nodeC.Close()
+
+		b.hub.mu.Lock()
+		b.hub.affinity[session] = "node-c"
+		b.hub.mu.Unlock()
+
+		req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions",
+			strings.NewReader(`{"model":"m","messages":[]}`))
+		req.Header.Set("X-Opencode-Session", session)
+		req.Header.Set(edge.HeaderOwner, "hub-b")
+		req.Header.Set(edge.HeaderHome, "hub-b")
+		req.Header.Set(edge.HeaderMoved, "1")
+		resp, err := laptop.Transport().RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return buf.String(), b
+	}
+
+	// The affinity account outpaces the hub, so it is both the old side and
+	// the selected target: a true keep may be logged, but never with the hub
+	// as the old account.
+	t.Run("affinity peer is old and selected", func(t *testing.T) {
+		log, _ := run(t, 0.99, 0.01, 0.99)
+		if !strings.Contains(log, "move node-c -> node-c old_pace=0.1113") {
+			t.Fatalf("log = %q; want the affinity account as the old side", log)
+		}
+		if strings.Contains(log, "move hub-b ->") {
+			t.Fatalf("log = %q; the hub was named as the old account", log)
+		}
+		if !strings.Contains(log, "kept current node") {
+			t.Fatalf("log = %q; node-c was selected but the move was not a keep", log)
+		}
+	})
+
+	// The hub outpaces the affinity account, so the move is real: the old side
+	// is still the affinity account, and the line must not claim a keep.
+	t.Run("affinity peer is old and replaced", func(t *testing.T) {
+		log, _ := run(t, 0.01, 0.99, 0.50)
+		if !strings.Contains(log, "move node-c -> hub-b") {
+			t.Fatalf("log = %q; want node-c as the old side and the hub as the target", log)
+		}
+		if strings.Contains(log, "move hub-b ->") {
+			t.Fatalf("log = %q; the hub was named as the old account", log)
+		}
+		if strings.Contains(log, "kept current node") {
+			t.Fatalf("log = %q; a real move claimed the current node was kept", log)
+		}
+	})
 }
 
 // Finding A-C6 / B-C1: a first placement whose peer answered 429 may have seen

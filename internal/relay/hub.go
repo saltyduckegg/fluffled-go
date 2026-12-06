@@ -348,6 +348,13 @@ func (h *Hub) bestNodeExcept(ctx context.Context, skip, session, conversation st
 	return p.Node, ok
 }
 
+// bestNodePlacementExcept is bestNodeExcept with the selection, including this
+// hub's own status read for the candidate list, so a later fallback can reuse
+// that read instead of asking for it again.
+func (h *Hub) bestNodePlacementExcept(ctx context.Context, skip, session, conversation string) (placement, bool) {
+	return h.selectNode(ctx, skip, session, conversation)
+}
+
 // selectNode logs one line per candidate and one line for the chosen node,
 // then returns it. It runs only on placement, a move or a failover; a sticky
 // session never reaches it, so the candidate list is not dumped per request.
@@ -494,6 +501,13 @@ func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, p pl
 // new one on the node with the highest pace. skip is the request's source, which
 // must not be selected; passing it here keeps selection and its log single-pass.
 func (h *Hub) targetFor(ctx context.Context, session, conversation, skip string) (string, bool) {
+	p, ok := h.targetPlacementFor(ctx, session, conversation, skip)
+	return p.Node, ok
+}
+
+// targetPlacementFor is targetFor with the placement, so a caller that may fall
+// back can reuse the hub's own status instead of reading it again.
+func (h *Hub) targetPlacementFor(ctx context.Context, session, conversation, skip string) (placement, bool) {
 	h.mu.Lock()
 	cur, known := h.affinity[session]
 	h.mu.Unlock()
@@ -507,19 +521,24 @@ func (h *Hub) targetFor(ctx context.Context, session, conversation, skip string)
 			if curName == "" {
 				curName = h.SelfID()
 			}
+			p := health.Pace(e.s, h.targetPct, time.Now())
 			log.Printf("hub: place kept %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=current node usable",
-				curName, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"),
-				health.Pace(e.s, h.targetPct, time.Now()), e.s.Headroom, sessionFields(session, conversation))
-			return cur, true
+				curName, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), p, e.s.Headroom,
+				sessionFields(session, conversation))
+			kept := placement{Node: cur, Entry: e, Pace: p, Skip: skip}
+			if cur == "" {
+				kept.Self, kept.SelfOK, kept.SelfPace = e, true, p
+			}
+			return kept, true
 		}
 	}
 
 	p, ok := h.selectNode(ctx, skip, session, conversation)
 	if !ok {
-		return "", false
+		return placement{Skip: skip}, false
 	}
 	h.remember(session, p.Node)
-	return p.Node, true
+	return p, true
 }
 
 func (h *Hub) remember(session, node string) {
@@ -926,12 +945,24 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		h.mu.Lock()
 		prev, prevKnown := h.affinity[session]
 		h.mu.Unlock()
-		// A Home header, including this hub's own id, names the old side even
-		// after a restart; only a missing Home and no affinity is unknown.
-		old := home
-		oldKnown := old != "" || prevKnown
-		if old == "" && prevKnown {
+		// Home names the previous owner hub, not necessarily the serving
+		// account. When it names this hub, the affinity account is still the
+		// old side (a Home of this hub alone is the restart case: no affinity
+		// survived, so the hub itself was serving). Only a missing Home and no
+		// affinity leaves the old side unknown.
+		old := ""
+		oldKnown := true
+		switch {
+		case home != "" && home != h.SelfID():
+			old = home
+		case home == h.SelfID() && prevKnown:
 			old = prev
+		case home == h.SelfID() && !prevKnown:
+			old = h.SelfID()
+		case prevKnown:
+			old = prev
+		default:
+			oldKnown = false
 		}
 		h.forget(session)
 		h.placeMoved(w, r, session, conversation, body, source, old, oldKnown)
@@ -945,34 +976,34 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		moved = true
 	}
 	if known {
-		target, ok := h.targetFor(r.Context(), session, conversation, source)
-		if !ok || target == source {
+		p, ok := h.targetPlacementFor(r.Context(), session, conversation, source)
+		if !ok || p.Node == source {
 			if !ok {
 				poolFull(w)
 				return
 			}
-			target, ok = h.bestNodeExcept(r.Context(), source, session, conversation)
+			p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation)
 			if !ok {
 				poolFull(w)
 				return
 			}
-			h.remember(session, target)
+			h.remember(session, p.Node)
 		}
 		// The hub already placed this session, but the node sent no serving
 		// hint. Re-placing it on a different account is a move: summarize (or
 		// refuse) before another account sees the raw prefix.
 		// A new conversation under a known affinity is still a first placement:
 		// only the session-level target change is not enough to call it moved.
-		h.serveTarget(w, r, session, conversation, body, target, moved || (target != prev && !newConversation), newConversation && !moved, statusEntry{}, false)
+		h.serveTarget(w, r, session, conversation, body, p.Node, moved || (p.Node != prev && !newConversation), newConversation && !moved, p.Self, p.SelfOK)
 		return
 	}
 
-	target, ok := h.bestNodeExcept(r.Context(), source, session, conversation)
+	p, ok := h.bestNodePlacementExcept(r.Context(), source, session, conversation)
 	if !ok {
 		poolFull(w)
 		return
 	}
-	h.serveTarget(w, r, session, conversation, body, target, moved, true, statusEntry{}, false)
+	h.serveTarget(w, r, session, conversation, body, p.Node, moved, true, p.Self, p.SelfOK)
 }
 
 // placeMoved places an existing session that must leave its previous account.
@@ -1045,8 +1076,8 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	}
 	// Log the fallback at its outcome: a 503 is not a completed transition.
 	if !served {
-		log.Printf("hub: place %s not served %s reason=fallback refused",
-			sessionFields(session, conversation), h.SelfID())
+		log.Printf("hub: place %s not served %s from=%s old_pace=%s reason=fallback refused",
+			sessionFields(session, conversation), h.SelfID(), target, paceValue(discardedPace))
 		return
 	}
 	if !selfOK {

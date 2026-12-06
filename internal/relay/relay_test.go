@@ -1159,8 +1159,8 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 			t.Fatalf("status = %d; want 503", rec.Code)
 		}
 		log := buf.String()
-		if !strings.Contains(log, "not served hub reason=fallback refused") {
-			t.Fatalf("log = %q; want a refused fallback", log)
+		if !strings.Contains(log, "not served hub from=peer old_pace=0.1000 reason=fallback refused") {
+			t.Fatalf("log = %q; want a refused fallback naming the discarded peer", log)
 		}
 		if strings.Contains(log, "fallback peer -> hub") {
 			t.Fatalf("log = %q; a refused fallback claimed a transition", log)
@@ -1241,6 +1241,29 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		}
 		if strings.Contains(log, "reason=peer unreachable") {
 			t.Fatalf("log = %q; a reachable peer was logged unreachable", log)
+		}
+	})
+
+	// A peer whose link vanished is still a discarded target: the refusal line
+	// names it and its cached pace even though no transition happened.
+	t.Run("link gone refused", func(t *testing.T) {
+		buf := captureLog(t)
+		h := newTestHub(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("link should not be dialled")
+		}))
+		h.links = map[string]*link{}
+		rec := httptest.NewRecorder()
+		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d; want 503", rec.Code)
+		}
+		log := buf.String()
+		want := "hub: place session=" + session + " conversation=conv-child not served hub from=peer old_pace=0.1000 reason=fallback refused"
+		if !strings.Contains(log, want) {
+			t.Fatalf("log = %q; want %q", log, want)
+		}
+		if strings.Contains(log, "fallback peer -> hub") {
+			t.Fatalf("log = %q; a refused fallback claimed a transition", log)
 		}
 	})
 }
