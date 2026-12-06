@@ -218,7 +218,9 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 	}
 	resp, err := l.tr.RoundTrip(req)
 	if err != nil {
-		log.Printf("hub: status %s: %v", id, err)
+		if ctx.Err() == nil {
+			log.Printf("hub: status %s: %v", id, err)
+		}
 		return statusEntry{}, false
 	}
 	defer resp.Body.Close()
@@ -835,6 +837,11 @@ func poolFull(w http.ResponseWriter) {
 
 // route sends a relayed request to the node or hub that should serve it.
 func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session) {
+	// A canceled caller is gone: reading and placing its request would only
+	// mutate session state for a response nobody reads.
+	if r.Context().Err() != nil {
+		return
+	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -935,6 +942,11 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			h.mu.Unlock()
 		}
 		// The serving account is gone: summarize before another key sees it.
+		if r.Context().Err() != nil {
+			// The caller left during the lookup: an unreachable status is not
+			// proof that the account is gone, so keep its affinity.
+			return
+		}
 		h.markMoved(session, conversation)
 		h.forget(session)
 		h.placeMoved(w, r, session, conversation, body, source, hint, true)
@@ -1010,6 +1022,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 // The prefix is summarized first; if that is impossible the request is refused.
 // oldKnown is false when the previous serving account is not known.
 func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source, old string, oldKnown bool) {
+	if r.Context().Err() != nil {
+		// The caller is gone; do not record a move it did not ask for.
+		return
+	}
 	h.markMoved(session, conversation)
 	p, ok := h.selectNode(r.Context(), source, session, conversation)
 	if !ok {
@@ -1026,6 +1042,10 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 // a different account. self is this hub's status already read for the
 // placement, when the caller has it.
 func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool, self statusEntry, selfOK bool) {
+	if r.Context().Err() != nil {
+		// The caller is gone; a placement now would only record a move.
+		return
+	}
 	if moved {
 		h.markMoved(session, conversation)
 	}
@@ -1143,6 +1163,11 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 // request may have reached the peer (so its account may have seen the prefix).
 // reason says why the peer did not serve, for a caller's fallback line.
 func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool) (handled, sent bool, reason string) {
+	if r.Context().Err() != nil {
+		// The caller is gone before this peer was tried. Keep the account the
+		// session already had instead of recording a failure it did not see.
+		return true, true, ""
+	}
 	h.mu.Lock()
 	l := h.links[id]
 	h.mu.Unlock()
@@ -1175,6 +1200,13 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 
 	resp, err := l.tr.RoundTrip(req)
 	if err != nil {
+		if r.Context().Err() != nil {
+			// The caller canceled while this peer had the request. That is not
+			// proof the peer failed: keep its cached status and the session's
+			// affinity, and let the next turn continue there.
+			log.Printf("hub: %s %s %q attempt abandoned by caller: %v", sessionFields(session, conversation), l.kind, id, err)
+			return true, true, ""
+		}
 		log.Printf("hub: %s %s %q unreachable: %v", sessionFields(session, conversation), l.kind, id, err)
 		return false, true, "peer unreachable"
 	}
