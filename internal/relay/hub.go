@@ -468,22 +468,19 @@ func logReason(reason string) string {
 	return " reason=" + reason
 }
 
-// logNodeMove logs an old -> new placement with both paces. The new side's
-// placement carries this hub's own status when it was read for the candidate
-// list, so a hub-self old side reuses that one read. A peer's old pace comes
-// from oldPace when the caller captured it before dropping a cache entry, and
-// otherwise from the status cache only; "unknown" says the status is gone. An
-// unknown old side is never named as this hub.
-func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldPace float64, p placement, reason string) {
+// oldSide names the old account of a move and resolves its pace, so a move line
+// and the outcome line that follows it agree on both. The new side's placement
+// carries this hub's own status when it was read for the candidate list, so a
+// hub-self old side reuses that one read. A peer's old pace comes from oldPace
+// when the caller captured it before dropping a cache entry, and otherwise from
+// the status cache only; "unknown" says the status is gone. An unknown old side
+// is never named as this hub.
+func (h *Hub) oldSide(old string, oldKnown bool, oldPace float64, p placement) (string, float64) {
 	oldName := old
 	if !oldKnown {
 		oldName = "unknown"
 	} else if oldName == "" {
 		oldName = h.SelfID()
-	}
-	newName := p.Node
-	if newName == "" {
-		newName = h.SelfID()
 	}
 	if oldPace < 0 && oldKnown {
 		if old == "" || old == h.SelfID() {
@@ -494,6 +491,17 @@ func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldP
 			oldPace = h.cachedPace(old)
 		}
 	}
+	return oldName, oldPace
+}
+
+// logNodeMove logs an old -> new placement with both paces and returns the old
+// side as logged, for a later outcome line about the same move.
+func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldPace float64, p placement, reason string) (string, float64) {
+	oldName, oldPace := h.oldSide(old, oldKnown, oldPace, p)
+	newName := p.Node
+	if newName == "" {
+		newName = h.SelfID()
+	}
 	if oldPace < 0 {
 		reason += "; old status unavailable"
 	}
@@ -502,6 +510,7 @@ func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldP
 	}
 	log.Printf("hub: place %s move %s -> %s old_pace=%s new_pace=%s reason=%s",
 		sessionFields(session, conversation), oldName, newName, paceValue(oldPace), paceValue(p.Pace), reason)
+	return oldName, oldPace
 }
 
 // targetFor keeps a session where it is while that node has room, and places a
@@ -1018,7 +1027,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// refuse) before another account sees the raw prefix.
 		// A new conversation under a known affinity is still a first placement:
 		// only the session-level target change is not enough to call it moved.
-		h.serveTarget(w, r, session, conversation, body, p.Node, moved || (p.Node != prev && !newConversation), newConversation && !moved, p.Self, p.SelfOK)
+		fromName, fromPace := h.oldSide(prev, true, -1, p)
+		h.serveTarget(w, r, session, conversation, body, p.Node, moved || (p.Node != prev && !newConversation), newConversation && !moved, p.Self, p.SelfOK, fromName, fromPace)
 		return
 	}
 
@@ -1027,7 +1037,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		poolFull(w)
 		return
 	}
-	h.serveTarget(w, r, session, conversation, body, p.Node, moved, true, p.Self, p.SelfOK)
+	fromName, fromPace := h.oldSide("", false, -1, p)
+	h.serveTarget(w, r, session, conversation, body, p.Node, moved, true, p.Self, p.SelfOK, fromName, fromPace)
 }
 
 // placeMoved places an existing session that must leave its previous account.
@@ -1051,16 +1062,17 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 		// log a move that did not happen.
 		return
 	}
-	h.logNodeMove(session, conversation, old, oldKnown, oldPace, p, "serving account moved")
-	h.serveTarget(w, r, session, conversation, body, p.Node, true, false, p.Self, p.SelfOK)
+	oldName, oldPace := h.logNodeMove(session, conversation, old, oldKnown, oldPace, p, "serving account moved")
+	h.serveTarget(w, r, session, conversation, body, p.Node, true, false, p.Self, p.SelfOK, oldName, oldPace)
 }
 
 // serveTarget sends to the chosen account. If that peer fails, an existing
 // session is moved (compressed) and a first placement may be served by the
 // hub's own key without compaction; neither case may forward the raw prefix to
 // a different account. self is this hub's status already read for the
-// placement, when the caller has it.
-func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool, self statusEntry, selfOK bool) {
+// placement, when the caller has it; from and fromPace are the old account of
+// the move this placement replaces, for the refusal outcome line.
+func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool, self statusEntry, selfOK bool, from string, fromPace float64) {
 	if r.Context().Err() != nil {
 		// The caller is gone; a placement now would only record a move.
 		return
@@ -1071,10 +1083,14 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	if target == "" {
 		h.remember(session, "")
 		if !h.serveHere(w, r, session, conversation, body, moved) {
-			// prepare refused: no account served, so report the outcome
-			// instead of leaving only the placement line.
-			log.Printf("hub: place %s not served %s reason=fallback refused",
-				sessionFields(session, conversation), h.SelfID())
+			// A moved request that prepare refused served no account: report
+			// the outcome instead of leaving only the move line. A first
+			// placement has no move line to complete, and prepare already
+			// logged its own reason for the refusal.
+			if moved {
+				log.Printf("hub: place %s not served %s from=%s old_pace=%s reason=prepare refused",
+					sessionFields(session, conversation), h.SelfID(), from, paceValue(fromPace))
+			}
 		}
 		return
 	}

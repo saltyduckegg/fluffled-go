@@ -112,7 +112,7 @@ func TestProbeB_ServeTargetCancelWritesNothing(t *testing.T) {
 		links:    map[string]*link{},
 	}
 	rec := httptest.NewRecorder()
-	h.serveTarget(rec, req, "s", "s", []byte(`{}`), "peer", true, false, statusEntry{}, false)
+	h.serveTarget(rec, req, "s", "s", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1)
 	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
 		t.Fatalf("canceled serveTarget wrote status=%d body=%q", rec.Code, rec.Body.String())
 	}

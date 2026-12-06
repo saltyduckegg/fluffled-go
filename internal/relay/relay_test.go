@@ -1154,7 +1154,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 			return nil, fmt.Errorf("peer link closed")
 		}))
 		rec := httptest.NewRecorder()
-		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", false, true, statusEntry{}, false)
+		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", false, true, statusEntry{}, false, "", -1)
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d; want 503", rec.Code)
 		}
@@ -1178,7 +1178,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		}))
 		h.compactor = countingCompactor(t, &calls)
 		rec := httptest.NewRecorder()
-		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false)
+		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false, "", -1)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d; want 200 (body %s)", rec.Code, rec.Body.String())
 		}
@@ -1205,7 +1205,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		h := newTestHub(roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return statusResponse(10, 0.90), nil
 		}))
-		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false)
+		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1)
 		log := buf.String()
 		for _, want := range []string{
 			"hub: place session=" + session + " conversation=conv-child not served peer",
@@ -1231,7 +1231,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		}))
 		h.compactor = countingCompactor(t, &calls)
 		rec := httptest.NewRecorder()
-		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false)
+		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false, "", -1)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d; want 200 (body %s)", rec.Code, rec.Body.String())
 		}
@@ -1253,7 +1253,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		}))
 		h.links = map[string]*link{}
 		rec := httptest.NewRecorder()
-		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false)
+		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1)
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d; want 503", rec.Code)
 		}

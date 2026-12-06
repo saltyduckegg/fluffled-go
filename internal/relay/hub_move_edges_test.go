@@ -77,10 +77,41 @@ func TestHubMovedToSelfRefusedLogsNotServed(t *testing.T) {
 	log := buf.String()
 	for _, want := range []string{
 		"hub: place session=ses_moveself_0011223344 conversation=conv move laptop -> hub",
-		"hub: place session=ses_moveself_0011223344 conversation=conv not served hub reason=fallback refused",
+		"hub: place session=ses_moveself_0011223344 conversation=conv not served hub from=laptop old_pace=unknown reason=prepare refused",
 	} {
 		if !strings.Contains(log, want) {
 			t.Fatalf("log = %q; missing %q", log, want)
 		}
+	}
+}
+
+// A first placement the hub refuses is not a move: prepare already logged why,
+// so no outcome line names an old account and a fallback that never happened.
+func TestHubFirstPlacementRefusedLogsNoSelfOutcome(t *testing.T) {
+	buf := captureLog(t)
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		targetPct: 0.90,
+		status:    hubStatus(0.01, 0.99),
+		affinity:  map[string]string{},
+		cached:    map[string]statusEntry{},
+		priority:  []string{},
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	var calls int32
+	h.compactor = countingCompactor(t, &calls)
+	h.serveTarget(rec, req, "ses_firstself_0011223344", "conv", []byte(`{}`), "", false, true, statusEntry{}, false, "", -1)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d; want 400", rec.Code)
+	}
+	log := buf.String()
+	if !strings.Contains(log, "bad request body") {
+		t.Fatalf("log = %q; want prepare's own reason", log)
+	}
+	if strings.Contains(log, "not served") {
+		t.Fatalf("log = %q; a first-placement refusal claimed a refused fallback", log)
 	}
 }
