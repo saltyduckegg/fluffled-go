@@ -785,6 +785,12 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 	conversation := edge.Conversation(req.Header, r.SessionHeader)
 
 	for attempt := 0; attempt < 2; attempt++ {
+		// A canceled caller is gone. Retrying on its context cannot succeed,
+		// and failing over would move a session whose hub never failed.
+		if err := req.Context().Err(); err != nil {
+			log.Printf("router: session %s caller context done; not attempting hub: %v", short(key), err)
+			return true
+		}
 		if peer == "" {
 			peer = r.currentOwner(key)
 		}
@@ -864,6 +870,15 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			r.update(key, func(rec *sessionRecord) { rec.markSent(conversation) })
 		}
 		if err != nil {
+			if req.Context().Err() != nil {
+				// The caller canceled while the request was in flight. The hub
+				// may still have served it, but it did not fail: keep the owner
+				// and the link health, and do not retry on the dead context.
+				// A real hub failure at the same moment is left to the next
+				// request and the link poll, rather than guessed from this one.
+				log.Printf("router: session %s caller context done; not failing over: %v", short(key), err)
+				return true
+			}
 			log.Printf("router: hub %q unreachable: %v", peer, err)
 			r.SetLinkHealthy(peer, false)
 			// A written request may have reached the hub and lost its
