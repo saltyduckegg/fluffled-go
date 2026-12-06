@@ -2138,6 +2138,83 @@ func TestTransportErrorRetriesAsMove(t *testing.T) {
 	}
 }
 
+// A caller that cancels while the request is in flight did not make the hub
+// fail. Keep the session's owner and both links, and do not retry on a context
+// that is already canceled (the retry would fail instantly and take the second
+// hub down with it).
+func TestClientCancelDoesNotFailOver(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var bCalls int32
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		markWrote(req)
+		cancel()
+		return nil, req.Context().Err()
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		atomic.AddInt32(&bCalls, 1)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	r.sessions["s1"] = &sessionRecord{
+		OwnerHub: "hub-a", HomeHub: "hub-a", Sent: map[string]bool{"s1": true}, Boot: r.boot, Epoch: 1,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req = req.WithContext(ctx)
+	req.Header.Set("X-Opencode-Session", "s1")
+	rec := httptest.NewRecorder()
+	if !r.Forward(rec, req, []byte(`{}`), "hub-a") {
+		t.Fatal("Forward did not handle the request")
+	}
+	if got := atomic.LoadInt32(&bCalls); got != 0 {
+		t.Fatalf("hub-b got %d attempt(s); want none on a caller cancel", got)
+	}
+	got, ok := r.snapshot("s1")
+	if !ok {
+		t.Fatal("session record disappeared")
+	}
+	if got.OwnerHub != "hub-a" || got.HomeHub != "hub-a" || got.Epoch != 1 || got.moved("s1") {
+		t.Fatalf("record changed on a caller cancel: %+v", got)
+	}
+	if !got.Sent["s1"] {
+		t.Fatal("a written request should stay marked sent after a caller cancel")
+	}
+	if !r.linkHealthy("hub-a") || !r.linkHealthy("hub-b") {
+		t.Fatal("a caller cancel marked a link unhealthy")
+	}
+}
+
+// A request whose context is already done never reaches a hub.
+func TestCanceledRequestSkipsHub(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var calls int32
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		atomic.AddInt32(&calls, 1)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req = req.WithContext(ctx)
+	req.Header.Set("X-Opencode-Session", "s1")
+	if !r.Forward(httptest.NewRecorder(), req, []byte(`{}`), "hub-a") {
+		t.Fatal("Forward did not handle the request")
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("hub got %d attempt(s); want none for an already-canceled request", got)
+	}
+	if got, _ := r.snapshot("s1"); got.OwnerHub != "hub-a" || got.Epoch != 1 || got.moved("s1") {
+		t.Fatalf("record changed on a canceled request: %+v", got)
+	}
+}
+
 // Finding: an existing record whose hub owner is down is a move even when no
 // serving key came back from the previous request.
 func TestOwnerFailoverWithEmptyServingKeyIsMoved(t *testing.T) {
