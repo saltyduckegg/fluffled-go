@@ -73,6 +73,11 @@ const HeaderFrom = "X-Fluffle-From"
 // under this affinity, so a session-level re-placement does not summarize it.
 const HeaderNewConversation = "X-Fluffle-New-Conversation"
 
+// HeaderCompactionUnavailable marks a refusal that is final for this request:
+// the conversation is already moved and there is no safe summary to send to
+// another account. A router must not retry it as a move on another hub.
+const HeaderCompactionUnavailable = "X-Fluffle-Compaction-Unavailable"
+
 // HeaderPoolFull marks a hub's own "every node is out of headroom" 429. A node
 // passes it through instead of retrying it as a moved account failure.
 const HeaderPoolFull = "X-Fluffle-Pool-Full"
@@ -109,20 +114,36 @@ func Conversation(h http.Header, sessionHeader string) string {
 	return h.Get(sessionHeader)
 }
 
+// Subagent reports whether a request belongs to a subagent conversation rather
+// than the main conversation of its affinity. OpenCode sends the parent's
+// session id in X-Opencode-Parent-Session-Id for a child; the child has its own
+// true session id, so it may be placed on a different node or hub without
+// giving the parent's prefix to that account.
+func Subagent(h http.Header) bool {
+	parent := h.Get("X-Opencode-Parent-Session-Id")
+	if parent == "" {
+		parent = h.Get("X-Parent-Session-Id")
+	}
+	id := h.Get("X-Opencode-Session-Id")
+	return parent != "" && id != "" && parent != id
+}
+
 // Forwarder moves a session to another node.
 
 type Forwarder interface {
 	// Target is where the session belongs; "" means here. affinity is the
 	// account key that a session and its subagents share; conversation is the
-	// one conversation whose context growth is being tracked. moved reports that
-	// an existing session is being moved off the account that served it.
-	// blocked reports that an existing session cannot continue on any account
-	// this node can reach; the edge must refuse it rather than serve the raw
-	// prefix with the local key.
-	Target(affinity, conversation string, tokens int) (peer string, moved bool, blocked bool)
+	// one conversation whose context growth is being tracked. subagent is true
+	// for a child conversation, which gets its own placement so it need not
+	// follow the parent's moves. moved reports that an existing conversation is
+	// being moved off the account that served it. blocked reports that an
+	// existing conversation cannot continue on any account this node can reach;
+	// the edge must refuse it rather than serve the raw prefix with the local
+	// key.
+	Target(affinity, conversation string, tokens int, subagent bool) (peer string, moved bool, blocked bool)
 	// Failover is called after a 429 that is not the burst limiter: the plan is
-	// spent, so the session may move.
-	Failover(ctx context.Context, session, conversation string) string
+	// spent, so the conversation may move.
+	Failover(ctx context.Context, session, conversation string, subagent bool) string
 	// Forward sends the request to a peer.
 	Forward(w http.ResponseWriter, r *http.Request, body []byte, peer string) bool
 }
@@ -246,8 +267,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.ApplyClientIdentity(r.Header)
 
 	// A session that already lives elsewhere goes there, before anything else.
+	subagent := Subagent(r.Header)
 	if fwd := e.forwarder(); !forwarded && fwd != nil {
-		peer, moved, blocked := fwd.Target(sid, conversation, len(body)/4)
+		peer, moved, blocked := fwd.Target(sid, conversation, len(body)/4, subagent)
 		if blocked {
 			// The session's previous account is unreachable and this node
 			// cannot summarize, so the raw prefix must not be served here.
@@ -313,7 +335,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 			_ = resp.Body.Close()
 			if !shortTermLimit(peek) {
-				if peer := fwd.Failover(r.Context(), sid, conversation); peer != "" {
+				if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
 					// The plan is spent, so this is a quota move: the hub must
 					// leave this account and summarize the prefix.
 					SetMoved(r.Header)
