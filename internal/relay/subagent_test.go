@@ -157,6 +157,56 @@ func TestNewSubagentAfterBootIsFirstPlacement(t *testing.T) {
 	}
 }
 
+// A served subagent whose serving node is gone fails closed when it cannot be
+// summarized. A new subagent for the same parent can still be placed elsewhere.
+func TestServedSubagentFailsClosedAndNewChildCanStart(t *testing.T) {
+	b := newHubRig(t, "hub-b", 0.2, 0.90, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, nil)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+
+	key := placementKey("parent", "child", true)
+	b.hub.mu.Lock()
+	b.hub.affinity[key] = "node-c"
+	b.hub.mu.Unlock()
+
+	body := `{"model":"m","messages":[{"role":"user","content":"short"}]}`
+	send := func(conversation, marker string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", "parent")
+		req.Header.Set("X-Opencode-Session-Id", conversation)
+		req.Header.Set("X-Opencode-Parent-Session-Id", "parent")
+		req.Header.Set(edge.HeaderOwner, "hub-b")
+		if marker != "" {
+			req.Header.Set(edge.HeaderNewConversation, marker)
+		}
+		resp, err := laptop.Transport().RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	resp := send("child", "")
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("served child status = %d; want 503", resp.StatusCode)
+	}
+	if resp.Header.Get(edge.HeaderCompactionUnavailable) != "1" {
+		t.Fatal("a failed-over short child was not marked terminal")
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	resp = send("child2", "1")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("new child status = %d; want 200", resp.StatusCode)
+	}
+	if got := string(<-b.up.bodies); !strings.Contains(got, "short") {
+		t.Fatalf("new child body = %q; want the raw first placement", got)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+}
+
 // An existing subagent that has moved and cannot be summarized gets a terminal
 // refusal with no retry on another hub.
 func TestOldSubagentAfterBootFailsClosed(t *testing.T) {
