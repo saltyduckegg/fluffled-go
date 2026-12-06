@@ -450,15 +450,19 @@ first placement and a hub-peer egress are never summarized.
   long as that prefix is byte-identical; only a client-side compaction (a
   different prefix) pays for a new summary. A subagent shares its parent's
   affinity id but has its own conversation id, so its short prompt neither
-  replaces the parent's summary nor triggers a move.
+  replaces the parent's summary nor triggers a move. It also has its own owner
+  and epoch, so it can run on a different node or hub from its parent and does
+  not follow the parent when the parent moves.
 - The rewrite stays on for a conversation that moved: the node marks its later
   turns and the hub reuses or rebuilds the summary, so the original prefix does
-  not come back even after the cache evicts it. Move state is per conversation:
-  a new subagent conversation under the same affinity is a first placement and
-  is not summarized. A legacy node, or a client without a conversation id, falls
-  back to the session id and therefore behaves session-level. Per-conversation
-  hint/move bookkeeping is bounded (64 serving hints and 256 moved/sent entries
-  per session).
+  not come back even after the cache evicts it. Move and placement state are per
+  conversation: a new subagent conversation under the same affinity is a first
+  placement and is not summarized. A served subagent stays on its account; if
+  that account is gone and the conversation cannot be summarized, the request is
+  refused and the parent can start a new subagent. A legacy node, or a client
+  without a conversation id, falls back to the session id and therefore behaves
+  session-level. Per-conversation hint/move bookkeeping is bounded (64 serving
+  hints and 256 moved/sent entries per session).
 - `cache_size` bounds that cache. When it is full the least recently used
   conversation is dropped, so memory does not grow with the number of
   conversations.
@@ -493,14 +497,14 @@ evicts a record.
   eviction produces the same marker. The owner hub trusts it and treats the
   conversation as a first placement, so its raw prefix can reach a different
   hub or key.
-- **The boot check covers only the first request.** The hub ignores a node's
-  new-conversation marker only when the epoch names a different boot id than the
-  one it recorded for that session: the first accepted request after the restart
-  records the new boot, and the session is re-summarized as a move. Later
-  conversations from the same restarted node carry no boot change the hub can
-  see, and an evicted record leaves no boot id at all, so their marker is
-  trusted. On a hub that restarted too, no recorded epoch survives, so the first
-  request is also placed as a new session.
+- **The boot check covers only the recorded conversation.** The hub ignores a
+  node's new-conversation marker only when the epoch names a different boot id
+  than the one it recorded for that placement: the main conversation is keyed by
+  the session, a subagent by its conversation. The first accepted request after
+  the restart records the new boot, and that conversation is re-summarized as a
+  move. A child the hub never saw, or one whose record was evicted, carries no
+  boot change the hub can see, so its marker is trusted. On a hub that restarted
+  too, no recorded epoch survives, so the first request is also placed as new.
 - **The guarantee is only as durable as the state.** "The raw prefix never
   reaches a second account" holds while the serving node's and the owner hub's
   state is live. It is not durable across a node restart, a hub restart, or an
