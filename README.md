@@ -45,9 +45,12 @@ just locally.
 A node compares itself with every account the owner hub can place on: the hub
 answers `GET /status?pool=1` with its own status, every connected node's and the
 peer hub's. A relayed request also comes back marked with the node or hub that
-really served it, so the entry node logs `router: laptop -> hub-a -> node-c
-answered 200` rather than naming the gateway that only forwarded it. An older
-hub returns its usual status for the pool query, and the node falls back to
+really served it, so the entry node logs the full session and the hop chain, e.g.
+`router: session=ses_db48... laptop -> hub-a -> node-c answered 200`, rather than
+naming the gateway that only forwarded it. The owner hub logs each placement
+candidate and the selected node with its `month`, `reset`, `pace` and `headroom`,
+so a session's target and the reason for it can be read next to that answer. An
+older hub returns its usual status for the pool query, and the node falls back to
 comparing the gateway alone.
 
 When the owner hub is unreachable, unhealthy or draining, the node fails over to
