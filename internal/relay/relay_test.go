@@ -863,7 +863,7 @@ func TestHubMoveLogsOldAndNewPace(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-	h.placeMoved(rec, req, "ses_move_0011223344", "conv-child", []byte(`{}`), "laptop", "laptop", true)
+	h.placeMoved(rec, req, "ses_move_0011223344", "conv-child", []byte(`{}`), "laptop", "laptop", true, -1)
 
 	log := buf.String()
 	for _, want := range []string{
@@ -946,7 +946,7 @@ func TestHubMoveUnknownOldSideVersusHubSelf(t *testing.T) {
 		buf := captureLog(t)
 		h := newHub()
 		h.placeMoved(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)),
-			"ses_unknown_0011223344", "conv", []byte(`{}`), "hub", "", false)
+			"ses_unknown_0011223344", "conv", []byte(`{}`), "hub", "", false, -1)
 		log := buf.String()
 		if !strings.Contains(log, "move unknown -> hub old_pace=unknown") {
 			t.Fatalf("log = %q; want an unknown old side", log)
@@ -960,7 +960,7 @@ func TestHubMoveUnknownOldSideVersusHubSelf(t *testing.T) {
 		buf := captureLog(t)
 		h := newHub()
 		h.placeMoved(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)),
-			"ses_self_0011223344", "conv", []byte(`{}`), "hub", "", true)
+			"ses_self_0011223344", "conv", []byte(`{}`), "hub", "", true, -1)
 		log := buf.String()
 		for _, want := range []string{"move hub -> hub", "old_pace=0.111", "kept current node"} {
 			if !strings.Contains(log, want) {
@@ -995,7 +995,7 @@ func TestHubMoveReadsOwnStatusOnce(t *testing.T) {
 	}
 
 	h.placeMoved(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)),
-		"ses_once_0011223344", "conv", []byte(`{}`), "laptop", "", true)
+		"ses_once_0011223344", "conv", []byte(`{}`), "laptop", "", true, -1)
 	if reads != 1 {
 		t.Fatalf("own status reads = %d; want 1 per placement", reads)
 	}
