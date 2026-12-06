@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -323,58 +324,248 @@ func (h *Hub) StatusHandler(status http.Handler) http.Handler {
 	})
 }
 
+// placement is one node selection and the status it was chosen with. Self is
+// this hub's own status, read once while the candidate list was built, so a
+// later move line can reuse it instead of asking for it again.
+type placement struct {
+	Node     string
+	Entry    statusEntry
+	Pace     float64
+	Skip     string
+	Self     statusEntry
+	SelfOK   bool
+	SelfPace float64
+}
+
 // bestNode picks the node that most needs traffic, the hub included.
-func (h *Hub) bestNode(ctx context.Context) (string, bool) {
-	return h.bestNodeExcept(ctx, "")
+func (h *Hub) bestNode(ctx context.Context, session, conversation string) (string, bool) {
+	return h.bestNodeExcept(ctx, "", session, conversation)
 }
 
 // bestNodeExcept is bestNode without skip. A request that arrived from a node
 // must not be placed back on that node, even if its cached status still looks
 // usable.
-func (h *Hub) bestNodeExcept(ctx context.Context, skip string) (string, bool) {
+func (h *Hub) bestNodeExcept(ctx context.Context, skip, session, conversation string) (string, bool) {
+	p, ok := h.selectNode(ctx, skip, session, conversation)
+	return p.Node, ok
+}
+
+// bestNodePlacementExcept is bestNodeExcept with the selection, including this
+// hub's own status read for the candidate list, so a later fallback can reuse
+// that read instead of asking for it again.
+func (h *Hub) bestNodePlacementExcept(ctx context.Context, skip, session, conversation string) (placement, bool) {
+	return h.selectNode(ctx, skip, session, conversation)
+}
+
+// selectNode logs one line per candidate and one line for the chosen node,
+// then returns it. It runs only on placement, a move or a failover; a sticky
+// session never reaches it, so the candidate list is not dumped per request.
+func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string) (placement, bool) {
 	now := time.Now()
-	best, bestPace := "", -1.0
+	bestPace := -1.0
+	best := placement{Skip: skip}
+	var self statusEntry
+	selfOK := false
+	selfPace := -1.0
 
 	h.mu.Lock()
 	ids := append([]string{""}, h.priority...)
 	h.mu.Unlock()
 
+	fields := sessionFields(session, conversation)
 	for _, id := range ids {
-		// "" is the hub itself and also means "skip nothing".
+		name := id
+		if name == "" {
+			name = h.SelfID()
+		}
 		if skip != "" && id == skip {
+			if e, ok := h.cachedEntry(id); ok {
+				log.Printf("hub: place candidate %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f usable=%t %s reason=source",
+					name, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"),
+					health.Pace(e.s, h.targetPct, now), e.s.Headroom, health.Usable(e.s, 0.02), fields)
+			} else {
+				log.Printf("hub: place candidate %s %s reason=source; status unavailable", name, fields)
+			}
 			continue
 		}
 		e, ok := h.entryOf(ctx, id)
-		if !ok || e.draining || !health.Usable(e.s, 0.02) {
+		if !ok {
+			log.Printf("hub: place candidate %s %s reason=status unavailable", name, fields)
 			continue
 		}
+		usable := health.Usable(e.s, 0.02)
 		p := health.Pace(e.s, h.targetPct, now)
+		if id == "" {
+			self, selfOK, selfPace = e, true, p
+		}
+		reason := ""
+		switch {
+		case e.draining:
+			reason = "draining"
+		case !usable:
+			reason = "unusable"
+		}
+		log.Printf("hub: place candidate %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f usable=%t %s%s",
+			name, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), p, e.s.Headroom, usable, fields, logReason(reason))
+		if reason != "" {
+			continue
+		}
 		if p > bestPace {
-			best, bestPace = id, p
+			best = placement{Node: id, Entry: e, Pace: p, Skip: skip}
+			bestPace = p
 		}
 	}
-	return best, bestPace >= 0
+	if bestPace < 0 {
+		return placement{Skip: skip, Self: self, SelfOK: selfOK, SelfPace: selfPace}, false
+	}
+	if ctx.Err() != nil {
+		// The caller left while the candidates were read; a selection now
+		// would only be a placement nobody asked for.
+		return placement{Skip: skip, Self: self, SelfOK: selfOK, SelfPace: selfPace}, false
+	}
+	best.Self, best.SelfOK, best.SelfPace = self, selfOK, selfPace
+	bestName := best.Node
+	if bestName == "" {
+		bestName = h.SelfID()
+	}
+	reason := fmt.Sprintf("highest usable pace %.4f", best.Pace)
+	if skip != "" {
+		reason += fmt.Sprintf("; skipped source %s", skip)
+	}
+	log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=%s",
+		bestName, best.Entry.s.MonthlyPct*100, best.Entry.s.ResetAt.Format("2006-01-02"),
+		best.Pace, best.Entry.s.Headroom, fields, reason)
+	return best, true
+}
+
+// cachedEntry returns a peer's cached status without fetching it.
+func (h *Hub) cachedEntry(id string) (statusEntry, bool) {
+	if id == "" || id == h.SelfID() {
+		return statusEntry{}, false
+	}
+	h.mu.Lock()
+	e, ok := h.cached[id]
+	h.mu.Unlock()
+	if !ok || time.Since(e.at) >= statusTTL {
+		return statusEntry{}, false
+	}
+	return e, true
+}
+
+// cachedPace returns a node's last known pace, or -1 when no status is cached.
+func (h *Hub) cachedPace(id string) float64 {
+	e, ok := h.cachedEntry(id)
+	if !ok {
+		return -1
+	}
+	return health.Pace(e.s, h.targetPct, time.Now())
+}
+
+func logReason(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	return " reason=" + reason
+}
+
+// oldSide names the old account of a move and resolves its pace, so a move line
+// and the outcome line that follows it agree on both. The new side's placement
+// carries this hub's own status when it was read for the candidate list, so a
+// hub-self old side reuses that one read. A peer's old pace comes from oldPace
+// when the caller captured it before dropping a cache entry, and otherwise from
+// the status cache only; "unknown" says the status is gone. An unknown old side
+// is never named as this hub.
+func (h *Hub) oldSide(old string, oldKnown bool, oldPace float64, p placement) (string, float64) {
+	oldName := old
+	if !oldKnown {
+		oldName = "unknown"
+	} else if oldName == "" {
+		oldName = h.SelfID()
+	}
+	if oldPace < 0 && oldKnown {
+		if old == "" || old == h.SelfID() {
+			if p.SelfOK {
+				oldPace = p.SelfPace
+			}
+		} else {
+			oldPace = h.cachedPace(old)
+		}
+	}
+	return oldName, oldPace
+}
+
+// logNodeMove logs an old -> new placement with both paces and returns the old
+// side as logged, for a later outcome line about the same move.
+func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldPace float64, p placement, reason string) (string, float64) {
+	oldName, oldPace := h.oldSide(old, oldKnown, oldPace, p)
+	newName := p.Node
+	if newName == "" {
+		newName = h.SelfID()
+	}
+	if oldPace < 0 {
+		reason += "; old status unavailable"
+	}
+	if oldKnown && oldName == newName {
+		reason = "kept current node; " + reason
+	}
+	log.Printf("hub: place %s move %s -> %s old_pace=%s new_pace=%s reason=%s",
+		sessionFields(session, conversation), oldName, newName, paceValue(oldPace), paceValue(p.Pace), reason)
+	return oldName, oldPace
 }
 
 // targetFor keeps a session where it is while that node has room, and places a
-// new one on the node with the highest pace.
-func (h *Hub) targetFor(ctx context.Context, session string) (string, bool) {
+// new one on the node with the highest pace. skip is the request's source, which
+// must not be selected; passing it here keeps selection and its log single-pass.
+func (h *Hub) targetFor(ctx context.Context, session, conversation, skip string) (string, bool) {
+	p, ok := h.targetPlacementFor(ctx, placementKey(session, conversation, false), session, conversation, skip)
+	return p.Node, ok
+}
+
+// targetPlacementFor is targetFor with the placement, so a caller that may fall
+// back can reuse the hub's own status instead of reading it again. placement is
+// the affinity key (a subagent has its own) and session/conversation are the
+// values to log.
+func (h *Hub) targetPlacementFor(ctx context.Context, affinityKey, session, conversation, skip string) (placement, bool) {
 	h.mu.Lock()
-	cur, known := h.affinity[session]
+	cur, known := h.affinity[affinityKey]
 	h.mu.Unlock()
-	if known {
-		// Drain only steers new sessions; an existing session stays put.
+	if known && (skip == "" || cur != skip) {
+		// Drain only steers new sessions; an existing session stays put. A
+		// node that is also the request source cannot be kept: route drops a
+		// target equal to the source, so skip the kept log and let the single
+		// selectNode pass below exclude the source itself.
 		if e, ok := h.entryOf(ctx, cur); ok && health.Usable(e.s, 0.02) {
-			return cur, true
+			p := health.Pace(e.s, h.targetPct, time.Now())
+			if ctx.Err() == nil {
+				// A canceled caller gets no keep outcome line for a request
+				// that will not be served; the placement itself is unchanged,
+				// matching selectNode's guard on its selected line.
+				curName := cur
+				if curName == "" {
+					curName = h.SelfID()
+				}
+				log.Printf("hub: place kept %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=current node usable",
+					curName, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), p, e.s.Headroom,
+					sessionFields(session, conversation))
+			}
+			kept := placement{Node: cur, Entry: e, Pace: p, Skip: skip}
+			if cur == "" {
+				kept.Self, kept.SelfOK, kept.SelfPace = e, true, p
+			}
+			return kept, true
 		}
 	}
 
-	best, ok := h.bestNode(ctx)
+	p, ok := h.selectNode(ctx, skip, session, conversation)
 	if !ok {
-		return "", false
+		return placement{Skip: skip}, false
 	}
-	h.remember(session, best)
-	return best, true
+	if ctx.Err() != nil {
+		// A canceled caller must not move the session's affinity.
+		return placement{Skip: skip}, false
+	}
+	h.remember(affinityKey, p.Node)
+	return p, true
 }
 
 func (h *Hub) remember(session, node string) {
@@ -471,10 +662,11 @@ func refuseMoved(w http.ResponseWriter, msg string) {
 	http.Error(w, msg, http.StatusServiceUnavailable)
 }
 
-func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, conversation string, body []byte, moved bool) ([]byte, bool) {
+func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool) ([]byte, bool) {
+	fields := sessionFields(session, conversation)
 	if h.compactor == nil {
 		if moved {
-			log.Printf("hub: moved request but no compactor configured; refusing")
+			log.Printf("hub: %s moved request but no compactor configured; refusing", fields)
 			refuseMoved(w, "compaction unavailable for a moved session")
 			return nil, false
 		}
@@ -484,28 +676,28 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, conversation strin
 	switch {
 	case errors.Is(err, compact.ErrQuota):
 		if moved {
-			log.Printf("hub: compaction skipped, token plan is low; refusing a moved request")
+			log.Printf("hub: %s compaction skipped, token plan is low; refusing a moved request", fields)
 			refuseMoved(w, "compaction unavailable for a moved session")
 			return nil, false
 		}
 		return body, true
 	case errors.Is(err, compact.ErrBadRequest):
-		log.Printf("hub: bad request body: %v", err)
+		log.Printf("hub: %s bad request body: %v", fields, err)
 		http.Error(w, "malformed request body", http.StatusBadRequest)
 	case err != nil:
 		if moved {
-			log.Printf("hub: compaction failed: %v; refusing a moved request", err)
+			log.Printf("hub: %s compaction failed: %v; refusing a moved request", fields, err)
 			refuseMoved(w, "compaction failed for a moved session")
 			return nil, false
 		}
-		log.Printf("hub: compaction failed: %v; forwarding the original", err)
+		log.Printf("hub: %s compaction failed: %v; forwarding the original", fields, err)
 		return body, true
 	default:
 		if moved && bytes.Equal(next, body) {
 			// The summarizer had nothing to replace: the whole conversation
 			// is inside KeepRecent, or no cut was safe. Forwarding it would
 			// hand the original prefix to a second account.
-			log.Printf("hub: moved request could not be summarized; refusing")
+			log.Printf("hub: %s moved request could not be summarized; refusing", fields)
 			refuseMoved(w, "compaction unavailable for a moved session")
 			return nil, false
 		}
@@ -719,7 +911,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// another owner is refused rather than served or re-routed: exactly one
 	// hub owns a session.
 	if owner := r.Header.Get(edge.HeaderOwner); owner != "" && owner != h.SelfID() {
-		log.Printf("hub: wrong owner %q for session %s (this is %s)", owner, short(session), h.SelfID())
+		log.Printf("hub: wrong owner %q for %s (this is %s)", owner, sessionFields(session, conversation), h.SelfID())
 		w.Header().Set(edge.HeaderNotServed, "1")
 		http.Error(w, "session is owned by another hub", http.StatusConflict)
 		return
@@ -744,7 +936,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// A restarted node lost its per-conversation state. Do not trust its
 		// new-conversation marker; an existing affinity must be re-summarized.
 		newConversation = false
-		log.Printf("hub: node boot changed for session %s; ignoring new-conversation marker", short(session))
+		log.Printf("hub: node boot changed for %s; ignoring new-conversation marker", sessionFields(session, conversation))
 	}
 
 	hint := r.Header.Get(edge.HeaderServedBy)
@@ -773,18 +965,14 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 
 	if hint != "" {
+		oldPace := -1.0
 		if hint == h.SelfID() {
 			h.remember(placement, "")
 			h.serveHere(w, r, session, conversation, body, moved)
 			return
 		}
 		if e, ok := h.entryOf(r.Context(), hint); ok && hint != source {
-			var handled, sent bool
-			if e.role == config.KindHub {
-				handled, sent = h.servePeer(w, r, session, conversation, body, hint, moved, true)
-			} else {
-				handled, sent = h.servePeer(w, r, session, conversation, body, hint, moved, false)
-			}
+			handled, sent, _ := h.servePeer(w, r, session, conversation, body, hint, moved, e.role == config.KindHub)
 			if handled {
 				if sent {
 					h.remember(placement, hint)
@@ -796,7 +984,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			}
 			// The hinted account was there a moment ago but the link just
 			// failed. Treat it as a move: invalidate the cached status and
-			// summarize before another account sees the prefix.
+			// summarize before another account sees the prefix. Its old pace
+			// is captured first so the move line does not lose it.
+			oldPace = h.cachedPace(hint)
 			h.mu.Lock()
 			delete(h.cached, hint)
 			h.mu.Unlock()
@@ -809,13 +999,35 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		}
 		h.markMoved(session, conversation)
 		h.forget(placement)
-		h.placeMoved(w, r, session, conversation, body, source)
+		h.placeMoved(w, r, session, conversation, body, source, hint, true, oldPace)
 		return
 	}
 
 	if moved || (home != "" && home != h.SelfID()) {
+		h.mu.Lock()
+		prev, prevKnown := h.affinity[placement]
+		h.mu.Unlock()
+		// Home names the previous owner hub, not necessarily the serving
+		// account. When it names this hub, the affinity account is still the
+		// old side (a Home of this hub alone is the restart case: no affinity
+		// survived, so the hub itself was serving). Only a missing Home and no
+		// affinity leaves the old side unknown.
+		old := ""
+		oldKnown := true
+		switch {
+		case home != "" && home != h.SelfID():
+			old = home
+		case home == h.SelfID() && prevKnown:
+			old = prev
+		case home == h.SelfID() && !prevKnown:
+			old = h.SelfID()
+		case prevKnown:
+			old = prev
+		default:
+			oldKnown = false
+		}
 		h.forget(placement)
-		h.placeMoved(w, r, session, conversation, body, source)
+		h.placeMoved(w, r, session, conversation, body, source, old, oldKnown, -1)
 		return
 	}
 
@@ -826,57 +1038,70 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		moved = true
 	}
 	if known {
-		target, ok := h.targetFor(r.Context(), placement)
-		if !ok || target == source {
+		p, ok := h.targetPlacementFor(r.Context(), placement, session, conversation, source)
+		if !ok || p.Node == source {
 			if !ok {
 				poolFull(w)
 				return
 			}
-			target, ok = h.bestNodeExcept(r.Context(), source)
+			p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation)
 			if !ok {
 				poolFull(w)
 				return
 			}
-			h.remember(placement, target)
+			h.remember(placement, p.Node)
 		}
 		// The hub already placed this conversation, but the node sent no serving
 		// hint. Re-placing it on a different account is a move: summarize (or
 		// refuse) before another account sees the raw prefix.
 		// A new conversation under a known affinity is still a first placement:
 		// only the session-level target change is not enough to call it moved.
-		h.serveTarget(w, r, session, conversation, body, target, moved || (target != prev && !newConversation), newConversation && !moved)
+		fromName, fromPace := h.oldSide(prev, true, -1, p)
+		h.serveTarget(w, r, session, conversation, body, p.Node, moved || (p.Node != prev && !newConversation), newConversation && !moved, p.Self, p.SelfOK, fromName, fromPace)
 		return
 	}
 
-	target, ok := h.bestNodeExcept(r.Context(), source)
+	p, ok := h.bestNodePlacementExcept(r.Context(), source, session, conversation)
 	if !ok {
 		poolFull(w)
 		return
 	}
-	h.serveTarget(w, r, session, conversation, body, target, moved, true)
+	fromName, fromPace := h.oldSide("", false, -1, p)
+	h.serveTarget(w, r, session, conversation, body, p.Node, moved, true, p.Self, p.SelfOK, fromName, fromPace)
 }
 
 // placeMoved places an existing session that must leave its previous account.
 // The prefix is summarized first; if that is impossible the request is refused.
-func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source string) {
+// oldKnown is false when the previous serving account is not known.
+func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source, old string, oldKnown bool, oldPace float64) {
 	if r.Context().Err() != nil {
 		// The caller is gone; do not record a move it did not ask for.
 		return
 	}
+	// Mark first: once the session is committed to leaving its account every
+	// later turn must be summarized, even if this caller cancels mid-placement.
 	h.markMoved(session, conversation)
-	target, ok := h.bestNodeExcept(r.Context(), source)
+	p, ok := h.selectNode(r.Context(), source, session, conversation)
 	if !ok {
 		poolFull(w)
 		return
 	}
-	h.serveTarget(w, r, session, conversation, body, target, true, false)
+	if r.Context().Err() != nil {
+		// The caller left during selection: no account will serve, so do not
+		// log a move that did not happen.
+		return
+	}
+	oldName, oldPace := h.logNodeMove(session, conversation, old, oldKnown, oldPace, p, "serving account moved")
+	h.serveTarget(w, r, session, conversation, body, p.Node, true, false, p.Self, p.SelfOK, oldName, oldPace)
 }
 
 // serveTarget sends to the chosen account. If that peer fails, an existing
 // session is moved (compressed) and a first placement may be served by the
 // hub's own key without compaction; neither case may forward the raw prefix to
-// a different account.
-func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool) {
+// a different account. self is this hub's status already read for the
+// placement, when the caller has it; from and fromPace are the old account of
+// the move this placement replaces, for the refusal outcome line.
+func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool, self statusEntry, selfOK bool, from string, fromPace float64) {
 	if r.Context().Err() != nil {
 		// The caller is gone; a placement now would only record a move.
 		return
@@ -887,49 +1112,87 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	}
 	if target == "" {
 		h.remember(placement, "")
-		h.serveHere(w, r, session, conversation, body, moved)
+		if !h.serveHere(w, r, session, conversation, body, moved) {
+			// A moved request that prepare refused served no account: report
+			// the outcome instead of leaving only the move line. A first
+			// placement has no move line to complete, and prepare already
+			// logged its own reason for the refusal.
+			if moved {
+				log.Printf("hub: place %s not served %s from=%s old_pace=%s reason=prepare refused",
+					sessionFields(session, conversation), h.SelfID(), from, paceValue(fromPace))
+			}
+		}
 		return
 	}
 	h.mu.Lock()
 	l := h.links[target]
 	h.mu.Unlock()
 	hubPeer := l != nil && l.kind == config.KindHub
-	handled, sent := h.servePeer(w, r, session, conversation, body, target, moved, hubPeer)
+	handled, sent, reason := h.servePeer(w, r, session, conversation, body, target, moved, hubPeer)
 	if handled {
 		if sent {
 			// The peer wrote a response, so it is the account that served.
 			h.remember(placement, target)
 		} else {
 			// prepare refused (503); nothing was sent and no account saw the
-			// body. Do not record the peer as the serving account.
+			// body. Do not record the peer as the serving account. target_pace
+			// is the chosen account's own pace: it is not an old side, which
+			// the move line before this one already named.
+			log.Printf("hub: place %s not served %s target_pace=%s reason=%s",
+				sessionFields(session, conversation), target, paceValue(h.cachedPace(target)), reason)
 			h.markMoved(session, conversation)
 			h.remember(placement, "")
 		}
 		return
 	}
-	// The peer was in the pool a moment ago but is unreachable now. Drop its
+	// The peer was in the pool a moment ago but did not serve. Drop its
 	// cached status so a later placement does not pick it again.
+	discardedPace := h.cachedPace(target)
 	h.mu.Lock()
 	delete(h.cached, target)
 	h.mu.Unlock()
 
 	h.remember(placement, "")
+	var served bool
 	if first && !sent && !moved {
 		// No account has seen this conversation yet: the hub's own key is a
 		// safe first placement and needs no summary.
-		h.serveHere(w, r, session, conversation, body, false)
+		served = h.serveHere(w, r, session, conversation, body, false)
+	} else {
+		// The session already has a serving account, or the peer may have
+		// received the prefix before failing (a transport error or a 429).
+		// Serving here is a move either way: prepare must summarize it or
+		// refuse with 503.
+		h.markMoved(session, conversation)
+		served = h.serveHere(w, r, session, conversation, body, true)
+	}
+	// Log the fallback at its outcome: a 503 is not a completed transition.
+	if !served {
+		log.Printf("hub: place %s not served %s from=%s old_pace=%s reason=fallback refused",
+			sessionFields(session, conversation), h.SelfID(), target, paceValue(discardedPace))
 		return
 	}
-	// The session already has a serving account, or the peer may have received
-	// the prefix before failing (a transport error or a 429). Serving here is a
-	// move either way: prepare must summarize it or refuse with 503.
-	h.markMoved(session, conversation)
-	h.serveHere(w, r, session, conversation, body, true)
-}
-func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool) {
-	next, ok := h.prepare(w, r, conversation, body, moved)
-	if !ok {
+	if !selfOK {
+		self, selfOK = h.entryOf(r.Context(), "")
+	}
+	if selfOK {
+		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=%s month=%.0f%% reset=%s headroom=%.2f reason=%s",
+			sessionFields(session, conversation), target, h.SelfID(), paceValue(discardedPace),
+			paceValue(health.Pace(self.s, h.targetPct, time.Now())), self.s.MonthlyPct*100,
+			self.s.ResetAt.Format("2006-01-02"), self.s.Headroom, reason)
 		return
+	}
+	log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=unknown reason=%s",
+		sessionFields(session, conversation), target, h.SelfID(), paceValue(discardedPace), reason)
+}
+
+// serveHere prepares the body and serves it with this hub's own key. It
+// reports false when prepare refused, so a caller does not log a fallback that
+// never happened.
+func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool) bool {
+	next, ok := h.prepare(w, r, session, conversation, body, moved)
+	if !ok {
+		return false
 	}
 	clone := r.Clone(tunnel.WithRelayed(r.Context()))
 	clone.Body = io.NopCloser(bytes.NewReader(next))
@@ -937,6 +1200,7 @@ func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, convers
 	clone.Header.Del(edge.HeaderMoved)
 	clone.Header.Del(edge.LegacyHeaderMoved)
 	h.edge.ServeHTTP(w, clone)
+	return true
 }
 
 // serveDirect serves a request that arrived over a hub peer link with this
@@ -969,27 +1233,28 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 // summarized so the peer never receives the original prefix; a first placement
 // is not. handled reports that a response was written; sent reports that the
 // request may have reached the peer (so its account may have seen the prefix).
-func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool) (handled, sent bool) {
+// reason says why the peer did not serve, for a caller's fallback line.
+func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool) (handled, sent bool, reason string) {
 	if r.Context().Err() != nil {
 		// The caller is gone before this peer was tried. Keep the account the
 		// session already had instead of recording a failure it did not see.
-		return true, true
+		return true, true, ""
 	}
 	h.mu.Lock()
 	l := h.links[id]
 	h.mu.Unlock()
 	if l == nil {
-		return false, false
+		return false, false, "peer link gone"
 	}
 	h.edge.ApplyClientIdentity(r.Header)
 
-	next, ok := h.prepare(w, r, conversation, body, moved)
+	next, ok := h.prepare(w, r, session, conversation, body, moved)
 	if !ok {
-		return true, false
+		return true, false, "peer refused preparation"
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://"+id+r.URL.RequestURI(), bytes.NewReader(next))
 	if err != nil {
-		return false, false
+		return false, false, "peer unreachable"
 	}
 	copyHeader(req.Header, r.Header)
 	req.Header.Del(edge.HeaderMoved)
@@ -1011,11 +1276,11 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 			// The caller canceled while this peer had the request. That is not
 			// proof the peer failed: keep its cached status and the session's
 			// affinity, and let the next turn continue there.
-			log.Printf("hub: %s %q attempt abandoned by caller: %v", l.kind, id, err)
-			return true, true
+			log.Printf("hub: %s %s %q attempt abandoned by caller: %v", sessionFields(session, conversation), l.kind, id, err)
+			return true, true, ""
 		}
-		log.Printf("hub: %s %q unreachable: %v", l.kind, id, err)
-		return false, true
+		log.Printf("hub: %s %s %q unreachable: %v", sessionFields(session, conversation), l.kind, id, err)
+		return false, true, "peer unreachable"
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
@@ -1025,17 +1290,17 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 			// body so a body over 8 KiB is not truncated.
 			orig := resp.Body
 			resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
-			log.Printf("hub: %s %q hit a burst limit; passing it through", l.kind, id)
+			log.Printf("hub: %s %s %q hit a burst limit; passing it through", sessionFields(session, conversation), l.kind, id)
 			writeResponse(w, resp)
-			return true, true
+			return true, true, ""
 		}
 		_ = resp.Body.Close()
-		log.Printf("hub: %s %q is rate limited", l.kind, id)
-		return false, true
+		log.Printf("hub: %s %s %q is rate limited", sessionFields(session, conversation), l.kind, id)
+		return false, true, "peer rate limited"
 	}
-	log.Printf("hub: relayed to %s %q -> %d", l.kind, id, resp.StatusCode)
+	log.Printf("hub: %s relayed to %s %q -> %d", sessionFields(session, conversation), l.kind, id, resp.StatusCode)
 	writeResponse(w, resp)
-	return true, true
+	return true, true, ""
 }
 
 // acceptEpoch records a node's owner-change counter. Within one boot a lower

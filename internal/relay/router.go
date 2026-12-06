@@ -529,12 +529,26 @@ func (r *NodeRouter) statusOf(ctx context.Context, id string) (health.Status, bo
 	return s, true
 }
 
-// maybeMoveLocal moves an existing local session to a hub when the hub's key
-// has enough more deadline pressure, the same cold-point rule as before.
-func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key, conversation string) (string, bool) {
+// cachedPace returns a node's last known pace, or -1 when no status is cached.
+// It never fetches status just to log.
+func (r *NodeRouter) cachedPace(id string) float64 {
+	s, ok := r.Cache.Get(id, time.Now())
+	if !ok {
+		return -1
+	}
+	return health.Pace(s, r.TargetPct, time.Now())
+}
+
+// maybeMoveLocal moves a local session to a hub at a cold point. It also
+// returns both sides' paces (-1 when unknown) and why the session moves.
+func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key, conversation string) (string, bool, float64, float64, string) {
 	ls, ok := r.statusOf(ctx, r.Local)
 	if !ok || !health.Usable(ls, 0.02) {
 		// Unusable local key: any hub will do.
+		oldPace, reason := -1.0, "local status unavailable"
+		if ok {
+			oldPace, reason = health.Pace(ls, r.TargetPct, time.Now()), "local key unusable"
+		}
 		if l := r.pickOther(""); l != "" {
 			r.update(key, func(rec *sessionRecord) {
 				rec.HomeHub = rec.OwnerHub
@@ -543,9 +557,9 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 				rec.Epoch++
 				rec.LastSeen = time.Now()
 			})
-			return l, true
+			return l, true, oldPace, r.cachedPace(l), reason
 		}
-		return "", false
+		return "", false, 0, 0, ""
 	}
 	var bestID string
 	bestPace := -1.0
@@ -561,11 +575,11 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 		}
 	}
 	if bestID == "" {
-		return "", false
+		return "", false, 0, 0, ""
 	}
 	lp := health.Pace(ls, r.TargetPct, now)
 	if !health.ShouldMove(lp, bestPace, false, true, r.Policy, r.Rnd()) {
-		return "", false
+		return "", false, 0, 0, ""
 	}
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = rec.OwnerHub
@@ -574,7 +588,7 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, rec *sessionRecord, key
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
-	return bestID, true
+	return bestID, true, lp, bestPace, "highest usable hub pace"
 }
 
 // pickOther picks a reachable, non-draining hub other than except.
@@ -626,7 +640,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 			r.mu.Lock()
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
-			log.Printf("router: session %s starts locally (no hub reachable)", short(key))
+			log.Printf("router: %s starts locally (no hub reachable)", sessionFields(key, conversation))
 			return "", false, false
 		}
 		r.store(key, &sessionRecord{
@@ -639,7 +653,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 		r.mu.Lock()
 		r.noteTokensLocked(conversation, tokens)
 		r.mu.Unlock()
-		log.Printf("router: session %s starts on owner hub %q", short(key), owner)
+		log.Printf("router: %s starts on owner hub %q", sessionFields(key, conversation), owner)
 		return owner, false, false
 	}
 
@@ -647,11 +661,12 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 	// anyway, so this is the cheapest moment to move. The comparison is per
 	// conversation: a subagent's short prompt is not a collapse of its parent.
 	if last > 0 && tokens*2 < last && (rec.OwnerHub == "" || rec.OwnerHub == r.Local) {
-		if owner, moved := r.maybeMoveLocal(ctx, &rec, key, conversation); moved {
+		if owner, moved, oldPace, newPace, reason := r.maybeMoveLocal(ctx, &rec, key, conversation); moved {
 			r.mu.Lock()
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
-			log.Printf("router: session %s compacted, moves to hub %q", short(key), owner)
+			log.Printf("router: %s compacted, moves to hub %q (%q -> %q old_pace=%s new_pace=%s reason=%s)",
+				sessionFields(key, conversation), owner, r.Local, owner, paceValue(oldPace), paceValue(newPace), reason)
 			return owner, true, false
 		}
 	}
@@ -699,7 +714,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 			r.mu.Lock()
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
-			log.Printf("router: session %s blocked; previous serving account/sent request cannot be continued locally (serving=%q)", short(key), serving)
+			log.Printf("router: %s blocked; previous serving account/sent request cannot be continued locally (serving=%q)", sessionFields(key, conversation), serving)
 			return "", false, true
 		}
 		r.update(key, func(rec *sessionRecord) {
@@ -711,7 +726,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 		r.mu.Lock()
 		r.noteTokensLocked(conversation, tokens)
 		r.mu.Unlock()
-		log.Printf("router: session %s fell back local; owner %q unreachable", short(key), old)
+		log.Printf("router: %s fell back local; owner %q unreachable", sessionFields(key, conversation), old)
 		return "", false, false
 	}
 	var epoch uint64
@@ -735,7 +750,8 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 	r.mu.Lock()
 	r.noteTokensLocked(conversation, tokens)
 	r.mu.Unlock()
-	log.Printf("router: session %s failed over %q -> %q (epoch %d)", short(key), old, next, epoch)
+	log.Printf("router: %s failed over %q -> %q (epoch %d old_pace=%s new_pace=%s reason=owner hub unreachable)",
+		sessionFields(key, conversation), old, next, epoch, paceValue(r.cachedPace(old)), paceValue(r.cachedPace(next)))
 	return next, currentMoved, false
 }
 
@@ -772,6 +788,13 @@ func (r *NodeRouter) Failover(ctx context.Context, session, conversation string,
 	if next == "" {
 		return ""
 	}
+	old := rec.OwnerHub
+	oldName, oldPace := old, r.cachedPace(old)
+	if old == "" {
+		// A locally served session has no owner hub; name the local account
+		// and show its last known pace rather than an empty old side.
+		oldName, oldPace = r.Local, r.cachedPace(r.Local)
+	}
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = next
@@ -779,7 +802,8 @@ func (r *NodeRouter) Failover(ctx context.Context, session, conversation string,
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
-	log.Printf("router: session %s failed over to hub %q", short(key), next)
+	log.Printf("router: %s failed over to hub %q (old=%q old_pace=%s new_pace=%s reason=plan spent)",
+		sessionFields(key, conversation), next, oldName, paceValue(oldPace), paceValue(r.cachedPace(next)))
 	return next
 }
 
@@ -798,7 +822,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		// A canceled caller is gone. Retrying on its context cannot succeed,
 		// and failing over would move a session whose hub never failed.
 		if err := req.Context().Err(); err != nil {
-			log.Printf("router: session %s caller context done; not attempting hub: %v", short(key), err)
+			log.Printf("router: %s caller context done; not attempting hub: %v", sessionFields(key, conversation), err)
 			return true
 		}
 		if peer == "" {
@@ -889,10 +913,10 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				// and the link health, and do not retry on the dead context.
 				// A real hub failure at the same moment is left to the next
 				// request and the link poll, rather than guessed from this one.
-				log.Printf("router: session %s caller context done; not failing over: %v", short(key), err)
+				log.Printf("router: %s caller context done; not failing over: %v", sessionFields(key, conversation), err)
 				return true
 			}
-			log.Printf("router: hub %q unreachable: %v", peer, err)
+			log.Printf("router: %s hub %q unreachable: %v", sessionFields(key, conversation), peer, err)
 			r.SetLinkHealthy(peer, false)
 			// A written request may have reached the hub and lost its
 			// response, so that retry is a move. A dial failure wrote nothing
@@ -901,7 +925,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			if wroteRequest {
 				next = r.failoverToMoved(key, peer, conversation)
 			} else {
-				next = r.failoverTo(key, peer, conversation)
+				next = r.failoverTo(key, peer, conversation, "hub unreachable")
 			}
 			if next == "" {
 				http.Error(w, "hub unreachable", http.StatusBadGateway)
@@ -931,13 +955,11 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				rec.LastSeen = time.Now()
 			})
 		}
+		hop := place(r.Local, peer)
 		if servedBy != "" && servedBy != peer {
-			log.Printf("router: %s -> %s -> %s answered %d", r.Local, peer, servedBy, resp.StatusCode)
-		} else if servedBy != "" {
-			log.Printf("router: %s answered %d", servedBy, resp.StatusCode)
-		} else {
-			log.Printf("router: %s answered %d", peer, resp.StatusCode)
+			hop = place(hop, servedBy)
 		}
+		log.Printf("router: %s %s answered %d", sessionFields(key, conversation), hop, resp.StatusCode)
 
 		// The moved conversation cannot be summarized. Trying the other hub
 		// would only repeat the same refusal there, so this is terminal for the
@@ -976,7 +998,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				// earlier written attempt may still have reached an account.
 				// failoverTo is Served/Sent aware: a fresh conversation is a
 				// first placement, a previously sent one is a move.
-				next = r.failoverTo(key, peer, conversation)
+				next = r.failoverTo(key, peer, conversation, "hub refused before routing")
 			} else {
 				next = r.failoverToMoved(key, peer, conversation)
 			}
@@ -1006,7 +1028,8 @@ func (r *NodeRouter) currentOwner(key string) string {
 }
 
 // failoverTo moves a record to a reachable hub other than from and returns it.
-func (r *NodeRouter) failoverTo(key, from, conversation string) string {
+// reason says why the old hub is being left; it is logged, never routed on.
+func (r *NodeRouter) failoverTo(key, from, conversation, reason string) string {
 	next := r.pickOther(from)
 	if next == "" {
 		return ""
@@ -1027,7 +1050,8 @@ func (r *NodeRouter) failoverTo(key, from, conversation string) string {
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
-	log.Printf("router: session %s owner %q -> %q", short(key), from, next)
+	log.Printf("router: %s owner %q -> %q (old_pace=%s new_pace=%s reason=%s)",
+		sessionFields(key, conversation), from, next, paceValue(r.cachedPace(from)), paceValue(r.cachedPace(next)), reason)
 	return next
 }
 
@@ -1047,7 +1071,8 @@ func (r *NodeRouter) failoverToMoved(key, from, conversation string) string {
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
-	log.Printf("router: session %s moves %q -> %q", short(key), from, next)
+	log.Printf("router: %s moves %q -> %q (old_pace=%s new_pace=%s reason=request may have reached the hub)",
+		sessionFields(key, conversation), from, next, paceValue(r.cachedPace(from)), paceValue(r.cachedPace(next)))
 	return next
 }
 
@@ -1068,9 +1093,24 @@ func place(gateway, node string) string {
 	return gateway + " -> " + node
 }
 
-func short(s string) string {
-	if len(s) <= 8 {
-		return s
+// sessionFields renders the session identity for a log line. session is the
+// full affinity key, never truncated; conversation is printed only when it is
+// known and differs from the affinity, so a line can be grouped by session.
+func sessionFields(session, conversation string) string {
+	if session == "" {
+		session = conversation
 	}
-	return s[:8]
+	if conversation == "" || conversation == session {
+		return "session=" + session
+	}
+	return "session=" + session + " conversation=" + conversation
+}
+
+// paceValue formats a pace for a log line. A negative value means the status
+// was not available without fetching it.
+func paceValue(p float64) string {
+	if p < 0 {
+		return "unknown"
+	}
+	return fmt.Sprintf("%.4f", p)
 }
