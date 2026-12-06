@@ -751,6 +751,65 @@ func TestHubSingleSelectionSkipsSource(t *testing.T) {
 	}
 }
 
+// A known session whose affinity node is the request source must not be
+// "kept": route drops a target equal to the source, so selection skips it in
+// one pass and the selected line names the node that is actually used.
+func TestHubKeepFallsThroughWhenSourceIsTheCurrentNode(t *testing.T) {
+	buf := captureLog(t)
+	now := time.Now()
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		targetPct: 0.90,
+		status:    hubStatus(0.99, 0.01), // this hub is unusable
+		affinity:  map[string]string{"ses_kept_src_0011223344": "laptop"},
+		cached: map[string]statusEntry{
+			"laptop": {s: health.Status{MonthlyPct: 0.05, ResetAt: now.Add(30 * 24 * time.Hour), Headroom: 0.90}, at: now},
+			"node-c": {s: health.Status{MonthlyPct: 0.60, ResetAt: now.Add(24 * time.Hour), Headroom: 0.50}, at: now},
+		},
+		priority: []string{"laptop", "node-c"},
+	}
+
+	got, ok := h.targetFor(context.Background(), "ses_kept_src_0011223344", "conv", "laptop")
+	if !ok || got != "node-c" {
+		t.Fatalf("targetFor = %q, %v; want node-c", got, ok)
+	}
+	log := buf.String()
+	if strings.Contains(log, "place kept") {
+		t.Fatalf("log = %q; kept a node route would discard", log)
+	}
+	for _, want := range []string{"place selected node-c", "skipped source laptop"} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("log = %q; missing %q", log, want)
+		}
+	}
+}
+
+// When the source is the only usable account, skipping it leaves no target,
+// the same placement the old two-pass route produced (pool full).
+func TestHubKeepSourceOnlyLeavesNoTarget(t *testing.T) {
+	buf := captureLog(t)
+	now := time.Now()
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		targetPct: 0.90,
+		status:    hubStatus(0.99, 0.01),
+		affinity:  map[string]string{"ses_only_src_0011223344": "laptop"},
+		cached: map[string]statusEntry{
+			"laptop": {s: health.Status{MonthlyPct: 0.05, ResetAt: now.Add(30 * 24 * time.Hour), Headroom: 0.90}, at: now},
+		},
+		priority: []string{"laptop"},
+	}
+
+	if got, ok := h.targetFor(context.Background(), "ses_only_src_0011223344", "conv", "laptop"); ok || got != "" {
+		t.Fatalf("targetFor = %q, %v; want no target", got, ok)
+	}
+	if strings.Contains(buf.String(), "place kept") {
+		t.Fatalf("log = %q; kept a source that cannot be served", buf.String())
+	}
+}
+
 // A skipped source with no cached status is labelled unavailable instead of
 // inventing health fields, and no status is fetched to fill them.
 func TestHubSkippedUncachedSourceIsUnavailable(t *testing.T) {
@@ -914,6 +973,38 @@ func TestHubMoveUnknownOldSideVersusHubSelf(t *testing.T) {
 	})
 }
 
+// A move off this hub's own key reuses the status already read for the
+// candidate list: one read per placement, and a numeric old pace.
+func TestHubMoveReadsOwnStatusOnce(t *testing.T) {
+	buf := captureLog(t)
+	now := time.Now()
+	reads := 0
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		targetPct: 0.90,
+		status: func(context.Context) (health.Status, bool) {
+			reads++
+			return health.Status{MonthlyPct: 0.01, ResetAt: now.Add(8 * 24 * time.Hour), Headroom: 0.99}, true
+		},
+		affinity: map[string]string{},
+		cached: map[string]statusEntry{
+			"laptop": {s: health.Status{MonthlyPct: 0.80, ResetAt: now.Add(20 * 24 * time.Hour), Headroom: 0.10}, at: now},
+		},
+		priority: []string{"laptop"},
+	}
+
+	h.placeMoved(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)),
+		"ses_once_0011223344", "conv", []byte(`{}`), "laptop", "", true)
+	if reads != 1 {
+		t.Fatalf("own status reads = %d; want 1 per placement", reads)
+	}
+	log := buf.String()
+	if !strings.Contains(log, "move hub -> hub old_pace=0.111") || strings.Contains(log, "old_pace=unknown") {
+		t.Fatalf("log = %q; want the paced hub-self move", log)
+	}
+}
+
 // A node failover names the old and new hub, both paces and the reason.
 func TestRouterFailoverLogsPacesAndReason(t *testing.T) {
 	buf := captureLog(t)
@@ -1049,21 +1140,63 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		return req
 	}
 
-	t.Run("unreachable", func(t *testing.T) {
+	summaryBody := []byte(`{"model":"m","messages":[` +
+		`{"role":"user","content":"a"},{"role":"user","content":"b"},` +
+		`{"role":"user","content":"c"},{"role":"user","content":"d"},` +
+		`{"role":"user","content":"e"},{"role":"user","content":"f"}]}`)
+
+	// A transport failure on a first placement may have reached the peer, so
+	// serving here needs a summary; with no compactor the turn is refused and
+	// must not be logged as a completed fallback.
+	t.Run("unreachable refused", func(t *testing.T) {
 		buf := captureLog(t)
 		h := newTestHub(roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return nil, fmt.Errorf("peer link closed")
 		}))
-		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", false, true)
+		rec := httptest.NewRecorder()
+		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", false, true, statusEntry{}, false)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d; want 503", rec.Code)
+		}
+		log := buf.String()
+		if !strings.Contains(log, "not served hub reason=fallback refused") {
+			t.Fatalf("log = %q; want a refused fallback", log)
+		}
+		if strings.Contains(log, "fallback peer -> hub") {
+			t.Fatalf("log = %q; a refused fallback claimed a transition", log)
+		}
+	})
+
+	// With a compactor the same failure serves here: the fallback line names
+	// the discarded peer, the serving hub, both paces, the hub's health and the
+	// reason.
+	t.Run("unreachable served", func(t *testing.T) {
+		buf := captureLog(t)
+		var calls int32
+		h := newTestHub(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("peer link closed")
+		}))
+		h.compactor = countingCompactor(t, &calls)
+		rec := httptest.NewRecorder()
+		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d; want 200 (body %s)", rec.Code, rec.Body.String())
+		}
 		log := buf.String()
 		for _, want := range []string{
 			"hub: place session=" + session + " conversation=conv-child fallback peer -> hub",
 			"old_pace=0.1000",
+			"new_pace=0.0500",
+			"month=50%",
+			"headroom=0.50",
 			"reason=peer unreachable",
 		} {
 			if !strings.Contains(log, want) {
 				t.Fatalf("log = %q; missing %q", log, want)
 			}
+		}
+		if strings.Contains(log, "not served hub") {
+			t.Fatalf("log = %q; a served fallback claimed it was refused", log)
 		}
 	})
 
@@ -1072,7 +1205,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		h := newTestHub(roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return statusResponse(10, 0.90), nil
 		}))
-		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", true, false)
+		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false)
 		log := buf.String()
 		for _, want := range []string{
 			"hub: place session=" + session + " conversation=conv-child not served peer",
@@ -1081,6 +1214,33 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 			if !strings.Contains(log, want) {
 				t.Fatalf("log = %q; missing %q", log, want)
 			}
+		}
+	})
+
+	// A peer that answered a plan-spent 429 was reached: the fallback must not
+	// claim it was unreachable.
+	t.Run("rate limited", func(t *testing.T) {
+		buf := captureLog(t)
+		var calls int32
+		h := newTestHub(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"plan spent"}}`)),
+			}, nil
+		}))
+		h.compactor = countingCompactor(t, &calls)
+		rec := httptest.NewRecorder()
+		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d; want 200 (body %s)", rec.Code, rec.Body.String())
+		}
+		log := buf.String()
+		if !strings.Contains(log, "fallback peer -> hub") || !strings.Contains(log, "reason=peer rate limited") {
+			t.Fatalf("log = %q; want a rate-limited fallback", log)
+		}
+		if strings.Contains(log, "reason=peer unreachable") {
+			t.Fatalf("log = %q; a reachable peer was logged unreachable", log)
 		}
 	})
 }

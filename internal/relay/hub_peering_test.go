@@ -880,6 +880,96 @@ func TestKnownAffinityReplacementSummarizes(t *testing.T) {
 	}
 }
 
+// A hintless turn whose affinity is the request source is placed on another
+// account in one pass: route rejects a target equal to the source, so no
+// "kept" line names the source.
+func TestRouteDoesNotKeepTheSourceNode(t *testing.T) {
+	buf := captureLog(t)
+	b := newHubRig(t, "hub-b", 0.99, 0.01, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, nil)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+
+	nodeCUp := newUpstream(http.StatusOK)
+	defer nodeCUp.srv.Close()
+	nodeCEdge := newEdge(t, "node-c", nodeCUp.srv.URL)
+	nodeCMux := http.NewServeMux()
+	nodeCMux.Handle("/status", identityStatusHandler("node-c", config.KindNode, "node-c", 0.01, 0.99, nil))
+	nodeCMux.Handle("/", nodeCEdge)
+	nodeC := startHubSession(t, b.hub, "node-c", "ncb", nodeCMux)
+	defer nodeC.Close()
+
+	const session = "ses_keep_src_0011223344"
+	b.hub.mu.Lock()
+	b.hub.affinity[session] = "laptop"
+	b.hub.mu.Unlock()
+
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions",
+		strings.NewReader(`{"model":"m","messages":[]}`))
+	req.Header.Set("X-Opencode-Session", session)
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	req.Header.Set(edge.HeaderNewConversation, "1")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want 200 (body %s)", resp.StatusCode, readAll(resp))
+	}
+	if got := <-nodeCUp.auth; got != "Bearer node-c-key" {
+		t.Fatalf("node-c upstream saw %q", got)
+	}
+	log := buf.String()
+	if strings.Contains(log, "place kept") {
+		t.Fatalf("log = %q; kept the source that route discards", log)
+	}
+	if !strings.Contains(log, "place selected node-c") {
+		t.Fatalf("log = %q; want the selected target", log)
+	}
+	b.hub.mu.Lock()
+	got := b.hub.affinity[session]
+	b.hub.mu.Unlock()
+	if got != "node-c" {
+		t.Fatalf("affinity = %q; want node-c", got)
+	}
+}
+
+// After a hub restart the node still sends Home: this hub. That is evidence of
+// a known hub-self old side, so the move logs the local pace, not unknown.
+func TestRouteLogsKnownHubSelfOldSide(t *testing.T) {
+	buf := captureLog(t)
+	b := newHubRig(t, "hub-b", 0.20, 0.80, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+	}, nil)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+
+	const session = "ses_home_self_0011223344"
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions",
+		strings.NewReader(`{"model":"m","messages":[]}`))
+	req.Header.Set("X-Opencode-Session", session)
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-b")
+	req.Header.Set(edge.HeaderMoved, "1")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	log := buf.String()
+	if !strings.Contains(log, "move hub-b -> hub-b old_pace=0.0875") {
+		t.Fatalf("log = %q; want a known hub-self old side with its own pace", log)
+	}
+	if strings.Contains(log, "move unknown ->") || strings.Contains(log, "old status unavailable") {
+		t.Fatalf("log = %q; a Home header naming this hub is not unknown", log)
+	}
+}
+
 // Finding A-C6 / B-C1: a first placement whose peer answered 429 may have seen
 // the body, so the hub must summarize instead of serving the raw prefix.
 func TestFirstPlacementPeer429Summarizes(t *testing.T) {
