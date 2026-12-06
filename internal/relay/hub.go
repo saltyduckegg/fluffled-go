@@ -517,15 +517,17 @@ func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldP
 // new one on the node with the highest pace. skip is the request's source, which
 // must not be selected; passing it here keeps selection and its log single-pass.
 func (h *Hub) targetFor(ctx context.Context, session, conversation, skip string) (string, bool) {
-	p, ok := h.targetPlacementFor(ctx, session, conversation, skip)
+	p, ok := h.targetPlacementFor(ctx, placementKey(session, conversation, false), session, conversation, skip)
 	return p.Node, ok
 }
 
 // targetPlacementFor is targetFor with the placement, so a caller that may fall
-// back can reuse the hub's own status instead of reading it again.
-func (h *Hub) targetPlacementFor(ctx context.Context, session, conversation, skip string) (placement, bool) {
+// back can reuse the hub's own status instead of reading it again. placement is
+// the affinity key (a subagent has its own) and session/conversation are the
+// values to log.
+func (h *Hub) targetPlacementFor(ctx context.Context, affinityKey, session, conversation, skip string) (placement, bool) {
 	h.mu.Lock()
-	cur, known := h.affinity[session]
+	cur, known := h.affinity[affinityKey]
 	h.mu.Unlock()
 	if known && (skip == "" || cur != skip) {
 		// Drain only steers new sessions; an existing session stays put. A
@@ -562,7 +564,7 @@ func (h *Hub) targetPlacementFor(ctx context.Context, session, conversation, ski
 		// A canceled caller must not move the session's affinity.
 		return placement{Skip: skip}, false
 	}
-	h.remember(session, p.Node)
+	h.remember(affinityKey, p.Node)
 	return p, true
 }
 
@@ -600,6 +602,17 @@ func movedKey(session, conversation string) string {
 		return session
 	}
 	return session + "\x00" + conversation
+}
+
+// placementKey names the affinity/epoch record for a conversation. The main
+// conversation keeps the session key; a subagent gets its own record so its
+// owner and epoch do not follow the parent. A legacy request without a
+// conversation id also keeps the session key.
+func placementKey(session, conversation string, subagent bool) string {
+	if subagent && conversation != "" {
+		return movedKey(session, conversation)
+	}
+	return session
 }
 
 // markMoved remembers that this conversation has changed accounts at least
@@ -640,13 +653,21 @@ func (h *Hub) sessionMoved(session, conversation string) bool {
 // switched by hand, keeps its full prefix.
 //
 // A moved request that cannot be summarized is refused with 503: the original
-// prefix must never reach a second account.
+// prefix must never reach a second account. The refusal is terminal for the
+// request; a router must not retry it on another hub, where it would fail the
+// same way and produce a 503 loop.
+func refuseMoved(w http.ResponseWriter, msg string) {
+	w.Header().Set(edge.HeaderNotServed, "1")
+	w.Header().Set(edge.HeaderCompactionUnavailable, "1")
+	http.Error(w, msg, http.StatusServiceUnavailable)
+}
+
 func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool) ([]byte, bool) {
 	fields := sessionFields(session, conversation)
 	if h.compactor == nil {
 		if moved {
 			log.Printf("hub: %s moved request but no compactor configured; refusing", fields)
-			http.Error(w, "compaction unavailable for a moved session", http.StatusServiceUnavailable)
+			refuseMoved(w, "compaction unavailable for a moved session")
 			return nil, false
 		}
 		return body, true
@@ -656,7 +677,7 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session, conversat
 	case errors.Is(err, compact.ErrQuota):
 		if moved {
 			log.Printf("hub: %s compaction skipped, token plan is low; refusing a moved request", fields)
-			http.Error(w, "compaction unavailable for a moved session", http.StatusServiceUnavailable)
+			refuseMoved(w, "compaction unavailable for a moved session")
 			return nil, false
 		}
 		return body, true
@@ -666,7 +687,7 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session, conversat
 	case err != nil:
 		if moved {
 			log.Printf("hub: %s compaction failed: %v; refusing a moved request", fields, err)
-			http.Error(w, "compaction failed for a moved session", http.StatusServiceUnavailable)
+			refuseMoved(w, "compaction failed for a moved session")
 			return nil, false
 		}
 		log.Printf("hub: %s compaction failed: %v; forwarding the original", fields, err)
@@ -677,7 +698,7 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session, conversat
 			// is inside KeepRecent, or no cut was safe. Forwarding it would
 			// hand the original prefix to a second account.
 			log.Printf("hub: %s moved request could not be summarized; refusing", fields)
-			http.Error(w, "compaction unavailable for a moved session", http.StatusServiceUnavailable)
+			refuseMoved(w, "compaction unavailable for a moved session")
 			return nil, false
 		}
 		return next, true
@@ -873,6 +894,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	r.Header.Del("Authorization")
 	r.Header.Del(legacyRelay)
 	conversation := edge.Conversation(r.Header, h.edge.SessionHeader())
+	subagent := edge.Subagent(r.Header)
 
 	// A request may arrive from an older node that still forwards the
 	// originating client's identity. Replace it before this hub routes to a
@@ -882,6 +904,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	if session == "" {
 		session = conversation
 	}
+	placement := placementKey(session, conversation, subagent)
 	source := h.sourceOf(sess)
 
 	// The node names the hub it believes owns this session. A request for
@@ -899,7 +922,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	r.Header.Del(edge.HeaderHop)
 	newConversation := r.Header.Get(edge.HeaderNewConversation) == "1"
 	r.Header.Del(edge.HeaderNewConversation)
-	epochOK, malformed, bootChanged := h.acceptEpoch(session, r.Header.Get(edge.HeaderEpoch))
+	epochOK, malformed, bootChanged := h.acceptEpoch(placement, r.Header.Get(edge.HeaderEpoch))
 	if malformed {
 		http.Error(w, "malformed epoch", http.StatusBadRequest)
 		return
@@ -928,12 +951,13 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// conversation under the same affinity is still a first placement.
 	moved := explicitMoved || h.sessionMoved(session, conversation)
 
-	// A draining hub still serves existing sessions and hub egress, but a new
-	// session is told to try the other hub.
+	// A draining hub still serves existing conversations and hub egress, but a
+	// new conversation is told to try the other hub. A new subagent under a
+	// known parent is still new, so it does not inherit the parent's placement.
 	h.mu.Lock()
-	_, knownSession := h.affinity[session]
+	_, knownPlacement := h.affinity[placement]
 	h.mu.Unlock()
-	if h.Draining() && !knownSession && hint == "" && !moved {
+	if h.Draining() && !knownPlacement && hint == "" && !moved {
 		w.Header().Set("Retry-After", "30")
 		w.Header().Set(edge.HeaderNotServed, "1")
 		http.Error(w, "hub is draining", http.StatusServiceUnavailable)
@@ -943,7 +967,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	if hint != "" {
 		oldPace := -1.0
 		if hint == h.SelfID() {
-			h.remember(session, "")
+			h.remember(placement, "")
 			h.serveHere(w, r, session, conversation, body, moved)
 			return
 		}
@@ -951,10 +975,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			handled, sent, _ := h.servePeer(w, r, session, conversation, body, hint, moved, e.role == config.KindHub)
 			if handled {
 				if sent {
-					h.remember(session, hint)
+					h.remember(placement, hint)
 				} else {
 					h.markMoved(session, conversation)
-					h.remember(session, "")
+					h.remember(placement, "")
 				}
 				return
 			}
@@ -974,14 +998,14 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			return
 		}
 		h.markMoved(session, conversation)
-		h.forget(session)
+		h.forget(placement)
 		h.placeMoved(w, r, session, conversation, body, source, hint, true, oldPace)
 		return
 	}
 
 	if moved || (home != "" && home != h.SelfID()) {
 		h.mu.Lock()
-		prev, prevKnown := h.affinity[session]
+		prev, prevKnown := h.affinity[placement]
 		h.mu.Unlock()
 		// Home names the previous owner hub, not necessarily the serving
 		// account. When it names this hub, the affinity account is still the
@@ -1002,19 +1026,19 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		default:
 			oldKnown = false
 		}
-		h.forget(session)
+		h.forget(placement)
 		h.placeMoved(w, r, session, conversation, body, source, old, oldKnown, -1)
 		return
 	}
 
 	h.mu.Lock()
-	prev, known := h.affinity[session]
+	prev, known := h.affinity[placement]
 	h.mu.Unlock()
 	if known && bootChanged {
 		moved = true
 	}
 	if known {
-		p, ok := h.targetPlacementFor(r.Context(), session, conversation, source)
+		p, ok := h.targetPlacementFor(r.Context(), placement, session, conversation, source)
 		if !ok || p.Node == source {
 			if !ok {
 				poolFull(w)
@@ -1025,9 +1049,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				poolFull(w)
 				return
 			}
-			h.remember(session, p.Node)
+			h.remember(placement, p.Node)
 		}
-		// The hub already placed this session, but the node sent no serving
+		// The hub already placed this conversation, but the node sent no serving
 		// hint. Re-placing it on a different account is a move: summarize (or
 		// refuse) before another account sees the raw prefix.
 		// A new conversation under a known affinity is still a first placement:
@@ -1082,11 +1106,12 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 		// The caller is gone; a placement now would only record a move.
 		return
 	}
+	placement := placementKey(session, conversation, edge.Subagent(r.Header))
 	if moved {
 		h.markMoved(session, conversation)
 	}
 	if target == "" {
-		h.remember(session, "")
+		h.remember(placement, "")
 		if !h.serveHere(w, r, session, conversation, body, moved) {
 			// A moved request that prepare refused served no account: report
 			// the outcome instead of leaving only the move line. A first
@@ -1107,7 +1132,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	if handled {
 		if sent {
 			// The peer wrote a response, so it is the account that served.
-			h.remember(session, target)
+			h.remember(placement, target)
 		} else {
 			// prepare refused (503); nothing was sent and no account saw the
 			// body. Do not record the peer as the serving account. target_pace
@@ -1116,7 +1141,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 			log.Printf("hub: place %s not served %s target_pace=%s reason=%s",
 				sessionFields(session, conversation), target, paceValue(h.cachedPace(target)), reason)
 			h.markMoved(session, conversation)
-			h.remember(session, "")
+			h.remember(placement, "")
 		}
 		return
 	}
@@ -1127,7 +1152,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	delete(h.cached, target)
 	h.mu.Unlock()
 
-	h.remember(session, "")
+	h.remember(placement, "")
 	var served bool
 	if first && !sent && !moved {
 		// No account has seen this conversation yet: the hub's own key is a

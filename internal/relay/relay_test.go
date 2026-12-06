@@ -276,8 +276,10 @@ func TestForwardedRequestNeverMovesAgain(t *testing.T) {
 
 type fakeFwd struct{ moved *bool }
 
-func (f fakeFwd) Target(string, string, int) (string, bool, bool) { return "hub", false, false }
-func (f fakeFwd) Failover(context.Context, string, string) string {
+func (f fakeFwd) Target(string, string, int, bool) (string, bool, bool) {
+	return "hub", false, false
+}
+func (f fakeFwd) Failover(context.Context, string, string, bool) string {
 	*f.moved = true
 	return "hub"
 }
@@ -395,14 +397,14 @@ func TestSubagentDoesNotResetTheParentContext(t *testing.T) {
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["aff"] = &sessionRecord{OwnerHub: "node", ServingKey: "node", Boot: r.boot, Epoch: 1}
 
-	if _, moved, _ := r.Target("aff", "parent", 4000); moved {
+	if _, moved, _ := r.Target("aff", "parent", 4000, false); moved {
 		t.Fatal("a new conversation moved")
 	}
-	if _, moved, _ := r.Target("aff", "child", 150); moved {
+	if _, moved, _ := r.Target("aff", "child", 150, false); moved {
 		t.Fatal("a subagent looked like a parent compaction")
 	}
 	// A real collapse of the parent must still move the session.
-	if _, moved, _ := r.Target("aff", "parent", 200); !moved {
+	if _, moved, _ := r.Target("aff", "parent", 200, false); !moved {
 		t.Fatal("a real compaction did not move")
 	}
 
@@ -576,7 +578,7 @@ func TestSessionLogsFullAffinityAndConditionalConversation(t *testing.T) {
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 
-	if owner, _, _ := r.Target(affinity, affinity, 100); owner != "hub-a" {
+	if owner, _, _ := r.Target(affinity, affinity, 100, false); owner != "hub-a" {
 		t.Fatalf("owner = %q; want hub-a", owner)
 	}
 	first := buf.String()
@@ -596,7 +598,7 @@ func TestSessionLogsFullAffinityAndConditionalConversation(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.50, 0.50), true })
 	r2.SessionHeader = "X-Opencode-Session"
 	r2.Rnd = func() float64 { return 0 }
-	if owner, _, _ := r2.Target(affinity, conversation, 100); owner != "hub-a" {
+	if owner, _, _ := r2.Target(affinity, conversation, 100, false); owner != "hub-a" {
 		t.Fatalf("owner = %q; want hub-a", owner)
 	}
 	second := buf.String()[len(first):]
@@ -902,7 +904,7 @@ func TestCompactionMoveLogsTheTargetPace(t *testing.T) {
 	r.lastTokens[key] = 1000
 	r.mu.Unlock()
 
-	owner, moved, blocked := r.Target(key, key, 100)
+	owner, moved, blocked := r.Target(key, key, 100, false)
 	if owner != "hub-a" || !moved || blocked {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-a, moved", owner, moved, blocked)
 	}
@@ -1026,7 +1028,7 @@ func TestRouterFailoverLogsPacesAndReason(t *testing.T) {
 	}
 	r.SetLinkHealthy("hub-a", false)
 
-	owner, moved, blocked := r.Target("ses_fail_0011223344", "conv-child", 100)
+	owner, moved, blocked := r.Target("ses_fail_0011223344", "conv-child", 100, false)
 	if owner != "hub-b" || moved || blocked {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-b", owner, moved, blocked)
 	}
@@ -1061,7 +1063,7 @@ func TestFailoverPlanSpentLogsOldLocal(t *testing.T) {
 		OwnerHub: "", ServingKey: r.Local, Served: map[string]string{"conv-child": r.Local},
 		Boot: r.boot, Epoch: 1,
 	}
-	if got := r.Failover(context.Background(), "ses_plan_0011223344", "conv-child"); got != "hub-a" {
+	if got := r.Failover(context.Background(), "ses_plan_0011223344", "conv-child", false); got != "hub-a" {
 		t.Fatalf("Failover = %q; want hub-a", got)
 	}
 	log := buf.String()

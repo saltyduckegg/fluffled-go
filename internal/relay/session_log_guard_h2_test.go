@@ -23,7 +23,7 @@ func TestTargetPlacementForCanceledKeepIsSilent(t *testing.T) {
 	cancel()
 
 	const session = "ses_cancel_keep_0011223344"
-	p, ok := h.targetPlacementFor(ctx, session, session, "")
+	p, ok := h.targetPlacementFor(ctx, placementKey(session, session, false), session, session, "")
 	if !ok || p.Node != "node-c" {
 		t.Fatalf("targetPlacementFor = %q, %v; want the keep target unchanged", p.Node, ok)
 	}

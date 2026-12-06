@@ -28,14 +28,16 @@ type recordingFwd struct {
 	client       string
 	affinity     string
 	conversation string
+	subagent     bool
 }
 
-func (f *recordingFwd) Target(affinity, conversation string, tokens int) (string, bool, bool) {
+func (f *recordingFwd) Target(affinity, conversation string, tokens int, subagent bool) (string, bool, bool) {
 	f.affinity = affinity
 	f.conversation = conversation
+	f.subagent = subagent
 	return f.peer, f.moved, f.blocked
 }
-func (f *recordingFwd) Failover(context.Context, string, string) string {
+func (f *recordingFwd) Failover(context.Context, string, string, bool) string {
 	f.failover = true
 	return f.failoverTo
 }

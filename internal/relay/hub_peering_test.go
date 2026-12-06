@@ -287,7 +287,7 @@ func TestNewSessionPicksOwnerUniformly(t *testing.T) {
 	}
 	counts := map[string]int{}
 	for i := 0; i < 1000; i++ {
-		owner, _, _ := r.Target(fmt.Sprintf("s%d", i), fmt.Sprintf("s%d", i), 100)
+		owner, _, _ := r.Target(fmt.Sprintf("s%d", i), fmt.Sprintf("s%d", i), 100, false)
 		counts[owner]++
 	}
 	if counts["hub-a"] < 400 || counts["hub-a"] > 600 || counts["hub-b"] < 400 || counts["hub-b"] > 600 {
@@ -310,7 +310,7 @@ func TestNewSessionPicksOwnerUniformly(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for n := 0; n < 10; n++ {
-		owner, _, _ := r2.Target(fmt.Sprintf("n%d", n), fmt.Sprintf("n%d", n), 100)
+		owner, _, _ := r2.Target(fmt.Sprintf("n%d", n), fmt.Sprintf("n%d", n), 100, false)
 		seen[owner] = true
 	}
 	if !seen["hub-a"] || !seen["hub-b"] {
@@ -361,7 +361,7 @@ func TestNodeRouterFailsOverAndNeverReclaims(t *testing.T) {
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	if owner != "hub-a" {
 		t.Fatalf("first owner = %q; want hub-a", owner)
 	}
@@ -370,7 +370,7 @@ func TestNodeRouterFailsOverAndNeverReclaims(t *testing.T) {
 		rec.Served = map[string]string{"s1": "node-c"}
 	})
 	r.SetLinkHealthy("hub-a", false)
-	owner, _, _ = r.Target("s1", "s1", 100)
+	owner, _, _ = r.Target("s1", "s1", 100, false)
 	if owner != "hub-b" {
 		t.Fatalf("failover owner = %q; want hub-b", owner)
 	}
@@ -387,13 +387,13 @@ func TestNodeRouterFailsOverAndNeverReclaims(t *testing.T) {
 
 	// A comes back but does not reclaim the session.
 	r.SetLinkHealthy("hub-a", true)
-	owner, _, _ = r.Target("s1", "s1", 100)
+	owner, _, _ = r.Target("s1", "s1", 100, false)
 	if owner != "hub-b" {
 		t.Fatalf("owner after A recovered = %q; want hub-b", owner)
 	}
 
 	// A new session may pick A again.
-	owner, _, _ = r.Target("s2", "s2", 100)
+	owner, _, _ = r.Target("s2", "s2", 100, false)
 	if owner != "hub-a" {
 		t.Fatalf("new session owner = %q; want hub-a", owner)
 	}
@@ -733,7 +733,7 @@ func TestDrainMovesNewSessions(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	if owner, _, _ := r.Target("fresh", "fresh", 100); owner != "hub-b" {
+	if owner, _, _ := r.Target("fresh", "fresh", 100, false); owner != "hub-b" {
 		t.Fatalf("new owner = %q; want hub-b while hub-a drains", owner)
 	}
 }
@@ -810,7 +810,7 @@ func TestDraining503RetriesAsFirstPlacement(t *testing.T) {
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	if owner != "hub-a" {
 		t.Fatalf("owner = %q; want hub-a", owner)
 	}
@@ -1236,7 +1236,7 @@ func TestBurst429PassesThrough(t *testing.T) {
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", "s1")
 	rec := httptest.NewRecorder()
@@ -1278,7 +1278,7 @@ func TestBurst429ClosesBody(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", "s1")
 	rec := httptest.NewRecorder()
@@ -1383,7 +1383,7 @@ func TestLegacyHubIdFromHelloIsAuthoritative(t *testing.T) {
 	if link.ID != "hub-real" {
 		t.Fatalf("link id = %q; want the id the hub answered with", link.ID)
 	}
-	owner, _, blocked := r.Target("s1", "s1", 100)
+	owner, _, blocked := r.Target("s1", "s1", 100, false)
 	if blocked || owner != "hub-real" {
 		t.Fatalf("owner = %q blocked=%v; want hub-real", owner, blocked)
 	}
@@ -1770,7 +1770,7 @@ func TestRemoteServingSessionBlocksLocalFallback(t *testing.T) {
 		OwnerHub: "hub-a", ServingKey: "node-c",
 		Served: map[string]string{"remote": "node-c"}, Boot: r.boot, Epoch: 1,
 	}
-	id, moved, blocked := r.Target("remote", "remote", 100)
+	id, moved, blocked := r.Target("remote", "remote", 100, false)
 	if id != "" || moved || !blocked {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want a blocked local fallback", id, moved, blocked)
 	}
@@ -1779,7 +1779,7 @@ func TestRemoteServingSessionBlocksLocalFallback(t *testing.T) {
 		OwnerHub: "", ServingKey: "laptop",
 		Served: map[string]string{"local": "laptop"}, Boot: r.boot, Epoch: 1,
 	}
-	id, moved, blocked = r.Target("local", "local", 100)
+	id, moved, blocked = r.Target("local", "local", 100, false)
 	if id != "" || moved || blocked {
 		t.Fatalf("local Target = %q moved=%v blocked=%v; want local serving", id, moved, blocked)
 	}
@@ -1847,7 +1847,7 @@ func TestConcurrentRequestsForOneAffinity(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, _, blocked := r.Target("aff", "conv", 100); blocked {
+			if _, _, blocked := r.Target("aff", "conv", 100, false); blocked {
 				t.Error("a reachable hub produced a blocked target")
 			}
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
@@ -2261,7 +2261,7 @@ func TestNonBurst429RetriesAsMove(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", "s1")
 	rec := httptest.NewRecorder()
@@ -2290,7 +2290,7 @@ func TestTransportErrorRetriesAsMove(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", "s1")
 	rec := httptest.NewRecorder()
@@ -2461,7 +2461,7 @@ func TestOwnerFailoverWithEmptyServingKeyIsMoved(t *testing.T) {
 	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", Sent: map[string]bool{"s1": true}, Boot: r.boot, Epoch: 1}
 	r.SetLinkHealthy("hub-a", false)
 
-	owner, moved, blocked := r.Target("s1", "s1", 100)
+	owner, moved, blocked := r.Target("s1", "s1", 100, false)
 	if blocked || owner != "hub-b" || !moved {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-b moved", owner, moved, blocked)
 	}
@@ -2483,7 +2483,7 @@ func TestNewSessionStillFirstPlacement(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	owner, moved, blocked := r.Target("fresh", "fresh", 100)
+	owner, moved, blocked := r.Target("fresh", "fresh", 100, false)
 	if blocked || owner != "hub-a" || moved {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want a plain first placement", owner, moved, blocked)
 	}
@@ -2602,7 +2602,7 @@ func TestOwnerFailoverMarksOnlyServedConversations(t *testing.T) {
 		Epoch:    1,
 	}
 	r.SetLinkHealthy("hub-a", false)
-	if _, moved, blocked := r.Target("s1", "sub", 100); blocked || moved {
+	if _, moved, blocked := r.Target("s1", "sub", 100, false); blocked || moved {
 		t.Fatalf("new conversation moved=%v blocked=%v; want a first placement", moved, blocked)
 	}
 	rec, _ := r.snapshot("s1")
@@ -2717,7 +2717,7 @@ func TestFinalUnretriedResponseBodyIsIntact(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", "s1")
 	rec := httptest.NewRecorder()
@@ -2842,7 +2842,7 @@ func TestNewConversationIgnoresSiblingServingKey(t *testing.T) {
 		Boot:       r.boot,
 		Epoch:      1,
 	}
-	owner, moved, blocked := r.Target("s1", "conv2", 100)
+	owner, moved, blocked := r.Target("s1", "conv2", 100, false)
 	if blocked || owner != "hub-b" || moved {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want a first placement on hub-b", owner, moved, blocked)
 	}
@@ -2873,7 +2873,7 @@ func TestOwnerFailoverServedByDeadOwnerIsMoved(t *testing.T) {
 		Boot:     r.boot,
 		Epoch:    1,
 	}
-	owner, moved, blocked := r.Target("s1", "conv1", 100)
+	owner, moved, blocked := r.Target("s1", "conv1", 100, false)
 	if blocked || owner != "hub-b" || !moved {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want a move to hub-b", owner, moved, blocked)
 	}
@@ -3112,7 +3112,7 @@ func TestPoolFull429PassesThrough(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", "s1")
 	rec := httptest.NewRecorder()
@@ -3256,7 +3256,7 @@ func TestNotServedMarkerDoesNotSetSent(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", "s1")
 	rec := httptest.NewRecorder()
@@ -3303,7 +3303,7 @@ func TestUnmarkedFirstRefusalsRetryAsMove(t *testing.T) {
 				func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 			r.SessionHeader = "X-Opencode-Session"
 			r.Rnd = func() float64 { return 0 }
-			owner, _, _ := r.Target("s1", "s1", 100)
+			owner, _, _ := r.Target("s1", "s1", 100, false)
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 			req.Header.Set("X-Opencode-Session", "s1")
 			rec := httptest.NewRecorder()
@@ -3452,7 +3452,7 @@ func TestPoolFullMarkerStrippedOnRetry(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
-	owner, _, _ := r.Target("s1", "s1", 100)
+	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", "s1")
 	rec := httptest.NewRecorder()

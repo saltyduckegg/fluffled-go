@@ -67,8 +67,13 @@ reuse it instead of calling the summariser again. A subagent has its own
 conversation id even though it shares its parent's affinity id, so its short
 prompt neither replaces the parent's summary nor looks like a compaction. Move
 state is per conversation: a moved parent stays summarized, while a new subagent
-conversation is a first placement. A legacy client without a conversation id
-falls back to the session id, so its move state is session-level.
+conversation is a first placement. Placement is per conversation too: a subagent
+has its own owner and epoch, can run on a different node or hub from its parent,
+and does not follow the parent when it moves. A served subagent stays on its
+account; if that account is gone and the conversation cannot be summarized, it
+is refused instead of being sent raw to a new account, and the parent can start a
+new subagent. A legacy client without a conversation id falls back to the session
+id, so its move and placement state are session-level.
 
 **Known limitation.** The node's per-conversation serving/move hints, the
 session table and the summary cache are in memory. A node restart, or eviction
@@ -77,9 +82,11 @@ new (`X-Fluffle-New-Conversation: 1`), so it can be first-placed raw on another
 hub or key. On the same hub the boot check that ignores that marker covers only
 the first request after the node restarts. The "raw prefix never reaches a
 second account" guarantee holds while the serving node's and the owner hub's
-state is live, not across a restart or eviction. For strict privacy, do not
-restart or evict mid-session and wait for the follow-up node-side persisted
-seen-affinity work before relying on it across restarts.
+state is live, not across a restart or eviction. A subagent's owner and epoch
+are in memory too: a restarted node may forget which hub served a child, and a
+hub that has no per-conversation affinity for it can treat it as new. For strict
+privacy, do not restart or evict mid-session and wait for the follow-up
+node-side persisted seen-affinity work before relying on it across restarts.
 
 A node rejoins each configured hub on its own after a drop, with a backoff, and
 serves locally with its own key while no hub is reachable.

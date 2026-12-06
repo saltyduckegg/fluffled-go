@@ -38,7 +38,10 @@ type HubLink struct {
 	LastOK    time.Time
 }
 
-// sessionRecord is a node's authoritative owner record for one affinity id.
+// sessionRecord is a node's authoritative owner record for the main
+// conversation of one affinity id, or for one subagent conversation. A
+// subagent is keyed separately so a parent move cannot drag it to another
+// account.
 type sessionRecord struct {
 	OwnerHub    string            // current owner hub id; "" means local
 	ServingKey  string            // node/hub id from the last response's Served-By
@@ -384,17 +387,23 @@ func (r *NodeRouter) pick(n int) int {
 	return i
 }
 
-// sessionKey names the affinity record from the edge's values.
-func (r *NodeRouter) sessionKey(affinity, conversation string) string {
-	if affinity != "" {
-		return affinity
+// sessionKey names the placement record from the edge's values. The main
+// conversation of a session shares its affinity record; a subagent has its own
+// true session id and gets its own record, so the parent's moves and quota
+// failover do not move it.
+func (r *NodeRouter) sessionKey(affinity, conversation string, subagent bool) string {
+	if affinity == "" {
+		return conversation
 	}
-	return conversation
+	if subagent && conversation != "" {
+		return affinity + "\x00" + conversation
+	}
+	return affinity
 }
 
 // requestKey names the affinity record from an HTTP request.
 func (r *NodeRouter) requestKey(req *http.Request) string {
-	return r.sessionKey(req.Header.Get(r.SessionHeader), edge.Conversation(req.Header, r.SessionHeader))
+	return r.sessionKey(req.Header.Get(r.SessionHeader), edge.Conversation(req.Header, r.SessionHeader), edge.Subagent(req.Header))
 }
 
 // store creates or updates a record and keeps the table bounded.
@@ -591,16 +600,17 @@ func (r *NodeRouter) pickOther(except string) string {
 	return ids[r.pick(len(ids))]
 }
 
-// Target is where a session should go now; "" means this node. affinity is the
-// account key that a session and its subagents share; conversation is the one
-// conversation whose context growth is tracked. moved is true when an existing
-// session is being moved off the account that served it, the case where the
-// prompt must be summarized first.
-func (r *NodeRouter) Target(affinity, conversation string, tokens int) (peer string, moved bool, blocked bool) {
+// Target is where a conversation should go now; "" means this node. affinity is
+// the account key the main conversation and its subagents share; conversation
+// is the true session id. A subagent conversation has its own placement record,
+// so it can run on a different node or hub from its parent. moved is true when
+// an existing conversation is being moved off the account that served it, the
+// case where the prompt must be summarized first.
+func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent bool) (peer string, moved bool, blocked bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	key := r.sessionKey(affinity, conversation)
+	key := r.sessionKey(affinity, conversation, subagent)
 	rec, exists := r.snapshot(key)
 	serving := ""
 	if exists {
@@ -760,9 +770,9 @@ func (r *NodeRouter) noteTokensLocked(conversation string, tokens int) {
 }
 
 // Failover is called after a 429 that is not the burst limiter: the plan is
-// spent, so the session may move to another account.
-func (r *NodeRouter) Failover(ctx context.Context, session, conversation string) string {
-	key := session
+// spent, so the conversation may move to another account.
+func (r *NodeRouter) Failover(ctx context.Context, session, conversation string, subagent bool) string {
+	key := r.sessionKey(session, conversation, subagent)
 	if key == "" {
 		return ""
 	}
@@ -879,11 +889,14 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		wroteRequest := wrote.Load()
 		notServed := false
 		poolFull := false
+		compactionUnavailable := false
 		if resp != nil {
 			notServed = resp.Header.Get(edge.HeaderNotServed) == "1"
 			poolFull = resp.Header.Get(edge.HeaderPoolFull) == "1"
+			compactionUnavailable = resp.Header.Get(edge.HeaderCompactionUnavailable) == "1"
 			resp.Header.Del(edge.HeaderNotServed)
 			resp.Header.Del(edge.HeaderPoolFull)
+			resp.Header.Del(edge.HeaderCompactionUnavailable)
 		}
 		if notServed {
 			// The hub refused before routing; nothing was served. Do not let
@@ -947,6 +960,14 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			hop = place(hop, servedBy)
 		}
 		log.Printf("router: %s %s answered %d", sessionFields(key, conversation), hop, resp.StatusCode)
+
+		// The moved conversation cannot be summarized. Trying the other hub
+		// would only repeat the same refusal there, so this is terminal for the
+		// request rather than a move to fail over.
+		if compactionUnavailable {
+			writeResponse(w, resp)
+			return true
+		}
 
 		// The owner changed or the pool there is full: try the other hub once,
 		// never more, so two hubs cannot ping-pong a request.

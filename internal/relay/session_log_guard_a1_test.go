@@ -22,7 +22,7 @@ func TestSessionStateLinesCarryTheFullSession(t *testing.T) {
 		buf := captureLog(t)
 		r := NewNodeRouter("laptop", nil, 0.90, health.DefaultPolicy(), nil)
 		r.SessionHeader = "X-Opencode-Session"
-		if owner, _, _ := r.Target(full, full, 10); owner != "" {
+		if owner, _, _ := r.Target(full, full, 10, false); owner != "" {
 			t.Fatalf("owner = %q; want local", owner)
 		}
 		if want := "router: session=" + full + " starts locally (no hub reachable)"; !strings.Contains(buf.String(), want) {
@@ -42,7 +42,7 @@ func TestSessionStateLinesCarryTheFullSession(t *testing.T) {
 			Served: map[string]string{"conv": "node-c"}, ServedOrder: []string{"conv"},
 			Boot: r.boot, Epoch: 1,
 		}
-		if _, _, blocked := r.Target(key, "conv", 10); !blocked {
+		if _, _, blocked := r.Target(key, "conv", 10, false); !blocked {
 			t.Fatalf("blocked = %v; want true", blocked)
 		}
 		want := "router: session=" + key + " conversation=conv blocked;"
@@ -63,7 +63,7 @@ func TestSessionStateLinesCarryTheFullSession(t *testing.T) {
 			Served: map[string]string{"conv": "laptop"}, ServedOrder: []string{"conv"},
 			Boot: r.boot, Epoch: 1,
 		}
-		if owner, _, blocked := r.Target(key, "conv", 10); owner != "" || blocked {
+		if owner, _, blocked := r.Target(key, "conv", 10, false); owner != "" || blocked {
 			t.Fatalf("Target = %q blocked=%v; want local", owner, blocked)
 		}
 		want := "router: session=" + key + " conversation=conv fell back local; owner \"hub-a\" unreachable"
