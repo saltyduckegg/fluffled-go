@@ -1208,12 +1208,14 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1)
 		log := buf.String()
 		for _, want := range []string{
-			"hub: place session=" + session + " conversation=conv-child not served peer",
-			"reason=peer refused preparation",
+			"hub: place session=" + session + " conversation=conv-child not served peer target_pace=0.1000 reason=peer refused preparation",
 		} {
 			if !strings.Contains(log, want) {
 				t.Fatalf("log = %q; missing %q", log, want)
 			}
+		}
+		if strings.Contains(log, "not served peer old_pace=") {
+			t.Fatalf("log = %q; the refused target's own pace was labelled old_pace", log)
 		}
 	})
 

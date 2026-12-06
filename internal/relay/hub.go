@@ -533,14 +533,19 @@ func (h *Hub) targetPlacementFor(ctx context.Context, session, conversation, ski
 		// target equal to the source, so skip the kept log and let the single
 		// selectNode pass below exclude the source itself.
 		if e, ok := h.entryOf(ctx, cur); ok && health.Usable(e.s, 0.02) {
-			curName := cur
-			if curName == "" {
-				curName = h.SelfID()
-			}
 			p := health.Pace(e.s, h.targetPct, time.Now())
-			log.Printf("hub: place kept %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=current node usable",
-				curName, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), p, e.s.Headroom,
-				sessionFields(session, conversation))
+			if ctx.Err() == nil {
+				// A canceled caller gets no keep outcome line for a request
+				// that will not be served; the placement itself is unchanged,
+				// matching selectNode's guard on its selected line.
+				curName := cur
+				if curName == "" {
+					curName = h.SelfID()
+				}
+				log.Printf("hub: place kept %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=current node usable",
+					curName, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), p, e.s.Headroom,
+					sessionFields(session, conversation))
+			}
 			kept := placement{Node: cur, Entry: e, Pace: p, Skip: skip}
 			if cur == "" {
 				kept.Self, kept.SelfOK, kept.SelfPace = e, true, p
@@ -1105,8 +1110,10 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 			h.remember(session, target)
 		} else {
 			// prepare refused (503); nothing was sent and no account saw the
-			// body. Do not record the peer as the serving account.
-			log.Printf("hub: place %s not served %s old_pace=%s reason=%s",
+			// body. Do not record the peer as the serving account. target_pace
+			// is the chosen account's own pace: it is not an old side, which
+			// the move line before this one already named.
+			log.Printf("hub: place %s not served %s target_pace=%s reason=%s",
 				sessionFields(session, conversation), target, paceValue(h.cachedPace(target)), reason)
 			h.markMoved(session, conversation)
 			h.remember(session, "")
