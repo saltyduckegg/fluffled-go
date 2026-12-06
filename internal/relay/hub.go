@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -321,42 +322,151 @@ func (h *Hub) StatusHandler(status http.Handler) http.Handler {
 	})
 }
 
+// placement is one node selection and the status it was chosen with.
+type placement struct {
+	Node  string
+	Entry statusEntry
+	Pace  float64
+	Skip  string
+}
+
 // bestNode picks the node that most needs traffic, the hub included.
-func (h *Hub) bestNode(ctx context.Context) (string, bool) {
-	return h.bestNodeExcept(ctx, "")
+func (h *Hub) bestNode(ctx context.Context, session, conversation string) (string, bool) {
+	return h.bestNodeExcept(ctx, "", session, conversation)
 }
 
 // bestNodeExcept is bestNode without skip. A request that arrived from a node
 // must not be placed back on that node, even if its cached status still looks
 // usable.
-func (h *Hub) bestNodeExcept(ctx context.Context, skip string) (string, bool) {
+func (h *Hub) bestNodeExcept(ctx context.Context, skip, session, conversation string) (string, bool) {
+	p, ok := h.selectNode(ctx, skip, session, conversation)
+	return p.Node, ok
+}
+
+// selectNode logs one line per candidate and one line for the chosen node,
+// then returns it. It runs only on placement, a move or a failover; a sticky
+// session never reaches it, so the candidate list is not dumped per request.
+func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string) (placement, bool) {
 	now := time.Now()
-	best, bestPace := "", -1.0
+	bestPace := -1.0
+	best := placement{Skip: skip}
 
 	h.mu.Lock()
 	ids := append([]string{""}, h.priority...)
 	h.mu.Unlock()
 
+	fields := sessionFields(session, conversation)
 	for _, id := range ids {
-		// "" is the hub itself and also means "skip nothing".
+		name := id
+		if name == "" {
+			name = h.SelfID()
+		}
 		if skip != "" && id == skip {
+			if e, ok := h.cachedEntry(id); ok {
+				log.Printf("hub: place candidate %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f usable=%t %s reason=source",
+					name, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"),
+					health.Pace(e.s, h.targetPct, now), e.s.Headroom, health.Usable(e.s, 0.02), fields)
+			} else {
+				log.Printf("hub: place candidate %s %s reason=source", name, fields)
+			}
 			continue
 		}
 		e, ok := h.entryOf(ctx, id)
-		if !ok || e.draining || !health.Usable(e.s, 0.02) {
+		if !ok {
+			log.Printf("hub: place candidate %s %s reason=status unavailable", name, fields)
 			continue
 		}
+		usable := health.Usable(e.s, 0.02)
 		p := health.Pace(e.s, h.targetPct, now)
+		reason := ""
+		switch {
+		case e.draining:
+			reason = "draining"
+		case !usable:
+			reason = "unusable"
+		}
+		log.Printf("hub: place candidate %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f usable=%t %s%s",
+			name, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), p, e.s.Headroom, usable, fields, logReason(reason))
+		if reason != "" {
+			continue
+		}
 		if p > bestPace {
-			best, bestPace = id, p
+			best = placement{Node: id, Entry: e, Pace: p, Skip: skip}
+			bestPace = p
 		}
 	}
-	return best, bestPace >= 0
+	if bestPace < 0 {
+		return placement{Skip: skip}, false
+	}
+	bestName := best.Node
+	if bestName == "" {
+		bestName = h.SelfID()
+	}
+	reason := fmt.Sprintf("highest usable pace %.4f", best.Pace)
+	if skip != "" {
+		reason += fmt.Sprintf("; skipped source %s", skip)
+	}
+	log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=%s",
+		bestName, best.Entry.s.MonthlyPct*100, best.Entry.s.ResetAt.Format("2006-01-02"),
+		best.Pace, best.Entry.s.Headroom, fields, reason)
+	return best, true
+}
+
+// cachedEntry returns a peer's cached status without fetching it.
+func (h *Hub) cachedEntry(id string) (statusEntry, bool) {
+	if id == "" || id == h.SelfID() {
+		return statusEntry{}, false
+	}
+	h.mu.Lock()
+	e, ok := h.cached[id]
+	h.mu.Unlock()
+	if !ok || time.Since(e.at) >= statusTTL {
+		return statusEntry{}, false
+	}
+	return e, true
+}
+
+// cachedPace returns a node's last known pace, or -1 when no status is cached.
+func (h *Hub) cachedPace(id string) float64 {
+	e, ok := h.cachedEntry(id)
+	if !ok {
+		return -1
+	}
+	return health.Pace(e.s, h.targetPct, time.Now())
+}
+
+func logReason(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	return " reason=" + reason
+}
+
+// logNodeMove logs an old -> new placement with both paces. The old pace is
+// read from the status cache only; "unknown" says the status is gone.
+func (h *Hub) logNodeMove(session, conversation, old string, p placement, reason string) {
+	oldName := old
+	if oldName == "" {
+		oldName = h.SelfID()
+	}
+	newName := p.Node
+	if newName == "" {
+		newName = h.SelfID()
+	}
+	oldPace := h.cachedPace(old)
+	if oldPace < 0 {
+		reason += "; old status unavailable"
+	}
+	if oldName == newName {
+		reason = "kept current node; " + reason
+	}
+	log.Printf("hub: place %s move %s -> %s old_pace=%s new_pace=%s reason=%s",
+		sessionFields(session, conversation), oldName, newName, paceValue(oldPace), paceValue(p.Pace), reason)
 }
 
 // targetFor keeps a session where it is while that node has room, and places a
 // new one on the node with the highest pace.
-func (h *Hub) targetFor(ctx context.Context, session string) (string, bool) {
+func (h *Hub) targetFor(ctx context.Context, session, conversation string) (string, bool) {
 	h.mu.Lock()
 	cur, known := h.affinity[session]
 	h.mu.Unlock()
@@ -367,12 +477,12 @@ func (h *Hub) targetFor(ctx context.Context, session string) (string, bool) {
 		}
 	}
 
-	best, ok := h.bestNode(ctx)
+	p, ok := h.selectNode(ctx, "", session, conversation)
 	if !ok {
 		return "", false
 	}
-	h.remember(session, best)
-	return best, true
+	h.remember(session, p.Node)
+	return p.Node, true
 }
 
 func (h *Hub) remember(session, node string) {
@@ -691,7 +801,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// another owner is refused rather than served or re-routed: exactly one
 	// hub owns a session.
 	if owner := r.Header.Get(edge.HeaderOwner); owner != "" && owner != h.SelfID() {
-		log.Printf("hub: wrong owner %q for session %s (this is %s)", owner, short(session), h.SelfID())
+		log.Printf("hub: wrong owner %q for %s (this is %s)", owner, sessionFields(session, conversation), h.SelfID())
 		w.Header().Set(edge.HeaderNotServed, "1")
 		http.Error(w, "session is owned by another hub", http.StatusConflict)
 		return
@@ -716,7 +826,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// A restarted node lost its per-conversation state. Do not trust its
 		// new-conversation marker; an existing affinity must be re-summarized.
 		newConversation = false
-		log.Printf("hub: node boot changed for session %s; ignoring new-conversation marker", short(session))
+		log.Printf("hub: node boot changed for %s; ignoring new-conversation marker", sessionFields(session, conversation))
 	}
 
 	hint := r.Header.Get(edge.HeaderServedBy)
@@ -775,13 +885,20 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// The serving account is gone: summarize before another key sees it.
 		h.markMoved(session, conversation)
 		h.forget(session)
-		h.placeMoved(w, r, session, conversation, body, source)
+		h.placeMoved(w, r, session, conversation, body, source, hint)
 		return
 	}
 
 	if moved || (home != "" && home != h.SelfID()) {
+		h.mu.Lock()
+		prev, _ := h.affinity[session]
+		h.mu.Unlock()
+		old := home
+		if old == "" || old == h.SelfID() {
+			old = prev
+		}
 		h.forget(session)
-		h.placeMoved(w, r, session, conversation, body, source)
+		h.placeMoved(w, r, session, conversation, body, source, old)
 		return
 	}
 
@@ -792,13 +909,13 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		moved = true
 	}
 	if known {
-		target, ok := h.targetFor(r.Context(), session)
+		target, ok := h.targetFor(r.Context(), session, conversation)
 		if !ok || target == source {
 			if !ok {
 				poolFull(w)
 				return
 			}
-			target, ok = h.bestNodeExcept(r.Context(), source)
+			target, ok = h.bestNodeExcept(r.Context(), source, session, conversation)
 			if !ok {
 				poolFull(w)
 				return
@@ -814,7 +931,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		return
 	}
 
-	target, ok := h.bestNodeExcept(r.Context(), source)
+	target, ok := h.bestNodeExcept(r.Context(), source, session, conversation)
 	if !ok {
 		poolFull(w)
 		return
@@ -824,14 +941,15 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 
 // placeMoved places an existing session that must leave its previous account.
 // The prefix is summarized first; if that is impossible the request is refused.
-func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source string) {
+func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source, old string) {
 	h.markMoved(session, conversation)
-	target, ok := h.bestNodeExcept(r.Context(), source)
+	p, ok := h.selectNode(r.Context(), source, session, conversation)
 	if !ok {
 		poolFull(w)
 		return
 	}
-	h.serveTarget(w, r, session, conversation, body, target, true, false)
+	h.logNodeMove(session, conversation, old, p, "serving account moved")
+	h.serveTarget(w, r, session, conversation, body, p.Node, true, false)
 }
 
 // serveTarget sends to the chosen account. If that peer fails, an existing
@@ -959,7 +1077,7 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 
 	resp, err := l.tr.RoundTrip(req)
 	if err != nil {
-		log.Printf("hub: %s %q unreachable: %v", l.kind, id, err)
+		log.Printf("hub: %s %s %q unreachable: %v", sessionFields(session, conversation), l.kind, id, err)
 		return false, true
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -970,15 +1088,15 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 			// body so a body over 8 KiB is not truncated.
 			orig := resp.Body
 			resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
-			log.Printf("hub: %s %q hit a burst limit; passing it through", l.kind, id)
+			log.Printf("hub: %s %s %q hit a burst limit; passing it through", sessionFields(session, conversation), l.kind, id)
 			writeResponse(w, resp)
 			return true, true
 		}
 		_ = resp.Body.Close()
-		log.Printf("hub: %s %q is rate limited", l.kind, id)
+		log.Printf("hub: %s %s %q is rate limited", sessionFields(session, conversation), l.kind, id)
 		return false, true
 	}
-	log.Printf("hub: relayed to %s %q -> %d", l.kind, id, resp.StatusCode)
+	log.Printf("hub: %s relayed to %s %q -> %d", sessionFields(session, conversation), l.kind, id, resp.StatusCode)
 	writeResponse(w, resp)
 	return true, true
 }

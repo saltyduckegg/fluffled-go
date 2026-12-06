@@ -388,7 +388,11 @@ session, transport is the path the request takes to reach it.
 - **Owner.** A new session picks a reachable, non-draining hub uniformly at
   random. The node records that hub as the owner (`X-Fluffle-Owner`), its epoch
   and the session's home. The owner places the request by `pace` in its own
-  pool and remembers the choice (up to 8192 sessions, first in first out).
+  pool and remembers the choice (up to 8192 sessions, first in first out). It
+  logs every candidate with `month`, `reset`, `pace`, `headroom` and `usable`,
+  then the selected node and the reason. The entry node logs the full session
+  and hop chain, for example
+  `router: session=ses_db48... laptop -> hub-a -> node-c answered 200`.
 - **Pool.** A hub's pool is itself, every node directly connected to it, and the
   peer hub's own key. It is not recursive: every node is expected to connect to
   both hubs, so there is no need to import the peer's downstream nodes.
