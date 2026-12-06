@@ -2159,7 +2159,7 @@ func TestClientCancelDoesNotFailOver(t *testing.T) {
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["s1"] = &sessionRecord{
-		OwnerHub: "hub-a", HomeHub: "hub-a", Sent: map[string]bool{"s1": true}, Boot: r.boot, Epoch: 1,
+		OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1,
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
@@ -2212,6 +2212,71 @@ func TestCanceledRequestSkipsHub(t *testing.T) {
 	}
 	if got, _ := r.snapshot("s1"); got.OwnerHub != "hub-a" || got.Epoch != 1 || got.moved("s1") {
 		t.Fatalf("record changed on a canceled request: %+v", got)
+	}
+}
+
+// A caller that cancels while the hub is relaying must not look like a node
+// failure: the hub keeps the node's cached status and the session's affinity,
+// and does not record a move that never happened.
+func TestHubCancelDoesNotMarkNodeFailed(t *testing.T) {
+	b := newHubRig(t, "hub-b", 0.2, 0.8, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}, nil)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+
+	relayed := make(chan struct{}, 1)
+	b.hub.mu.Lock()
+	b.hub.links["node-c"] = &link{kind: config.KindNode, tr: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		select {
+		case relayed <- struct{}{}:
+		default:
+		}
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})}
+	b.hub.cached["node-c"] = statusEntry{s: statusAt(0.2, 0.8), key: "node-c", role: config.KindNode, at: time.Now()}
+	b.hub.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-a")
+	req.Header.Set(edge.HeaderServedBy, "node-c")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if resp, err := laptop.Transport().RoundTrip(req); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	<-relayed
+	cancel()
+	<-done
+
+	eventually(t, func() bool {
+		b.hub.mu.Lock()
+		defer b.hub.mu.Unlock()
+		return b.hub.affinity["s1"] == "node-c" || b.hub.moved[movedKey("s1", "s1")]
+	})
+	b.hub.mu.Lock()
+	moved := b.hub.moved[movedKey("s1", "s1")]
+	affinity := b.hub.affinity["s1"]
+	_, cached := b.hub.cached["node-c"]
+	b.hub.mu.Unlock()
+	if moved {
+		t.Fatal("a caller cancel marked the conversation moved")
+	}
+	if affinity != "node-c" {
+		t.Fatalf("affinity = %q; want node-c", affinity)
+	}
+	if !cached {
+		t.Fatal("a caller cancel dropped the node's cached status")
 	}
 }
 
