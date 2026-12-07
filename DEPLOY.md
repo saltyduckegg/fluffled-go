@@ -90,7 +90,7 @@ A credential file may stay plain, or be sealed with a passphrase. Seal it once:
 TRINITY_KEY_PASSPHRASE='...' go run ./cmd/keytool -in key.txt -out key.enc
 ```
 
-Point `key_file` (and `compact.key_file`) at the sealed file and give the node
+Point `key_file` (and each `compact.providers[].key_file`) at the sealed file and give the node
 the same passphrase in `TRINITY_KEY_PASSPHRASE`. Windows:
 
 ```powershell
@@ -140,13 +140,34 @@ low, the next account gets a summary plus the recent turns instead.
 A model switched by hand in the client is not a move: the session arrives at the
 router for the first time and keeps its full conversation.
 
+The summariser is an ordered chain; if every provider fails, the hub falls back
+to its own Go key and `hy4-flash` by default (see Compaction below).
+
 ```json
 "compact": {
-  "base": "https://summariser.example.com/v1",
-  "model": "summariser-model",
-  "key_file": "summariser.txt",
-  "quota_floor": 0.2,
-  "max_input_tokens": 500000,
+  "providers": [
+    {
+      "name": "minimax",
+      "base": "https://api.minimaxi.com/v1",
+      "model": "MiniMax-M3.1-Flash",
+      "key_file": "minimax.txt",
+      "quota_floor": 0.2,
+      "max_input_tokens": 500000
+    },
+    {
+      "name": "future",
+      "base": "https://future.example.com/v1",
+      "model": "future-model",
+      "key_file": "future.txt",
+      "quota_floor": 0.2,
+      "max_input_tokens": 500000
+    }
+  ],
+  "go_fallback": {
+    "enabled": true,
+    "model": "hy4-flash",
+    "max_input_tokens": 500000
+  },
   "keep_recent": 8,
   "cache_size": 256
 }
@@ -471,17 +492,35 @@ Without it, a spilled session reaches the next upstream account as exactly the
 prefix the first account saw. With it, the hub replaces the older turns with a
 summary, so the second account normally sees the summary instead of the
 original. Fail-closed: a moved request whose summary cannot be made (no
-`compact` block, a low `quota_floor`, an error from the summariser) is refused
-with `503`; the original prefix is never forwarded to the second account. A
-first placement and a hub-peer egress are never summarized.
+`compact` block, every provider and the fallback failing) is refused with `503`;
+the original prefix is never forwarded to the second account. A first placement
+and a hub-peer egress are never summarized.
 
 ```json
 "compact": {
-  "base": "https://summariser.example.com/v1",
-  "model": "summariser-model",
-  "key_file": "summariser.txt",
-  "quota_floor": 0.2,
-  "max_input_tokens": 500000,
+  "providers": [
+    {
+      "name": "minimax",
+      "base": "https://api.minimaxi.com/v1",
+      "model": "MiniMax-M3.1-Flash",
+      "key_file": "minimax.txt",
+      "quota_floor": 0.2,
+      "max_input_tokens": 500000
+    },
+    {
+      "name": "future",
+      "base": "https://future.example.com/v1",
+      "model": "future-model",
+      "key_file": "future.txt",
+      "quota_floor": 0.2,
+      "max_input_tokens": 500000
+    }
+  ],
+  "go_fallback": {
+    "enabled": true,
+    "model": "hy4-flash",
+    "max_input_tokens": 500000
+  },
   "keep_recent": 8,
   "cache_size": 256
 }
@@ -505,20 +544,41 @@ first placement and a hub-peer egress are never summarized.
   without a conversation id, falls back to the session id and therefore behaves
   session-level. Per-conversation hint/move bookkeeping is bounded (64 serving
   hints and 256 moved/sent entries per session).
+- `providers` is an ordered chain, tried top to bottom. A provider is used only
+  when its quota probe passes and its summary succeeds; the first success ends
+  the chain, so no later provider is contacted. Prepend a provider to make it
+  preferred.
+- Every hub uses the same MiniMax M3.1 Flash key. Create one key, write it as a
+  single line to `minimax.txt`, `chmod 0600` (or seal it, below), copy the same
+  content to every hub, and never commit it. Each hub's Go key stays only on
+  that machine. To rotate, issue a new MiniMax key, install it on every hub,
+  restart each hub (there is no hot reload), then revoke the old key.
+- If every provider fails (low quota, HTTP error, empty content, timeout), the
+  hub falls back by default to its own Go key and `hy4-flash`. The summarized
+  conversation text is then sent to this hub's Go account: the startup log and
+  every fallback WARN say so, and `/status.compact.fallback` reports it. Set
+  `"go_fallback": {"enabled": false}` for strict privacy; a moved request is
+  then refused with `503` instead of reaching the Go account. The fallback uses
+  `go_fallback.max_input_tokens` and the hub `provider` block's base URL, path
+  prefix, auth header/scheme and extra headers.
 - `cache_size` bounds that cache. When it is full the least recently used
   conversation is dropped, so memory does not grow with the number of
   conversations.
-- `quota_floor` is the five-hour percentage of the summariser plan below which
-  the hub refuses a moved request with `503`. The same refusal applies when the
-  summariser errors: a summary problem never lets the original prefix reach a
-  second account.
-- `max_input_tokens` keeps each summarization call under the long-context
-  surcharge. Text above it is split and summarised in parts.
+- `quota_floor` is per provider: the five-hour percentage below which that
+  provider is skipped. It defaults to `0.20`; an explicit `0` skips the quota
+  probe, which suits a provider that does not expose the MiniMax-shaped
+  endpoint. A low quota demotes to the next provider, not straight to `503`.
+- `max_input_tokens` is per provider and keeps each summarization call under the
+  long-context surcharge. Text above it is split and summarised in parts; the
+  fallback splits with its own limit.
 - `keep_recent` messages stay verbatim; the cut never lands on a tool result.
+- The previous single-provider form (`base`, `model`, `key_file`, `quota_floor`,
+  `max_input_tokens`) is still accepted and resolves to one provider named
+  `default`. It cannot be combined with `providers`.
 
-The summariser endpoint must answer the client's quota probe; if it does not,
-leave the whole `compact` block out. A moved request is then refused with
-`503`; the original prefix is never forwarded.
+A provider must answer the client's quota probe unless its `quota_floor` is
+`0`. With no `compact` block, a moved request is refused with `503`; the
+original prefix is never forwarded.
 
 Measured on the deployment's summariser endpoint, one percent of the five-hour
 window is about 66k tokens below 512k of context, and about half that above it.
