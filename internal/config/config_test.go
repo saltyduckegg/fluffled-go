@@ -66,6 +66,9 @@ func TestProviderDefaultsAndEndpoint(t *testing.T) {
 	if p.AuthHeader != "Authorization" || p.AuthScheme != "Bearer" {
 		t.Fatalf("auth = %q/%q", p.AuthHeader, p.AuthScheme)
 	}
+	if p.RequestEncoding != "auto" {
+		t.Fatalf("request encoding = %q, want auto", p.RequestEncoding)
+	}
 	if p.BaseURL != "https://upstream.example.com" || p.PathPrefix != "/v1" {
 		t.Fatalf("base/prefix = %q/%q", p.BaseURL, p.PathPrefix)
 	}
@@ -132,6 +135,22 @@ func TestProviderValidation(t *testing.T) {
 	for _, c := range cases {
 		if err := c.p.validate(); err == nil {
 			t.Fatalf("%s: expected an error", c.name)
+		}
+	}
+}
+
+// request_encoding defaults to auto; the explicit values are kept, and an
+// unknown value still loads and behaves as auto at the edge.
+func TestProviderRequestEncoding(t *testing.T) {
+	for _, want := range []string{"auto", "gzip", "none", "unknown"} {
+		p := testProvider()
+		p.RequestEncoding = want
+		p.applyDefaults()
+		if p.RequestEncoding != want {
+			t.Fatalf("request encoding = %q, want %q", p.RequestEncoding, want)
+		}
+		if err := p.validate(); err != nil {
+			t.Fatalf("%q: validate: %v", want, err)
 		}
 	}
 }

@@ -92,6 +92,10 @@ type Provider struct {
 	PathPrefix string `json:"path_prefix,omitempty"`
 	// SessionHeader is the request header that identifies a conversation.
 	SessionHeader string `json:"session_header"`
+	// RequestEncoding controls compression of the outbound request body:
+	// "auto" (the default) gzips JSON to an OpenCode host the way a real
+	// client does, "gzip" always gzips, "none" never does.
+	RequestEncoding string `json:"request_encoding,omitempty"`
 	// UsageURL is the quota endpoint: a path under BaseURL, or a full URL. Empty
 	// disables quota polling, which is useful for an upstream that does not
 	// expose a usage endpoint.
@@ -329,6 +333,9 @@ func (p *Provider) applyDefaults() {
 	}
 	if p.AuthScheme == "" && !p.authSchemeSet {
 		p.AuthScheme = "Bearer"
+	}
+	if p.RequestEncoding == "" {
+		p.RequestEncoding = "auto"
 	}
 }
 

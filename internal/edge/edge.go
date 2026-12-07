@@ -9,11 +9,13 @@ package edge
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -236,6 +238,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Work on plain JSON internally so routing, context-drop detection and the
+	// hub's summary all see the request, whatever the client sent. A body that
+	// cannot be decoded is passed through untouched instead of failing.
+	body = DecodeRequestBody(r.Header, body)
 
 	// Only traffic relayed from another node is re-identified. A session this
 	// node started keeps the id the client sent. The tunnel mark is
@@ -286,10 +292,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if sid != "" {
-		if next := e.upstreamSession(sid, forwarded); next != sid {
-			r.Header.Set(e.cfg.Provider.SessionHeader, next)
-		}
+	// A relayed request must not carry the originating client's ids to this
+	// account: derive every session, affinity and parent header for this key.
+	// A session this node started keeps what its client sent.
+	if forwarded {
+		e.rewriteSessionHeaders(r.Header)
 	}
 
 	target := strings.TrimRight(e.cfg.Provider.BaseURL, "/") + e.cfg.Provider.PathPrefix + r.URL.Path
@@ -297,7 +304,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		target += "?" + r.URL.RawQuery
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(body))
+	// A real client gzips JSON requests to an OpenCode host. The client cannot
+	// do that here (its base URL is this node), so the edge compresses on the
+	// way out and leaves the body plain inside the network.
+	outBody := body
+	gzipped := false
+	if e.shouldGzip(r.Method, r.Header, body) {
+		if compressed, gerr := gzipBody(body); gerr == nil {
+			outBody = compressed
+			gzipped = true
+		} else {
+			log.Printf("gzip: %v", gerr)
+		}
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(outBody))
 	if err != nil {
 		http.Error(w, "invalid upstream request", http.StatusBadGateway)
 		return
@@ -305,9 +326,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeader(req.Header, r.Header)
 	req.Header.Del("Host")
 	req.Header.Del("Content-Length")
+	req.ContentLength = int64(len(outBody))
 	StripHopByHop(req.Header)
 	stripInternal(req.Header)
 	e.ApplyClientIdentity(req.Header)
+	if gzipped {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 
 	// The client's credential is a placeholder. Replace it with this node's key
 	// in whatever header the upstream expects, then add any configured extras.
@@ -400,6 +425,119 @@ func (e *Edge) upstreamSession(sid string, forwarded bool) string {
 		return sid
 	}
 	return session.Derive(e.salt, sid, e.cfg.KeyID)
+}
+
+// sessionHeaders are the headers a real OpenCode client sends for one
+// conversation. When a session is relayed they must all switch to ids derived
+// for this key, or the upstream sees a mix of derived and original ids.
+var sessionHeaders = []string{
+	"X-Opencode-Session",
+	"X-Opencode-Session-Id",
+	"X-Session-Affinity",
+	"X-Session-Id",
+	"X-Opencode-Parent-Session-Id",
+	"X-Parent-Session-Id",
+}
+
+// rewriteSessionHeaders replaces every session, affinity and parent id with
+// the id this key derives from it. Derivation is deterministic, so a header
+// pair that was equal stays equal and a parent/child relation is preserved.
+func (e *Edge) rewriteSessionHeaders(h http.Header) {
+	seen := make(map[string]bool, len(sessionHeaders)+1)
+	names := append([]string{e.cfg.Provider.SessionHeader}, sessionHeaders...)
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if v := h.Get(name); v != "" {
+			h.Set(name, e.upstreamSession(v, true))
+		}
+	}
+}
+
+// DecodeRequestBody returns the plain body when it arrived gzipped, and
+// removes the encoding headers so nothing downstream decodes it twice. A body
+// that cannot be decoded is returned as it came, with its headers untouched.
+// The hub uses it too, so it never hands compressed bytes to the compactor.
+func DecodeRequestBody(h http.Header, body []byte) []byte {
+	if len(body) == 0 || !strings.EqualFold(strings.TrimSpace(h.Get("Content-Encoding")), "gzip") {
+		return body
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return body
+	}
+	plain, err := io.ReadAll(zr)
+	closeErr := zr.Close()
+	if err != nil || closeErr != nil {
+		return body
+	}
+	h.Del("Content-Encoding")
+	h.Del("Content-Length")
+	return plain
+}
+
+// shouldGzip reports whether the outbound request body must be compressed.
+// A real client gzips every JSON POST to an OpenCode host; request_encoding
+// can force or disable that for another upstream or for diagnosis.
+func (e *Edge) shouldGzip(method string, h http.Header, body []byte) bool {
+	if len(body) == 0 || h.Get("Content-Encoding") != "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(e.cfg.Provider.RequestEncoding)) {
+	case "none":
+		return false
+	case "gzip":
+		return true
+	}
+	return method == http.MethodPost && isOpencodeHost(e.cfg.Provider.BaseURL) && isJSONHeader(h.Get("Content-Type"))
+}
+
+// isJSONHeader reports whether a Content-Type is JSON, with or without a
+// charset parameter.
+func isJSONHeader(contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	return ct == "application/json" || strings.HasPrefix(ct, "application/json;")
+}
+
+// isOpencodeHost matches the hosts a real client compresses for: https on
+// opencode.ai or a subdomain of it.
+func isOpencodeHost(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai")
+}
+
+// gzipLevelSwitch mirrors the client: default compression until the body is
+// large, then level 1 so a big multimodal payload does not stall the request.
+const gzipLevelSwitch = 2 * 1024 * 1024
+
+func gzipBody(body []byte) ([]byte, error) {
+	level := gzip.DefaultCompression
+	if len(body) > gzipLevelSwitch {
+		level = gzip.BestSpeed
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, level)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(body); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // StripHopByHop removes headers that belong to one connection, not to the

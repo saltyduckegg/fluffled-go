@@ -3,6 +3,7 @@ package clientidentity
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -248,6 +249,90 @@ func TestGitHubFailureUsesFallback(t *testing.T) {
 	}
 	if got := applyIdentity(r).Get("User-Agent"); got != "opencode/latest/9.9.9/cli" {
 		t.Fatalf("User-Agent = %q", got)
+	}
+}
+
+// Every path that can choose a version says in the log which version and where
+// it came from: config, GitHub, and the fallback after a failed lookup.
+func TestVersionLogsNameVersionAndSource(t *testing.T) {
+	type logCapture struct {
+		mu    sync.Mutex
+		lines []string
+	}
+	capture := func(r *Resolver) *logCapture {
+		logs := &logCapture{}
+		r.logf = func(format string, args ...any) {
+			logs.mu.Lock()
+			defer logs.mu.Unlock()
+			logs.lines = append(logs.lines, fmt.Sprintf(format, args...))
+		}
+		return logs
+	}
+	has := func(logs *logCapture, parts ...string) bool {
+		logs.mu.Lock()
+		defer logs.mu.Unlock()
+		for _, line := range logs.lines {
+			found := true
+			for _, part := range parts {
+				if !strings.Contains(line, part) {
+					found = false
+					break
+				}
+			}
+			if found {
+				return true
+			}
+		}
+		return false
+	}
+
+	r := New(config.ClientIdentity{Mode: "auto", Version: "v2.4.4"}, isolatedDeps(t))
+	logs := capture(r)
+	r.Start(context.Background())
+	if !has(logs, "2.4.4", "source config") {
+		t.Fatalf("config log = %q", logs.lines)
+	}
+
+	r = New(config.ClientIdentity{Mode: "auto", FallbackVersion: "9.9.9"}, isolatedDeps(t))
+	logs = capture(r)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r.Start(ctx)
+	if !has(logs, "9.9.9", "fallback") {
+		t.Fatal("fallback log did not name the version and its source")
+	}
+
+	body := `[{"tag_name":"v2.4.5"},{"tag_name":"v2.4.4"},{"tag_name":"v2.4.3"}]`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	deps := isolatedDeps(t)
+	deps.HTTPClient = srv.Client()
+	deps.ReleasesURL = srv.URL
+	r = New(config.ClientIdentity{Mode: "auto", Lag: 2}, deps)
+	logs = capture(r)
+	if !r.refreshIfDue(context.Background()) {
+		t.Fatal("lookup did not run")
+	}
+	if !has(logs, "2.4.3", "lag 2") {
+		t.Fatalf("github log = %q", logs.lines)
+	}
+
+	fail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusInternalServerError)
+	}))
+	defer fail.Close()
+	deps = isolatedDeps(t)
+	deps.HTTPClient = fail.Client()
+	deps.ReleasesURL = fail.URL
+	r = New(config.ClientIdentity{Mode: "auto", FallbackVersion: "9.9.9"}, deps)
+	logs = capture(r)
+	if r.refreshIfDue(context.Background()) {
+		t.Fatal("a 500 response was accepted")
+	}
+	if !has(logs, "9.9.9", "GitHub lookup failed") {
+		t.Fatalf("failure log = %q", logs.lines)
 	}
 }
 

@@ -101,8 +101,21 @@ User-Agent: opencode/<build>/<version>/<client>
 X-Opencode-Client: <client>
 ```
 
-Session, project and affinity headers are left untouched. The version comes
-from the first usable source:
+A session this node started keeps the id its client sent. A request relayed
+from another node rewrites every session, affinity and parent header to a
+`ses_` id derived from this node's salt and key, so the upstream sees one
+consistent identity and two accounts never share a session id. Derivation is
+deterministic, so ids that were equal stay equal and parent/child relations
+survive.
+
+Requests to an OpenCode host are gzipped on egress the way the real client
+does: a JSON POST is compressed with no minimum size under
+`provider.request_encoding: auto` (the default), and the body is compressed
+once at the final upstream. `gzip` forces compression for any target and
+`none` disables it. A request the client already gzipped is decoded once and
+re-encoded only if the target wants gzip, so it never carries two layers.
+
+The version comes from the first usable source:
 
 1. `client_identity.version`, or a JSON file named by `metadata_path`
 2. read-only installation metadata (OpenCode Desktop's version file, npm/Bun
@@ -112,7 +125,9 @@ from the first usable source:
 
 Nothing executes `opencode` or a package manager. The GitHub lookup runs in the
 background and is cached for `refresh_hours`; while it is unavailable the node
-uses the fixed fallback. The real client User-Agent has no platform segment, so
+uses the fixed fallback, or the configured version when one is set. Startup logs
+the effective version and where it came from, and each lookup logs the chosen
+version, lag or failure. The real client User-Agent has no platform segment, so
 platform is kept as local metadata and is not appended to the wire value.
 `client_identity.mode` is `auto` by default; `fixed` uses the configured version
 and `off` is a diagnostic copy-through mode.
