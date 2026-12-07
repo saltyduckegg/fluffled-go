@@ -206,6 +206,25 @@ func contains(s, sub string) bool {
 	return false
 }
 
+// With no snapshot ever stored /status is still a complete document.
+func TestStatusWithNoSnapshot(t *testing.T) {
+	rec := httptest.NewRecorder()
+	HandlerWithOptions(Options{}, "k", &Store{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	var v map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	if v["ok"] != false || v["fresh"] != false {
+		t.Fatalf("ok/fresh = %v/%v; want false/false", v["ok"], v["fresh"])
+	}
+	if _, ok := v["egress"].(map[string]any); !ok {
+		t.Fatalf("egress = %v; want an object with no snapshot", v["egress"])
+	}
+	if _, ok := v["serveLocal"]; !ok {
+		t.Fatalf("serveLocal missing with no snapshot: %v", v)
+	}
+}
+
 // AC8/R11: the compact object appears only when a compactor reports it, with
 // the four documented fields.
 func TestCompactStatusAppearsOnlyWhenPresent(t *testing.T) {

@@ -34,6 +34,9 @@ import (
 const (
 	defaultStatusRefresh = 120 * time.Second
 	defaultStatusMaxAge  = 300 * time.Second
+	// statusFetchTimeout bounds an on-demand usage fetch. The background
+	// refresher owns retries, so a placement must not block on a slow upstream.
+	statusFetchTimeout = 5 * time.Second
 )
 
 func main() {
@@ -120,34 +123,11 @@ func main() {
 		go runStatusRefresh(context.Background(), refreshEvery, uc.Fetch, store)
 	}
 
-	localStatus := func(ctx context.Context) (health.Status, bool) {
-		if uc == nil {
-			return health.Status{}, false
-		}
-		snap, ok := store.Get()
-		if !ok || time.Since(snap.FetchedAt) > maxAge {
-			ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			defer cancel()
-			fresh, err := uc.Fetch(ctx)
-			if err != nil {
-				log.Printf("local status: %v", err)
-				store.Fail(err)
-				if !ok {
-					return health.Status{}, false
-				}
-			} else {
-				store.Set(fresh)
-				snap = fresh
-			}
-		}
-		return health.Status{
-			MonthlyPct:   float64(snap.Monthly.Percent) / 100,
-			ResetAt:      snap.Monthly.ResetsAt,
-			Headroom:     snap.Headroom(),
-			Stale:        time.Since(snap.FetchedAt) > maxAge,
-			EgressFailed: !egressHealth.ServeLocal(),
-		}, true
+	var fetchStatus func(context.Context) (meter.Snapshot, error)
+	if uc != nil {
+		fetchStatus = uc.Fetch
 	}
+	localStatus := newLocalStatus(fetchStatus, store, maxAge, refreshEvery, egressHealth.ServeLocal)
 
 	// Warm the status once so /status has something to show immediately.
 	if _, ok := localStatus(context.Background()); !ok {
@@ -167,6 +147,64 @@ func main() {
 
 	log.Printf("node %s listening %s -> %s (%s%s)", cfg.ID, cfg.Listen, cfg.Provider.Name, cfg.Provider.BaseURL, cfg.Provider.PathPrefix)
 	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+}
+
+// newLocalStatus returns the placement view of this account. The first fetch
+// and a stale snapshot after the refresh interval are filled on demand, but a
+// stale snapshot with a recent fetch failure is returned as-is: the background
+// refresher owns the retry, so a placement never waits on the upstream again.
+func newLocalStatus(fetch func(context.Context) (meter.Snapshot, error), store *status.Store, maxAge, refreshEvery time.Duration, serveLocal func() bool) func(context.Context) (health.Status, bool) {
+	if maxAge <= 0 {
+		maxAge = defaultStatusMaxAge
+	}
+	if refreshEvery <= 0 {
+		refreshEvery = defaultStatusRefresh
+	}
+	return func(ctx context.Context) (health.Status, bool) {
+		if fetch == nil {
+			return health.Status{}, false
+		}
+		snap, ok := store.Get()
+		stale := !ok || time.Since(snap.FetchedAt) > maxAge
+		if ok && stale {
+			if last := store.LastFailure(); !last.IsZero() && last.After(snap.FetchedAt) && time.Since(last) < refreshEvery {
+				// A recent failure already told us the upstream is unwell.
+				// Keep the old snapshot visible and let the refresher retry.
+				return localStatusView(snap, maxAge, serveLocal), true
+			}
+		}
+		if stale {
+			fetchCtx, cancel := context.WithTimeout(ctx, statusFetchTimeout)
+			fresh, err := fetch(fetchCtx)
+			cancel()
+			if err != nil {
+				log.Printf("local status: %v", err)
+				store.Fail(err)
+				if !ok {
+					return health.Status{}, false
+				}
+			} else {
+				store.Set(fresh)
+				snap = fresh
+			}
+		}
+		return localStatusView(snap, maxAge, serveLocal), true
+	}
+}
+
+// localStatusView is the placement view of one snapshot.
+func localStatusView(snap meter.Snapshot, maxAge time.Duration, serveLocal func() bool) health.Status {
+	egressOK := true
+	if serveLocal != nil {
+		egressOK = serveLocal()
+	}
+	return health.Status{
+		MonthlyPct:   float64(snap.Monthly.Percent) / 100,
+		ResetAt:      snap.Monthly.ResetsAt,
+		Headroom:     snap.Headroom(),
+		Stale:        time.Since(snap.FetchedAt) > maxAge,
+		EgressFailed: !egressOK,
+	}
 }
 
 // runStatusRefresh fetches the usage snapshot on its own schedule, independent
