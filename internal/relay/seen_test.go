@@ -340,6 +340,54 @@ func TestSeenAffinityRetriesFailedAppend(t *testing.T) {
 	}
 }
 
+// TestSeenAffinityFailedAppendWritesDirtyMarker covers a runtime write failure
+// that outlives the process: the failed append records the dirty marker, a later
+// successful rewrite clears it, and the reopened set is healthy and complete.
+func TestSeenAffinityFailedAppendWritesDirtyMarker(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Observe("a")
+
+	// A directory at the state file's path fails the append on both platforms
+	// and for a root process.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s.Observe("b")
+	marker := path + ".dirty"
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("a failed append did not write %s: %v", marker, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	// The next Observe rewrites the whole set, so both entries are durable.
+	s.Observe("b")
+	if s.dirty {
+		t.Fatal("the next Observe did not rewrite the set")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("a successful rewrite left %s behind (%v)", marker, err)
+	}
+	again, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Degraded() {
+		t.Fatal("the repaired file reopened degraded")
+	}
+	if !again.Known("a") || !again.Known("b") {
+		t.Fatal("the repaired file lost an affinity")
+	}
+}
+
 // TestSeenAffinityRecreatesDeletedFile covers a state file deleted while the
 // node runs: the next append rewrites the header with the full set instead of
 // leaving a headerless file.
@@ -493,6 +541,92 @@ func TestOpenSeenAffinityEmptyFileDegrades(t *testing.T) {
 	}
 	if !s.Degraded() {
 		t.Fatal("an empty state file with the marker did not degrade the set")
+	}
+}
+
+// TestOpenSeenAffinityDirtyMarkerDegrades covers a dirty marker left by a run
+// that placed an affinity it could not persist: the reopen is degraded, rewrites
+// the loaded set and clears the marker, and a further reopen is healthy.
+func TestOpenSeenAffinityDirtyMarkerDegrades(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	first, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Observe("placed")
+
+	marker := path + ".dirty"
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Degraded() {
+		t.Fatal("a dirty marker did not degrade the set")
+	}
+	if !s.Known("placed") {
+		t.Fatal("the valid entry was lost")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("after a successful rewrite %s still exists (%v)", marker, err)
+	}
+	again, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Degraded() {
+		t.Fatal("a run that cleared the dirty marker reopened degraded")
+	}
+	if !again.Known("placed") {
+		t.Fatal("the forced rewrite lost an entry")
+	}
+}
+
+// TestOpenSeenAffinityDirtyRewriteFailureKeepsMarker covers a forced rewrite
+// that fails: the run stays degraded and the dirty marker survives, so the next
+// start still fails closed.
+func TestOpenSeenAffinityDirtyRewriteFailureKeepsMarker(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	first, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Observe("placed")
+	marker := path + ".dirty"
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the temporary path makes the forced rewrite fail.
+	blocker := path + ".tmp"
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Degraded() {
+		t.Fatal("a dirty marker did not degrade the set")
+	}
+	if !s.dirty {
+		t.Fatal("a failed forced rewrite did not keep the set dirty")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("a failed forced rewrite removed the dirty marker: %v", err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+
+	// The dirty retry clears both the in-memory flag and the marker.
+	s.Observe("placed")
+	if s.dirty {
+		t.Fatal("the dirty retry did not rewrite the set")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("a successful retry left %s behind (%v)", marker, err)
 	}
 }
 

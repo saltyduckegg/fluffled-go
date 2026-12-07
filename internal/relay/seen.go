@@ -63,7 +63,9 @@ type SeenAffinity struct {
 	// dirty is set when an append failed or a load-time normalization could
 	// not be written. The next Observe rewrites the whole set instead of
 	// appending, so a missed hash is caught up and a partial tail cannot
-	// swallow the entry after it.
+	// swallow the entry after it. A dirty marker beside the state file
+	// records the same state on disk, so a process that stops before the next
+	// rewrite is not mistaken for a healthy but stale file.
 	dirty bool
 }
 
@@ -77,8 +79,11 @@ type SeenAffinity struct {
 // A marker file beside the state file records that the feature was enabled. A
 // missing or empty state file with the marker present was lost after enable, so
 // the run is degraded; without the marker it is a first enable and the marker is
-// created. Callers that cannot open a usable path (an error is returned) should
-// use NewDegradedSeenAffinity so a lost set never first-places raw.
+// created. A separate dirty marker records that a previous run placed an
+// affinity it could not persist: this run is degraded and rewrites the file, so a
+// stale but valid file is never loaded as healthy. Callers that cannot open a
+// usable path (an error is returned) should use NewDegradedSeenAffinity so a lost
+// set never first-places raw.
 func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 	if path == "" {
 		return nil, errors.New("session state file path is empty")
@@ -89,6 +94,10 @@ func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 		seed: sessionSalt,
 		ids:  map[string]bool{},
 	}
+	// Read the dirty marker before loading: a successful load-time rewrite
+	// clears it, but this run must still fail closed because a previous write
+	// was lost.
+	dirty := s.dirtyMarkerPresent()
 	info, err := os.Stat(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -97,10 +106,12 @@ func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 		if err := s.startFresh(); err != nil {
 			return nil, err
 		}
+		s.recoverDirty(dirty)
 		return s, nil
 	}
 	if info.Size() > seenMaxBytes {
 		s.corrupt(fmt.Sprintf("%d bytes is larger than %d", info.Size(), seenMaxBytes))
+		s.recoverDirty(dirty)
 		return s, nil
 	}
 	if info.IsDir() {
@@ -110,6 +121,7 @@ func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 		if err := s.startFresh(); err != nil {
 			return nil, err
 		}
+		s.recoverDirty(dirty)
 		return s, nil
 	}
 	data, err := os.ReadFile(path)
@@ -121,6 +133,7 @@ func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 	}
 	s.load(data)
 	s.ensureMarker()
+	s.recoverDirty(dirty)
 	return s, nil
 }
 
@@ -157,6 +170,62 @@ func (s *SeenAffinity) startFresh() error {
 // enable.
 func (s *SeenAffinity) markerPath() string {
 	return s.path + ".enabled"
+}
+
+// dirtyPath is the empty marker beside the state file that records a write the
+// previous run could not persist, so this run fails closed even when the file
+// on disk is valid but stale.
+func (s *SeenAffinity) dirtyPath() string {
+	return s.path + ".dirty"
+}
+
+// dirtyMarkerPresent reports whether a previous run recorded an unpersisted
+// write. A stat error other than "not exist" counts as present, so an unreadable
+// marker fails closed.
+func (s *SeenAffinity) dirtyMarkerPresent() bool {
+	if s.path == "" {
+		return false
+	}
+	_, err := os.Stat(s.dirtyPath())
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	log.Printf("session state: stat %s: %v; treating the marker as present", s.dirtyPath(), err)
+	return true
+}
+
+// recoverDirty applies a dirty marker that was present before loading: a
+// previous run placed an affinity it could not persist, so this run treats
+// every affinity not yet placed as moved and rewrites the file now. The rewrite
+// removes the marker only when it succeeds; on failure the set stays dirty so
+// the next Observe retries and the marker survives for the next start.
+func (s *SeenAffinity) recoverDirty(dirty bool) {
+	if !dirty || s.path == "" {
+		return
+	}
+	log.Printf("session state: %s exists; a write from a previous run was lost; every affinity not yet placed is treated as moved this run", s.dirtyPath())
+	s.degraded = true
+	if err := s.rewriteLocked(); err != nil {
+		log.Printf("session state: rewrite %s: %v; keeping %s", s.path, err, s.dirtyPath())
+		s.dirty = true
+	}
+}
+
+// markDirtyLocked records that the file no longer holds every placed affinity,
+// so a process that stops before the next successful rewrite starts degraded.
+// A write failure is logged and the in-memory dirty retry still applies; the
+// next healthy start may then miss the lost write, as before. The caller must
+// hold s.mu or be the single-threaded opener.
+func (s *SeenAffinity) markDirtyLocked() {
+	if s.path == "" {
+		return
+	}
+	if err := writeMarker(s.dirtyPath(), nil, 0o600); err != nil {
+		log.Printf("session state: write %s: %v; a write lost before the next successful rewrite will not be detected at startup", s.dirtyPath(), err)
+	}
 }
 
 // markerPresent reports whether the enabled marker exists. A stat error other
@@ -326,7 +395,9 @@ func (s *SeenAffinity) Known(key string) bool {
 // and fsynced before the placement is returned, so a crash after an account saw
 // the prefix cannot lose it. A write failure is logged; the in-memory set still
 // applies and the next Observe rewrites the set, so a missed hash and any
-// partial line are caught up.
+// partial line are caught up. The failure also writes a dirty marker beside the
+// state file, so a process that stops before that rewrite starts degraded
+// instead of loading the stale file as healthy.
 func (s *SeenAffinity) Observe(key string) {
 	if s == nil || key == "" {
 		return
@@ -353,6 +424,7 @@ func (s *SeenAffinity) Observe(key string) {
 	if s.dirty {
 		if err := s.rewriteLocked(); err != nil {
 			log.Printf("session state: rewrite %s: %v", s.path, err)
+			s.markDirtyLocked()
 		}
 		return
 	}
@@ -363,6 +435,7 @@ func (s *SeenAffinity) Observe(key string) {
 	if err != nil {
 		log.Printf("session state: append %s: %v", s.path, err)
 		s.dirty = true
+		s.markDirtyLocked()
 		return
 	}
 	if rewrote {
@@ -372,6 +445,8 @@ func (s *SeenAffinity) Observe(key string) {
 	if s.lines > 2*seenCap {
 		if err := s.rewriteLocked(); err != nil {
 			log.Printf("session state: compact %s: %v", s.path, err)
+			s.dirty = true
+			s.markDirtyLocked()
 		}
 	}
 }
@@ -435,7 +510,8 @@ func (s *SeenAffinity) appendLocked(h string) (rewrote bool, err error) {
 
 // rewriteLocked replaces the file with the header and the retained entries. It
 // writes a temporary file beside the state file and renames it into place, so a
-// reader never sees a truncated header. The caller must hold s.mu.
+// reader never sees a truncated header. A successful rewrite also removes the
+// dirty marker, since the full set is then durable. The caller must hold s.mu.
 func (s *SeenAffinity) rewriteLocked() error {
 	if s.path == "" {
 		return nil
@@ -483,6 +559,12 @@ func (s *SeenAffinity) rewriteLocked() error {
 	}
 	s.lines = len(s.order)
 	s.dirty = false
+	// The full set is durable, so any earlier lost write is now covered. A
+	// marker left behind only makes the next start degrade and rewrite once
+	// more; it never hides a lost write.
+	if err := os.Remove(s.dirtyPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("session state: remove %s: %v; the next start will rewrite once more", s.dirtyPath(), err)
+	}
 	return nil
 }
 

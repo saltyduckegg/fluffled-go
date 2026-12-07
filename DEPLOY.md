@@ -638,7 +638,12 @@ a persisted set of the affinities it has already placed.
   malformed data line keeps its valid entries and is compacted, but also
   degrades the run, because the lost line may have held a known affinity. A
   marker that cannot be written also degrades the run, since a later lost state
-  file could then be mistaken for a first enable. A changed
+  file could then be mistaken for a first enable. A runtime write failure — a
+  failed append or rewrite while the node serves — records an empty
+  `<path>.dirty` marker beside the state file, so the next start is degraded too:
+  the file on disk is valid but stale, and every affinity not yet placed is
+  treated as moved until a successful full rewrite persists the current set and
+  removes the marker. A changed
   `session_salt` also starts a fresh header. In each of those cases the run is
   degraded: for the rest of that process every affinity not yet placed is treated
   as moved (summarized, or `503`), so a damaged cache cannot leak a raw prefix;
@@ -647,8 +652,8 @@ a persisted set of the affinities it has already placed.
   run, and the run stays degraded the same way. An unusable path — a missing
   parent directory, a permission or stat error, or a directory at the path — also
   disables persistence and keeps the run degraded, so nothing is first-placed
-  raw. Rotating the salt means draining the node, stopping it, and deleting both
-  the state file and its `.enabled` marker before the restart.
+  raw. Rotating the salt means draining the node, stopping it, and deleting the
+  state file and its `.enabled` and `.dirty` markers before the restart.
 - **The set is bounded.** After 16 384 placements the oldest affinity is
   forgotten. A conversation that returns after that many newer affinities is
   first-placed, the same as a brand-new one.

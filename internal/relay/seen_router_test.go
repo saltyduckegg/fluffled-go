@@ -254,7 +254,6 @@ func TestSeenAffinityRestartIsMoved(t *testing.T) {
 		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
 		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"tail-1"},` +
 		`{"role":"user","content":"tail-2"},{"role":"user","content":"tail-3"}]}`
-	path := filepath.Join(t.TempDir(), "session-state.jsonl")
 
 	place := func(t *testing.T, n *seenNode, e *edge.Edge) {
 		t.Helper()
@@ -264,6 +263,7 @@ func TestSeenAffinityRestartIsMoved(t *testing.T) {
 	}
 
 	t.Run("no compactor", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "session-state.jsonl")
 		b := newHubRig(t, "hub-b", 0.9, 0.5,
 			[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, nil)
 		laptopUp := newUpstream(http.StatusOK)
@@ -314,6 +314,7 @@ func TestSeenAffinityRestartIsMoved(t *testing.T) {
 	})
 
 	t.Run("with compactor", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "session-state.jsonl")
 		var calls int32
 		b := newHubRig(t, "hub-b", 0.9, 0.5,
 			[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}},

@@ -117,8 +117,11 @@ degraded (every affinity not yet placed is treated as moved), and the affinities
 a damaged file lost stay lost; a state file with a malformed data line keeps its
 valid entries and is compacted, but also runs degraded because the lost line may
 have held a known affinity; a marker that cannot be written also degrades the
-run, since a later lost state file could then look like a first enable; an
-unusable state path (a missing parent
+run, since a later lost state file could then look like a first enable; a runtime
+state-file write failure (a failed append or rewrite) records an empty
+`<path>.dirty` marker beside the file, so the next start runs degraded and every
+not-yet-placed affinity is moved until a successful full rewrite clears it, even
+if the file on disk is valid but stale; an unusable state path (a missing parent
 directory, a permission or stat error, a directory at the path) disables
 persistence and also runs that process degraded, so nothing is first-placed raw;
 a missing or empty file is a fresh set that is not degraded only on first
