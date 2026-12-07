@@ -1223,6 +1223,13 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			// An unmarked 409 or draining 503 may be an old hub or an upstream
 			// response, so it is treated as possibly served and retried as a
 			// move.
+			//
+			// This hub answered for an account it had already placed, and the
+			// client will be retried elsewhere. A retry that keeps that
+			// account reports no placement of its own, so print this hub's
+			// placement now. When no retry is possible the final path below
+			// prints it and the duplicate is suppressed.
+			r.logPlacement(key, session, conversation, placementHdr, prevServing)
 			first := notServed && (resp.StatusCode == http.StatusConflict ||
 				(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != ""))
 			var next string

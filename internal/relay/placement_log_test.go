@@ -114,6 +114,29 @@ func TestEntryLogsFirstPlacementFromHub(t *testing.T) {
 	if placeLine == "" || strings.Contains(placeLine, "pace=0.0000") {
 		t.Fatalf("placement line = %q; want the candidates' and selected node's real pace", placeLine)
 	}
+	// The selected node's pace is its own, not the hub's or a default: compare
+	// it with the same node's candidate row.
+	paceOf := func(seg string) string {
+		i := strings.Index(seg, "pace=")
+		if i < 0 {
+			return ""
+		}
+		rest := seg[i+len("pace="):]
+		if j := strings.IndexAny(rest, " ]"); j >= 0 {
+			return rest[:j]
+		}
+		return rest
+	}
+	candAt := strings.Index(placeLine, "node-c month=")
+	selAt := strings.Index(placeLine, "selected=node-c")
+	if candAt < 0 || selAt < 0 {
+		t.Fatalf("placement line = %q; want a node-c candidate and a selected node-c", placeLine)
+	}
+	candPace := paceOf(placeLine[candAt:])
+	selPace := paceOf(placeLine[selAt:])
+	if candPace == "" || selPace != candPace {
+		t.Fatalf("selected pace = %q; want the candidate node-c's own pace %q", selPace, candPace)
+	}
 }
 
 // When the hub's draw picks the entry node, the entry logs the local placement
@@ -880,6 +903,98 @@ func TestPlacementDedupesPrecisionOnlyDifference(t *testing.T) {
 	}
 }
 
+// A first placement the entry retries on the other hub keeps the first hub's
+// placement line; the retry's repeat is suppressed, while a different placement
+// on the retry logs its own line.
+func TestRetriedFirstPlacementKeepsPlacementLine(t *testing.T) {
+	newSummary := func(node string) placementSummary {
+		return placementSummary{
+			Owner: "hub-a", Kind: placementKindFirst, Reason: "weighted pace 0.0321 weight=0.0652 share=100%",
+			Candidates: []placementNode{
+				placementTestNode(node, 73, "2026-12-12", 0.0321, 0.27, true, ""),
+			},
+			Selected: placementTestNode(node, 73, "2026-12-12", 0.0321, 0.27, true, ""),
+		}
+	}
+	newRouter := func(first, second placementSummary) *NodeRouter {
+		linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return placementResponse(http.StatusConflict, first.Selected.ID, first), nil
+		})}
+		linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return placementResponse(http.StatusOK, second.Selected.ID, second), nil
+		})}
+		r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(), nil)
+		r.SessionHeader = "X-Opencode-Session"
+		r.Cache.Put("hub-a", statusAt(0.80, 0.20))
+		r.Cache.Put("hub-b", statusAt(0.10, 0.90))
+		r.store("ses_retry_0011223344", &sessionRecord{
+			OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1,
+		})
+		return r
+	}
+	newReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("X-Opencode-Session", "ses_retry_0011223344")
+		return req
+	}
+
+	t.Run("same placement is logged once", func(t *testing.T) {
+		buf := captureLog(t)
+		summary := newSummary("node-c")
+		r := newRouter(summary, summary)
+		if !r.Forward(httptest.NewRecorder(), newReq(), []byte(`{}`), "hub-a") {
+			t.Fatal("Forward did not handle the retry")
+		}
+		if n := strings.Count(buf.String(), "router: place session=ses_retry_0011223344"); n != 1 {
+			t.Fatalf("placement lines = %d; want 1 after the retry: %q", n, buf.String())
+		}
+	})
+
+	t.Run("different placement logs its own line", func(t *testing.T) {
+		buf := captureLog(t)
+		r := newRouter(newSummary("node-c"), newSummary("node-b"))
+		if !r.Forward(httptest.NewRecorder(), newReq(), []byte(`{}`), "hub-a") {
+			t.Fatal("Forward did not handle the retry")
+		}
+		logs := buf.String()
+		if n := strings.Count(logs, "router: place session=ses_retry_0011223344"); n != 2 {
+			t.Fatalf("placement lines = %d; want one per placement: %q", n, logs)
+		}
+		if !strings.Contains(logs, "selected=node-c") || !strings.Contains(logs, "move node-c -> node-b") {
+			t.Fatalf("log = %q; want the first placement and the retry's move", logs)
+		}
+	})
+}
+
+// With no other hub to retry on, the placement line is printed exactly once on
+// the refusal path.
+func TestUnretriedPlacementLogsOnce(t *testing.T) {
+	buf := captureLog(t)
+	summary := placementSummary{
+		Owner: "hub-a", Kind: placementKindFirst, Reason: "weighted pace 0.0321 weight=0.0652 share=100%",
+		Selected: placementTestNode("node-c", 73, "2026-12-12", 0.0321, 0.27, true, ""),
+	}
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return placementResponse(http.StatusConflict, "node-c", summary), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(), nil)
+	r.SessionHeader = "X-Opencode-Session"
+	const key = "ses_unretried_0011223344"
+	r.store(key, &sessionRecord{OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", key)
+	rec := httptest.NewRecorder()
+	if !r.Forward(rec, req, []byte(`{}`), "hub-a") {
+		t.Fatal("Forward did not handle the refusal")
+	}
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d; want the first hub's 409", rec.Code)
+	}
+	if n := strings.Count(buf.String(), "router: place session="+key); n != 1 {
+		t.Fatalf("placement lines = %d; want 1: %q", n, buf.String())
+	}
+}
+
 // A failover can reach a hub that has no affinity for the session and reports a
 // first placement; the entry still renders the serving-node move pair.
 func TestEntryLogsFailoverFirstSummaryAsMove(t *testing.T) {
@@ -1102,5 +1217,43 @@ func TestPlacementLogFullAffinityAndConversation(t *testing.T) {
 	}
 	if strings.Contains(logs, affinity[:8]+" ") || strings.Contains(logs, sentinel) {
 		t.Fatalf("log = %q; want the full affinity and no payload", logs)
+	}
+}
+
+// A fallback lists the serving hub exactly once, including when the decision it
+// replaces was a kept one that read no pool (candidates nil) and when the
+// inherited candidate list already names the hub.
+func TestFallbackSummaryListsServingHubOnce(t *testing.T) {
+	now := time.Now()
+	self := statusEntry{s: statusAt(0.50, 0.50), at: now}
+	for _, tc := range []struct {
+		name       string
+		candidates []placementNode
+	}{
+		{"kept decision read no pool", nil},
+		{"pool already named the hub", []placementNode{
+			placementTestNode("hub", 50, "2027-01-01", 0.0500, 0.50, true, ""),
+			placementTestNode("peer", 90, "2027-01-01", 0.0100, 0.90, true, ""),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Hub{ID: "hub", KeyID: "hub", targetPct: 0.90}
+			s := h.fallbackSummaryFor("peer", 0.1000, tc.candidates, self, true, "peer unreachable")
+			seen := 0
+			for _, c := range s.Candidates {
+				if c.ID == "hub" {
+					seen++
+					if c.Month == nil {
+						t.Fatalf("candidates = %+v; serving hub has no metrics", s.Candidates)
+					}
+				}
+			}
+			if seen != 1 {
+				t.Fatalf("candidates = %+v; serving hub listed %d times, want exactly once", s.Candidates, seen)
+			}
+			if s.Selected.ID != "hub" || s.New != "hub" {
+				t.Fatalf("summary = %+v; want the hub that served", s)
+			}
+		})
 	}
 }
