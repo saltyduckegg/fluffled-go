@@ -32,7 +32,7 @@ the node serves locally.
 | Moment | What happens |
 |---|---|
 | New session | draws a non-draining hub as owner by pace (highest pace ×2); the owner draws its pool by pace (highest pace ×2), including the entry node, and the entry node serves locally when drawn |
-| Same session later | sticks to its owner hub; only a plan-spent `429` or a failed/unreachable account moves it |
+| Same session later | sticks to its owner hub; only a plan-spent `429` moves it, and a hub-owned session also fails over when its owner hub is unreachable |
 | Context collapses (>50%) | that conversation compacted; the session stays on its account |
 | A plan is spent (`429`) | the session may move to another account, or once to the other hub |
 | Burst rate limit (`rate_limit_error`) | passed through unchanged; waiting clears it |

@@ -121,8 +121,9 @@ existing config loads, but they no longer affect placement or moves: the weighte
 pace draw below replaced the probabilistic move decision. A new session draws a
 reachable hub as its owner, weighted by pace; the owner draws the serving account
 from its pool, including the entry node, weighted by pace, with the highest-pace
-account doubled. An existing session only moves when its plan is spent or its
-account fails; a client-side context collapse keeps the same account.
+account doubled. An existing session only moves when its plan is spent, or, for
+a session owned by a hub, when its owner hub becomes unreachable; a client-side
+context collapse keeps the same account.
 
 A request that reaches the hub from a node is placed there too: the hub scores
 itself and every connected peer by pace and draws by weight. A new session may
@@ -423,9 +424,9 @@ session, transport is the path the request takes to reach it.
   peer hub's own key. It is not recursive: every node is expected to connect to
   both hubs, so there is no need to import the peer's downstream nodes.
 - **Existing session.** It stays on its owner hub while that link is healthy.
-  Only a plan-spent `429` (or a failed/unreachable account) moves it; a
-  client-side context collapse keeps the same account and only resends the
-  conversation it already has.
+  A plan-spent `429` moves a locally served session; a hub-owned session also
+  fails over when its owner hub is unreachable. A client-side context collapse
+  keeps the same account and only resends the conversation it already has.
 - **Failover.** When the owner link is down or unhealthy, the node
   promotes the other hub and increments the epoch (`<boot>-<counter>`). The
   request carries `Home` (the old owner) and `Served-By` (the account that last
@@ -478,12 +479,12 @@ first placement and a hub-peer egress are never summarized.
 
 - The summary covers a fixed cut and is cached per conversation. Later turns
   resend the same prefix plus new messages, so the cached summary is reused as
-  long as that prefix is byte-identical; only a client-side compaction (a
-  different prefix) pays for a new summary. A subagent shares its parent's
-  affinity id but has its own conversation id, so its short prompt neither
-  replaces the parent's summary nor triggers a move. It also has its own owner
-  and epoch, so it can run on a different node or hub from its parent and does
-  not follow the parent when the parent moves.
+  long as that prefix is byte-identical; only a different prefix (a client-side
+  compaction) of a conversation that already moved pays for a new summary. A
+  subagent shares its parent's affinity id but has its own conversation id, so
+  its short prompt neither replaces the parent's summary nor triggers a move. It
+  also has its own owner and epoch, so it can run on a different node or hub from
+  its parent and does not follow the parent when the parent moves.
 - The rewrite stays on for a conversation that moved: the node marks its later
   turns and the hub reuses or rebuilds the summary, so the original prefix does
   not come back even after the cache evicts it. Move and placement state are per

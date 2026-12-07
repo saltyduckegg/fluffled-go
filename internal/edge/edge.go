@@ -141,13 +141,14 @@ func Subagent(h http.Header) bool {
 type Forwarder interface {
 	// Target is where the session belongs; "" means here. affinity is the
 	// account key that a session and its subagents share; conversation is the
-	// one conversation whose context growth is being tracked. subagent is true
-	// for a child conversation, which gets its own placement so it need not
-	// follow the parent's moves. moved reports that an existing conversation is
-	// being moved off the account that served it. blocked reports that an
-	// existing conversation cannot continue on any account this node can reach;
-	// the edge must refuse it rather than serve the raw prefix with the local
-	// key.
+	// one conversation being placed. tokens is accepted for compatibility and
+	// ignored: a client-side compaction no longer moves a session. subagent is
+	// true for a child conversation, which gets its own placement so it need
+	// not follow the parent's moves. moved reports that an existing
+	// conversation is being moved off the account that served it. blocked
+	// reports that an existing conversation cannot continue on any account this
+	// node can reach; the edge must refuse it rather than serve the raw prefix
+	// with the local key.
 	Target(affinity, conversation string, tokens int, subagent bool) (peer string, moved bool, blocked bool)
 	// Failover is called after a 429 that is not the burst limiter: the plan is
 	// spent, so the conversation may move.

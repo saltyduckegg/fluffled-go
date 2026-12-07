@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -875,14 +876,16 @@ func TestHubMoveLogsOldAndNewPace(t *testing.T) {
 }
 
 // A client-side compaction is not a quota move: the session keeps the account
-// that was serving it, even when another account has more room.
+// that was serving it, even when that account is nearly out of headroom and
+// another account has more room. It only moves after the account actually
+// refuses the request with a plan-spent 429.
 func TestCompactionDoesNotMoveTheSession(t *testing.T) {
 	buf := captureLog(t)
 	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return statusResponse(10, 0.90), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.50, 0.50), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	const key = "ses_compaction_0011223344"
@@ -918,6 +921,52 @@ func TestCompactionKeepsAHubOwnedSession(t *testing.T) {
 	owner, moved, blocked := r.Target("ses_hub_0011223344", "conv", 100, false)
 	if owner != "hub-a" || moved || blocked {
 		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-a, stayed", owner, moved, blocked)
+	}
+}
+
+// A client-side compaction of a hub-owned session served by a remote node
+// reaches that same node with the client's body and no summary call.
+func TestCompactionKeepsHubOwnedSessionOnRemoteAccount(t *testing.T) {
+	var calls int32
+	comp := countingCompactor(t, &calls)
+	a := newHubRig(t, "hub-a", 0.50, 0.90, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "la"},
+		{ID: "node-c", Kind: config.KindNode, Token: "nca"},
+	}, comp)
+	laptop := newNodeRig(t, "laptop", 0.50, 0.50, hubConn{a, "la"})
+	nodeC := newNodeRig(t, "node-c", 0.10, 0.90, hubConn{a, "nca"})
+
+	const session = "ses_hub_remote_0011223344"
+	laptop.router.store(session, &sessionRecord{
+		OwnerHub: "hub-a", HomeHub: "hub-a", ServingKey: "node-c",
+		Served: map[string]string{session: "node-c"}, ServedOrder: []string{session},
+		Boot: laptop.router.boot, Epoch: 1, LastSeen: time.Now(),
+	})
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"tail-1"}]}`
+
+	rec := laptop.do(session, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %q; want node-c to serve", rec.Code, rec.Body.String())
+	}
+	select {
+	case got := <-nodeC.up.bodies:
+		if string(got) != body {
+			t.Fatalf("remote upstream body = %q; want the client's body", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("node-c did not serve the hub-owned session")
+	}
+	select {
+	case got := <-laptop.up.bodies:
+		t.Fatalf("laptop upstream served %q; the session stayed on node-c", got)
+	default:
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor calls = %d; a compaction must not summarize", got)
+	}
+	if rec, _ := laptop.router.snapshot(session); rec.OwnerHub != "hub-a" || rec.Epoch != 1 || rec.moved(session) {
+		t.Fatalf("record = %+v; want the session left on hub-a/node-c", rec)
 	}
 }
 
