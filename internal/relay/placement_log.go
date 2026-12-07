@@ -3,6 +3,7 @@ package relay
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/saltyduckegg/fluffled-go/internal/health"
@@ -48,7 +49,7 @@ type placementSummary struct {
 
 // placementNodeMetrics builds a candidate from a status the hub already read.
 func placementNodeMetrics(name string, e statusEntry, pace float64, reason string) placementNode {
-	month := int(e.s.MonthlyPct * 100)
+	month := int(math.Round(e.s.MonthlyPct * 100))
 	reset := e.s.ResetAt.Format("2006-01-02")
 	headroom := e.s.Headroom
 	usable := health.Usable(e.s, 0.02)

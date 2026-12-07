@@ -591,6 +591,23 @@ func (h *Hub) fallbackSummaryFor(target string, oldPace float64, candidates []pl
 	} else {
 		s.Selected = placementNode{ID: h.SelfID()}
 	}
+	// The hub that served is a candidate even when the decision it replaces was
+	// a kept one that never read the pool: the line must still carry the
+	// serving account's metrics.
+	if s.Selected.ID != "" {
+		found := false
+		for _, c := range s.Candidates {
+			if c.ID == s.Selected.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			next := make([]placementNode, 0, len(s.Candidates)+1)
+			next = append(next, s.Candidates...)
+			s.Candidates = append(next, s.Selected)
+		}
+	}
 	return s
 }
 
@@ -1478,9 +1495,6 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 	if !ok {
 		return true, false, "peer refused preparation"
 	}
-	// The placement header must be on a response the peer really writes; a
-	// prepare refusal above must not look like a completed placement.
-	attachPlacement(w, r, summary)
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://"+id+r.URL.RequestURI(), bytes.NewReader(next))
 	if err != nil {
 		return false, false, "peer unreachable"
@@ -1520,6 +1534,9 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 			orig := resp.Body
 			resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
 			log.Printf("hub: %s %s %q hit a burst limit; passing it through", sessionFields(session, conversation), l.kind, id)
+			// The peer really wrote this response, so the placement it was
+			// chosen by is the one the caller reads.
+			attachPlacement(w, r, summary)
 			writeResponse(w, resp)
 			return true, true, ""
 		}
@@ -1528,6 +1545,7 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 		return false, true, "peer rate limited"
 	}
 	log.Printf("hub: %s relayed to %s %q -> %d", sessionFields(session, conversation), l.kind, id, resp.StatusCode)
+	attachPlacement(w, r, summary)
 	writeResponse(w, resp)
 	return true, true, ""
 }

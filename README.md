@@ -62,8 +62,9 @@ router: place session=ses_db48... owner=hub-a candidates=[hub-a month=3% reset=2
 
 A move adds the serving-node pair and both paces before the candidates, e.g.
 `router: place session=ses_db48... owner=hub-a move node-c -> node-b old_pace=0.0321 new_pace=0.0297 reason=serving account moved; candidates=[...] selected=node-b ...`.
-The line is printed once per new placement; a sticky session and an older hub
-that does not report its result produce no such line. An older hub returns its
+Every forwarded request asks for the result, so a sticky turn is reported too
+when the hub actually moves it; only a sticky turn the hub keeps and an older
+hub that does not report its result add no such line. An older hub returns its
 usual status for the pool query, and the node falls back to comparing the
 gateway alone.
 

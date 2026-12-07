@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -65,7 +66,7 @@ func TestEntryLogsFirstPlacementFromHub(t *testing.T) {
 	a, b := newTwoHubs(t,
 		[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "la"}, {ID: "node-c", Kind: config.KindNode, Token: "nca"}},
 		[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}, {ID: "node-c", Kind: config.KindNode, Token: "ncb"}},
-		nil, nil, 0.5, 0.5,
+		nil, nil, 0.10, 0.80,
 	)
 	laptop := newNodeRig(t, "laptop", 0.5, 0.5, hubConn{a, "la"}, hubConn{b, "lb"})
 	a.hub.Rnd = func() float64 { return 0 }
@@ -103,6 +104,15 @@ func TestEntryLogsFirstPlacementFromHub(t *testing.T) {
 	}
 	if strings.Contains(logs, sentinel) {
 		t.Fatalf("log contains the request body: %q", logs)
+	}
+	var placeLine string
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, "router: place session="+session) {
+			placeLine = line
+		}
+	}
+	if placeLine == "" || strings.Contains(placeLine, "pace=0.0000") {
+		t.Fatalf("placement line = %q; want the candidates' and selected node's real pace", placeLine)
 	}
 }
 
@@ -318,6 +328,43 @@ func summaryBody() []byte {
 		`{"role":"user","content":"e"},{"role":"user","content":"f"}]}`)
 }
 
+// A refused fallback wrote no response from the peer, so it must not carry the
+// failed peer's placement summary on its 503.
+func TestRefusedFallbackCarriesNoPlacement(t *testing.T) {
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		edge:      newEdge(t, "hub", up.srv.URL),
+		targetPct: 0.90,
+		status:    hubStatus(0.50, 0.50),
+		affinity:  map[string]string{},
+		cached:    map[string]statusEntry{"peer": {s: statusAt(0.10, 0.90), at: time.Now()}},
+		links: map[string]*link{"peer": {kind: config.KindNode, tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, io.ErrUnexpectedEOF
+		})}},
+	}
+	intended := &placementSummary{
+		Owner: "hub", Kind: placementKindFirst, Reason: "weighted pace 0.0500",
+		Candidates: []placementNode{placementTestNode("peer", 90, "2027-01-01", 0.10, 0.10, true, "")},
+		Selected:   placementTestNode("peer", 90, "2027-01-01", 0.10, 0.10, true, ""),
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s")
+	req.Header.Set(edge.HeaderWantPlacement, "1")
+	rec := httptest.NewRecorder()
+
+	h.serveTarget(rec, req, "s", "c", summaryBody(), "peer", false, true, statusEntry{}, false, "", -1, intended)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want the refused fallback 503", rec.Code)
+	}
+	if got := rec.Header().Get(edge.HeaderPlacement); got != "" {
+		t.Fatalf("refused fallback carried placement %q", got)
+	}
+}
+
 // A peer that fails after selection is a fallback to the hub; the summary must
 // name the hub that served, never the failed peer.
 func TestHubFallbackCarriesPlacementSummary(t *testing.T) {
@@ -363,6 +410,15 @@ func TestHubFallbackCarriesPlacementSummary(t *testing.T) {
 	}
 	if summary.MoveReason != "peer unreachable" {
 		t.Fatalf("move reason = %q; want peer unreachable", summary.MoveReason)
+	}
+	foundHub := false
+	for _, c := range summary.Candidates {
+		if c.ID == "hub" {
+			foundHub = true
+		}
+	}
+	if !foundHub {
+		t.Fatalf("candidates = %+v; want the serving hub listed", summary.Candidates)
 	}
 }
 
@@ -509,6 +565,12 @@ func TestEntryLogsFailoverMoveOnce(t *testing.T) {
 	if n := strings.Count(logs, "router: place session="+key); n != 1 {
 		t.Fatalf("placement lines = %d; want 1: %q", n, logs)
 	}
+	if strings.Contains(logs, "old_pace=unknown") {
+		t.Fatalf("log = %q; the old side's pace was not filled from the entry cache", logs)
+	}
+	if !strings.Contains(logs, "old_pace=0.02") {
+		t.Fatalf("log = %q; want the old node's cached pace", logs)
+	}
 }
 
 // A sticky session never repeats a placement, even when the hub repeats the
@@ -589,6 +651,10 @@ func TestPlacementCandidatesCarryReasons(t *testing.T) {
 	}
 	if c := byID["node-drain"]; c.Month == nil || c.Reason != "draining" {
 		t.Fatalf("draining candidate = %+v; want metrics and reason=draining", c)
+	}
+	wantPace := health.Pace(h.cached["node-c"].s, h.targetPct, time.Now())
+	if c := byID["node-c"]; c.Pace == nil || math.Abs(*c.Pace-wantPace) > 1e-6 {
+		t.Fatalf("candidate node-c pace = %v; want %.6f", c.Pace, wantPace)
 	}
 
 	line := h.placementSummaryFor(placementKindFirst, p, "").line()
@@ -674,8 +740,8 @@ func TestForgedPlacementHeadersAreStripped(t *testing.T) {
 	if sawPlacement != "" {
 		t.Fatalf("hub saw forged %s = %q", edge.HeaderPlacement, sawPlacement)
 	}
-	if sawWant != "" {
-		t.Fatalf("sticky request sent %s = %q", edge.HeaderWantPlacement, sawWant)
+	if sawWant != "1" {
+		t.Fatalf("router sent %s = %q; want 1 on every forwarded request", edge.HeaderWantPlacement, sawWant)
 	}
 	if headerHasPrefix(rec.Header(), "X-Fluffle-") {
 		t.Fatalf("client saw internal headers: %v", rec.Header())
@@ -837,8 +903,8 @@ func TestEntryLogsFailoverFirstSummaryAsMove(t *testing.T) {
 	r.store(key, &sessionRecord{
 		OwnerHub: "hub-b", HomeHub: "hub-a", ServingKey: "node-c",
 		Served: map[string]string{key: "node-c"}, Sent: map[string]bool{key: true},
-		PlacementWanted: true, MoveReason: "owner hub unreachable",
-		Boot: r.boot, Epoch: 2,
+		MoveReason: "owner hub unreachable",
+		Boot:       r.boot, Epoch: 2,
 	})
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", key)
@@ -861,6 +927,12 @@ func TestEntryLogsFailoverFirstSummaryAsMove(t *testing.T) {
 	if n := strings.Count(logs, "router: place session="+key); n != 1 {
 		t.Fatalf("placement lines = %d; want 1: %q", n, logs)
 	}
+	if strings.Contains(logs, "old_pace=unknown") {
+		t.Fatalf("log = %q; the old side's pace was not filled from the entry cache", logs)
+	}
+	if !strings.Contains(logs, "old_pace=0.02") {
+		t.Fatalf("log = %q; want the old node's cached pace", logs)
+	}
 }
 
 // A failover whose first summary selects the same serving node is not a new
@@ -881,8 +953,8 @@ func TestEntryKeepsFailoverWithSameServingNodeLogFree(t *testing.T) {
 	r.store(key, &sessionRecord{
 		OwnerHub: "hub-b", HomeHub: "hub-a", ServingKey: "node-c",
 		Served: map[string]string{key: "node-c"}, Sent: map[string]bool{key: true},
-		PlacementWanted: true, MoveReason: "owner hub unreachable",
-		Boot: r.boot, Epoch: 2,
+		MoveReason: "owner hub unreachable",
+		Boot:       r.boot, Epoch: 2,
 	})
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", key)
@@ -896,6 +968,104 @@ func TestEntryKeepsFailoverWithSameServingNodeLogFree(t *testing.T) {
 	}
 	if !strings.Contains(logs, "router: session="+key+" laptop -> hub-b -> node-c answered 200") {
 		t.Fatalf("log = %q; want the hop line", logs)
+	}
+}
+
+// The summary's month rounds the same way the hub's %.0f prints it.
+func TestPlacementMonthRoundsLikeHub(t *testing.T) {
+	st := health.Status{MonthlyPct: 0.296, ResetAt: time.Now().Add(24 * time.Hour), Headroom: 0.5}
+	n := placementNodeMetrics("node", statusEntry{s: st}, 0.05, "")
+	if n.Month == nil || *n.Month != 30 {
+		t.Fatalf("month = %v; want 30 for 29.6%%", n.Month)
+	}
+}
+
+// A sticky turn asks the hub for its placement, so a hub move that was not
+// predicted on the entry is still visible.
+func TestStickyTurnLogsHubMove(t *testing.T) {
+	buf := captureLog(t)
+	summary := placementSummary{
+		Owner: "hub", Kind: placementKindMove, Reason: "weighted pace 0.0297 weight=0.0594 share=100%",
+		Candidates: []placementNode{
+			placementTestNode("node-b", 73, "2026-12-12", 0.0297, 0.27, true, ""),
+		},
+		Selected:   placementTestNode("node-b", 73, "2026-12-12", 0.0297, 0.27, true, ""),
+		Old:        "node-c",
+		New:        "node-b",
+		OldPace:    floatPtr(0.0321),
+		NewPace:    floatPtr(0.0297),
+		MoveReason: "serving account moved",
+	}
+	var sawWant string
+	link := &HubLink{ID: "hub", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		sawWant = req.Header.Get(edge.HeaderWantPlacement)
+		if sawWant != "1" {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+		}
+		return placementResponse(http.StatusOK, "node-b", summary), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(), nil)
+	r.SessionHeader = "X-Opencode-Session"
+	const key = "ses_sticky_move_0011223344"
+	r.store(key, &sessionRecord{
+		OwnerHub: "hub", HomeHub: "hub",
+		Served: map[string]string{key: "node-c"}, Sent: map[string]bool{key: true},
+		Boot: r.boot, Epoch: 1,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", key)
+	if !r.Forward(httptest.NewRecorder(), req, []byte(`{}`), "hub") {
+		t.Fatal("Forward did not handle the sticky request")
+	}
+	if sawWant != "1" {
+		t.Fatalf("sticky outbound %s = %q; want 1", edge.HeaderWantPlacement, sawWant)
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "router: place session="+key+" owner=hub move node-c -> node-b") {
+		t.Fatalf("log = %q; want the hub move on a sticky turn", logs)
+	}
+}
+
+// A fallback's own move reason is more specific than the entry's pending
+// compaction reason, so it must survive.
+func TestEntryKeepsFallbackMoveReason(t *testing.T) {
+	buf := captureLog(t)
+	summary := placementSummary{
+		Owner: "hub-a", Kind: placementKindFallback, Reason: "peer unreachable",
+		Candidates: []placementNode{
+			placementTestNode("node-c", 42, "2026-12-20", 0.1000, 0.95, true, ""),
+			placementTestNode("hub-a", 50, "2027-01-01", 0.0500, 0.50, true, ""),
+		},
+		Selected:   placementTestNode("hub-a", 50, "2027-01-01", 0.0500, 0.50, true, ""),
+		Old:        "node-c",
+		New:        "hub-a",
+		OldPace:    floatPtr(0.0321),
+		NewPace:    floatPtr(0.0500),
+		MoveReason: "peer unreachable",
+	}
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return placementResponse(http.StatusOK, "hub-a", summary), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(), nil)
+	r.SessionHeader = "X-Opencode-Session"
+	const key = "ses_fallback_reason_0011223344"
+	r.store(key, &sessionRecord{
+		OwnerHub: "hub-a", HomeHub: "hub-a", ServingKey: "laptop",
+		Served: map[string]string{key: "laptop"}, Sent: map[string]bool{key: true},
+		Moved: map[string]bool{key: true}, MovedOrder: []string{key},
+		MoveReason: "local key unusable", Boot: r.boot, Epoch: 1,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", key)
+	if !r.Forward(httptest.NewRecorder(), req, []byte(`{}`), "hub-a") {
+		t.Fatal("Forward did not handle the request")
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "reason=peer unreachable; candidates=[") {
+		t.Fatalf("log = %q; want the fallback's own reason", logs)
+	}
+	if strings.Contains(logs, "reason=local key unusable;") {
+		t.Fatalf("log = %q; the entry's pending reason overwrote the fallback", logs)
 	}
 }
 

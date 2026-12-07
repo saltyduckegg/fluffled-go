@@ -56,10 +56,6 @@ type sessionRecord struct {
 	Boot        string            // this node process's random boot id
 	Epoch       uint64            // owner changes
 	LastSeen    time.Time
-	// PlacementWanted marks a request that may cause a new placement even
-	// though it is not a first or moved conversation, such as after an owner
-	// failover that kept the previous serving account.
-	PlacementWanted bool
 	// MoveReason is why the pending placement moves; it is printed once on the
 	// placement line and then cleared.
 	MoveReason string
@@ -582,16 +578,6 @@ func (r *NodeRouter) cachedPace(id string) float64 {
 	return health.Pace(s, r.TargetPct, time.Now())
 }
 
-// wantsPlacement reports whether a forwarded request may cause a new
-// placement. A first conversation, a moved conversation and an owner failover
-// can all change the serving account; a sticky turn cannot.
-func wantsPlacement(rec sessionRecord, conversation string) bool {
-	if rec.Served[conversation] == "" && !rec.Sent[conversation] {
-		return true
-	}
-	return rec.moved(conversation) || rec.MovedAll || rec.PlacementWanted
-}
-
 // claimPlacementLine renders a placement line with the session's pending move
 // reason and claims it under the router lock. The fingerprint is the summary as
 // it prints, with the entry-side old side blanked, so a repeated raw summary
@@ -688,7 +674,10 @@ func (r *NodeRouter) placementLine(summary placementSummary, prevServing, moveRe
 			p := *summary.Selected.Pace
 			summary.NewPace = &p
 		}
-		if moveReason != "" {
+		if moveReason != "" && (summary.Kind == placementKindMove || summary.MoveReason == "") {
+			// A hub move's selection reason is generic; the entry knows why
+			// this session left its account (compaction, failover). A fallback
+			// has its own, more specific reason and keeps it.
 			summary.MoveReason = moveReason
 		}
 		return summary.line(), fingerprint, summary.Old
@@ -700,7 +689,6 @@ func (r *NodeRouter) placementLine(summary placementSummary, prevServing, moveRe
 // client will see.
 func (r *NodeRouter) settlePlacement(key string) {
 	r.update(key, func(rec *sessionRecord) {
-		rec.PlacementWanted = false
 		rec.MoveReason = ""
 	})
 }
@@ -930,7 +918,6 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 			rec.HomeHub = next
 		}
 		rec.OwnerHub = next
-		rec.PlacementWanted = true
 		rec.MoveReason = "owner hub unreachable"
 		rec.Epoch++
 		epoch = rec.Epoch
@@ -1071,10 +1058,11 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			if !rec.MovedAll && !rec.moved(conversation) && rec.Served[conversation] == "" && !rec.Sent[conversation] {
 				out.Header.Set(edge.HeaderNewConversation, "1")
 			}
-			if wantsPlacement(rec, conversation) {
-				out.Header.Set(edge.HeaderWantPlacement, "1")
-			}
 		}
+		// Always ask: the hub alone knows whether this turn places. A sticky
+		// turn can still become a hub move when the serving account is gone or
+		// the hub lost its affinity, and the entry must not lose that report.
+		out.Header.Set(edge.HeaderWantPlacement, "1")
 		out.Header.Set(edge.HeaderWantServedBy, "1")
 		out.Header.Set(legacyRelay, "1")
 		out.Header.Del(edge.LegacyHeaderForwarded)
@@ -1294,7 +1282,6 @@ func (r *NodeRouter) failoverTo(ctx context.Context, key, from, conversation, re
 			rec.HomeHub = next
 		}
 		rec.OwnerHub = next
-		rec.PlacementWanted = true
 		rec.MoveReason = reason
 		rec.Epoch++
 		rec.LastSeen = time.Now()
