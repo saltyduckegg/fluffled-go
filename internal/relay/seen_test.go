@@ -253,6 +253,116 @@ func TestSeenAffinityHashesIDs(t *testing.T) {
 	}
 }
 
+// TestSeenAffinityNormalizesUnterminatedTail covers a final line that lost its
+// newline (a short append or a crash): it is kept, the file is rewritten, and
+// the next append starts on its own line instead of gluing onto it.
+func TestSeenAffinityNormalizesUnterminatedTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	hasher := &SeenAffinity{seed: testSalt}
+	a, b := hasher.hash("a"), hasher.hash("b")
+	content := fmt.Sprintf("{\"v\":1,\"salt\":%q}\n{\"h\":%q}\n{\"h\":%q}",
+		seenSaltFingerprint(testSalt), a, b)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Degraded() || !s.Known("a") || !s.Known("b") {
+		t.Fatal("an unterminated final line lost entries or degraded the set")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		t.Fatal("the state file was not normalized to end with a newline")
+	}
+
+	s.Observe("c")
+	again, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Known("a") || !again.Known("b") || !again.Known("c") {
+		t.Fatal("the append after an unterminated tail was lost")
+	}
+	if again.Degraded() {
+		t.Fatal("a normalized file degraded the set")
+	}
+}
+
+// TestSeenAffinityRetriesFailedAppend covers a failed append: it marks the set
+// dirty, and the next Observe rewrites the whole set so the missed hash is
+// durable.
+func TestSeenAffinityRetriesFailedAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Observe("a")
+
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	s.Observe("b")
+	if !s.dirty {
+		t.Fatal("a failed append did not mark the set dirty")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A repeat of the same affinity must still repair the set.
+	s.Observe("b")
+	if s.dirty {
+		t.Fatal("the next Observe did not rewrite the set")
+	}
+	again, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Known("a") || !again.Known("b") {
+		t.Fatal("a failed append was never caught up on disk")
+	}
+	if again.Degraded() {
+		t.Fatal("a repaired file degraded the set")
+	}
+}
+
+// TestSeenAffinityRecreatesDeletedFile covers a state file deleted while the
+// node runs: the next append rewrites the header with the full set instead of
+// leaving a headerless file.
+func TestSeenAffinityRecreatesDeletedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Observe("a")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	s.Observe("b")
+
+	if lines := readSeenLines(t, path); len(lines) != 3 {
+		t.Fatalf("lines = %v; want a header and two entries", lines)
+	}
+	again, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Known("a") || !again.Known("b") {
+		t.Fatal("the recreated file lost an affinity")
+	}
+	if again.Degraded() {
+		t.Fatal("the recreated file degraded the set")
+	}
+}
+
 // readSeenLines returns the non-empty lines of a state file.
 func readSeenLines(t *testing.T, path string) []string {
 	t.Helper()

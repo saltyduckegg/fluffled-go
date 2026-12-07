@@ -56,6 +56,10 @@ type SeenAffinity struct {
 	order    []string        // hashes, oldest first
 	lines    int             // data lines in the file, for compaction
 	degraded bool
+	// dirty is set when an append failed. The next Observe rewrites the whole
+	// set instead of appending, so a missed hash is caught up and a partial
+	// tail cannot swallow the entry after it.
+	dirty bool
 }
 
 // OpenSeenAffinity loads the persisted affinity set at path, creating the file
@@ -162,8 +166,16 @@ func (s *SeenAffinity) load(data []byte) {
 		overCap = true
 	}
 	s.lines = dataLines
-	if skipped > 0 || duplicates > 0 || overCap {
+	// A final line without the newline separator could be a short append. It
+	// is complete here, so keep it, but rewrite the file so the next append
+	// starts on its own line instead of gluing onto it.
+	unterminated := len(data) > 0 && data[len(data)-1] != '\n'
+	if unterminated {
+		log.Printf("session state: %s: last line has no trailing newline; rewriting", s.path)
+	} else if skipped > 0 || duplicates > 0 || overCap {
 		log.Printf("session state: %s: skipped %d malformed and %d duplicate line(s); compacting", s.path, skipped, duplicates)
+	}
+	if skipped > 0 || duplicates > 0 || overCap || unterminated {
 		if err := s.rewriteLocked(); err != nil {
 			log.Printf("session state: compact %s: %v", s.path, err)
 		}
@@ -218,7 +230,8 @@ func (s *SeenAffinity) Known(key string) bool {
 // Observe records that an affinity has just been placed. The hash is appended
 // and fsynced before the placement is returned, so a crash after an account saw
 // the prefix cannot lose it. A write failure is logged; the in-memory set still
-// applies and the next successful append or compaction catches up.
+// applies and the next Observe rewrites the set, so a missed hash and any
+// partial line are caught up.
 func (s *SeenAffinity) Observe(key string) {
 	if s == nil || key == "" {
 		return
@@ -226,21 +239,38 @@ func (s *SeenAffinity) Observe(key string) {
 	h := s.hash(key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ids[h] {
-		return
-	}
-	s.ids[h] = true
-	s.order = append(s.order, h)
-	if len(s.order) > seenCap {
-		oldest := s.order[0]
-		s.order = s.order[1:]
-		delete(s.ids, oldest)
+	fresh := !s.ids[h]
+	if fresh {
+		s.ids[h] = true
+		s.order = append(s.order, h)
+		if len(s.order) > seenCap {
+			oldest := s.order[0]
+			s.order = s.order[1:]
+			delete(s.ids, oldest)
+		}
 	}
 	if s.path == "" {
 		return
 	}
-	if err := s.appendLocked(h); err != nil {
+	// An earlier append failed: write the whole set now so the missed hash is
+	// durable and any partial line is replaced instead of extended. The retry
+	// runs for a repeat of the same affinity too, not only for a new one.
+	if s.dirty {
+		if err := s.rewriteLocked(); err != nil {
+			log.Printf("session state: rewrite %s: %v", s.path, err)
+		}
+		return
+	}
+	if !fresh {
+		return
+	}
+	rewrote, err := s.appendLocked(h)
+	if err != nil {
 		log.Printf("session state: append %s: %v", s.path, err)
+		s.dirty = true
+		return
+	}
+	if rewrote {
 		return
 	}
 	s.lines++
@@ -257,26 +287,41 @@ func (s *SeenAffinity) hash(key string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// appendLocked adds one data line to the file. The caller must hold s.mu.
-func (s *SeenAffinity) appendLocked(h string) error {
+// appendLocked adds one data line to the file. The caller must hold s.mu. A
+// file that was deleted or truncated while the node runs is rewritten in full,
+// because a bare data line would leave it headerless and unreadable on the next
+// start; rewrote reports that the whole set was written instead of one line.
+func (s *SeenAffinity) appendLocked(h string) (rewrote bool, err error) {
 	f, err := os.OpenFile(s.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
-		return err
+		return false, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return false, err
+	}
+	if info.Size() == 0 {
+		_ = f.Close()
+		if err := s.rewriteLocked(); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	line, err := json.Marshal(seenLine{Hash: h})
 	if err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if _, err := f.Write(append(line, '\n')); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
-	return f.Close()
+	return false, f.Close()
 }
 
 // rewriteLocked replaces the file with the header and the retained entries. It
@@ -328,6 +373,7 @@ func (s *SeenAffinity) rewriteLocked() error {
 		return err
 	}
 	s.lines = len(s.order)
+	s.dirty = false
 	return nil
 }
 
