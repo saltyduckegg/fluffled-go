@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1127,8 +1128,11 @@ func TestSentHintFailureDoesNotMarkMoved(t *testing.T) {
 				t.Fatalf("first status = %d; want a refused redraw", first.StatusCode)
 			}
 			first.Body.Close()
-			if h.sessionMoved("sess", "") {
+			if h.sessionMoved("sess", "sess") {
 				t.Fatal("a refused redraw marked the conversation moved")
+			}
+			if got := h.maybeServed("sess", "sess"); got != "peer" {
+				t.Fatalf("maybe served = %q; want the peer that was sent the failed request", got)
 			}
 
 			fail.Store(false)
@@ -1162,6 +1166,143 @@ func TestSentHintFailureDoesNotMarkMoved(t *testing.T) {
 				t.Fatalf("compaction calls = %d; want none after a refused redraw", got)
 			}
 		})
+	}
+}
+
+// A sibling conversation can move the session affinity after a sent hint
+// failure. The failed conversation may only stay raw on the account that may
+// have seen it; any other account must receive a summary.
+func TestSentHintFailureMaybeSiblingAffinity(t *testing.T) {
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	var otherCalls int32
+	var compactCalls int32
+	otherBodies := make(chan []byte, 2)
+	h := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{
+		{ID: "laptop", Token: "la"},
+		{ID: "oldpeer", Token: "op"},
+		{ID: "other", Token: "o"},
+	}, 0.15, hubStatus(0.99, 0.01), 0.90, countingCompactor(t, &compactCalls))
+	h.ID = "hub"
+	h.KeyID = "hub"
+	h.mu.Lock()
+	h.affinity["sess"] = "oldpeer"
+	h.cached["oldpeer"] = statusEntry{s: statusAt(0.10, 0.90), key: "oldpeer", role: config.KindNode, at: time.Now()}
+	h.cached["other"] = statusEntry{s: health.Status{MonthlyPct: 0.10, Headroom: 0.90, Stale: true}, key: "other", role: config.KindNode, at: time.Now()}
+	h.mu.Unlock()
+	h.links["oldpeer"] = &link{kind: config.KindNode, tr: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		_, _ = io.ReadAll(req.Body)
+		return nil, errors.New("oldpeer reset after read")
+	})}
+	h.links["other"] = &link{kind: config.KindNode, tr: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&otherCalls, 1)
+		body, _ := io.ReadAll(req.Body)
+		otherBodies <- body
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("data: other\n\n"))}, nil
+	})}
+	sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+	defer sess.Close()
+
+	c1Body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	c2Body := `{"model":"m","messages":[{"role":"user","content":"sibling"}]}`
+	send := func(conversation, body, hint string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", "sess")
+		req.Header.Set("X-Opencode-Session-Id", conversation)
+		req.Header.Set(edge.HeaderOwner, "hub")
+		if hint != "" {
+			req.Header.Set(edge.HeaderServedBy, hint)
+		}
+		resp, err := sess.Transport().RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	first := send("c1", c1Body, "oldpeer")
+	if first.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("c1 hint failure status = %d; want a refused redraw", first.StatusCode)
+	}
+	first.Body.Close()
+	if got := h.maybeServed("sess", "c1"); got != "oldpeer" {
+		t.Fatalf("c1 maybe served = %q; want oldpeer", got)
+	}
+
+	h.mu.Lock()
+	h.cached["oldpeer"] = statusEntry{s: health.Status{MonthlyPct: 0.10, Headroom: 0.90, Stale: true}, key: "oldpeer", role: config.KindNode, at: time.Now()}
+	h.cached["other"] = statusEntry{s: statusAt(0.10, 0.90), key: "other", role: config.KindNode, at: time.Now()}
+	h.mu.Unlock()
+
+	sibling := send("c2", c2Body, "other")
+	siblingGot := readTestBody(t, sibling.Body)
+	sibling.Body.Close()
+	if sibling.StatusCode != http.StatusOK {
+		t.Fatalf("sibling status = %d; want 200 from other (body %q)", sibling.StatusCode, siblingGot)
+	}
+	h.mu.Lock()
+	aff := h.affinity["sess"]
+	h.mu.Unlock()
+	if aff != "other" {
+		t.Fatalf("affinity = %q; want the sibling's account other", aff)
+	}
+
+	hintless := send("c1", c1Body, "")
+	hintlessGot := readTestBody(t, hintless.Body)
+	hintless.Body.Close()
+	if hintless.StatusCode != http.StatusOK {
+		t.Fatalf("c1 hint-less status = %d; want 200 (body %q)", hintless.StatusCode, hintlessGot)
+	}
+	select {
+	case body := <-otherBodies:
+		if string(body) != c2Body {
+			t.Fatalf("sibling body = %q; want the raw sibling prompt", body)
+		}
+	default:
+		t.Fatal("the sibling never reached other")
+	}
+	select {
+	case body := <-otherBodies:
+		if string(body) == c1Body {
+			t.Fatal("the c1 raw prefix reached the sibling's account")
+		}
+		if !strings.Contains(string(body), "THE SUMMARY") {
+			t.Fatalf("c1 body at other = %q; want a summary", body)
+		}
+	default:
+		t.Fatal("the hint-less c1 turn never reached other")
+	}
+	if got := atomic.LoadInt32(&otherCalls); got != 2 {
+		t.Fatalf("other attempts = %d; want the sibling and the summarized c1", got)
+	}
+	if got := atomic.LoadInt32(&compactCalls); got == 0 {
+		t.Fatal("the hint-less c1 turn was not summarized")
+	}
+}
+
+// The per-conversation maybe record is bounded like the affinity and moved maps.
+func TestMaybeServedIsBounded(t *testing.T) {
+	h := &Hub{}
+	for i := 0; i < affinityCap+3; i++ {
+		h.recordMaybeServed(fmt.Sprintf("s%d", i), "", fmt.Sprintf("a%d", i))
+	}
+	h.mu.Lock()
+	n, order := len(h.maybe), len(h.maybeOrder)
+	h.mu.Unlock()
+	if n != affinityCap || order != affinityCap {
+		t.Fatalf("maybe entries = %d, order = %d; want both %d", n, order, affinityCap)
+	}
+	for i := 0; i < 3; i++ {
+		if got := h.maybeServed(fmt.Sprintf("s%d", i), ""); got != "" {
+			t.Fatalf("evicted maybe[%d] = %q; want empty", i, got)
+		}
+	}
+	last := affinityCap + 2
+	if got := h.maybeServed(fmt.Sprintf("s%d", last), ""); got != fmt.Sprintf("a%d", last) {
+		t.Fatalf("newest maybe = %q; want a%d", got, last)
 	}
 }
 

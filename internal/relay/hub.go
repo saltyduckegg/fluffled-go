@@ -58,6 +58,11 @@ type Hub struct {
 	orderSet   map[string]bool   // sessions currently in order
 	moved      map[string]bool   // session -> must be summarized on every turn
 	movedOrder []string          // sessions in the order they were marked moved
+	// maybe is the account a failed hinted serve may still have reached for one
+	// conversation. A later turn of that conversation is summarized unless it
+	// serves that same account.
+	maybe      map[string]string
+	maybeOrder []string
 	cached     map[string]statusEntry
 	draining   bool
 	compactor  *compact.Manager
@@ -911,6 +916,39 @@ func (h *Hub) sessionMoved(session, conversation string) bool {
 	return h.moved[movedKey(session, conversation)]
 }
 
+// recordMaybeServed remembers that account may have received this conversation
+// even though it did not serve: a peer that was sent the request and then
+// failed. A later turn of the conversation must be summarized before any other
+// account sees the prefix, but may stay raw on that same account.
+func (h *Hub) recordMaybeServed(session, conversation, account string) {
+	key := movedKey(session, conversation)
+	if key == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.maybe == nil {
+		h.maybe = map[string]string{}
+	}
+	if _, ok := h.maybe[key]; !ok {
+		h.maybeOrder = append(h.maybeOrder, key)
+		if len(h.maybeOrder) > affinityCap {
+			oldest := h.maybeOrder[0]
+			h.maybeOrder = h.maybeOrder[1:]
+			delete(h.maybe, oldest)
+		}
+	}
+	h.maybe[key] = account
+}
+
+// maybeServed reports the account a failed hinted serve may have reached for
+// this conversation, or "".
+func (h *Hub) maybeServed(session, conversation string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.maybe[movedKey(session, conversation)]
+}
+
 // prepare returns the body to send to the account that will serve the request.
 // A move off another account is summarized first; a session that already has a
 // summary keeps it on later turns, while any other arrival, such as a model
@@ -1231,6 +1269,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// so the new account never receives a raw prefix it has not seen. A new
 	// conversation under the same affinity is still a first placement.
 	moved := explicitMoved || h.sessionMoved(session, conversation)
+	// maybe names an account that a failed hinted serve may still have reached
+	// for this conversation even though it did not serve. Serving any other
+	// account must summarize first; serving this one may stay raw.
+	maybe := h.maybeServed(session, conversation)
 
 	// A draining hub still serves existing conversations and hub egress, but a
 	// new conversation is told to try the other hub. A new subagent under a
@@ -1251,13 +1293,18 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		if hint == h.SelfID() {
 			// A stale or egress-failed snapshot must not keep a session on
 			// this account: fall through to the re-placement below, which
-			// draws a fresh account (or refuses with the reason).
+			// draws a fresh account (or refuses with the reason). A peer that
+			// may already have the prefix forces a summary for this account.
+			selfMoved := moved || maybe != ""
 			if e, ok := h.entryOf(r.Context(), hint); ok {
 				if reason := hintUnusableReason(e); reason != "" {
 					log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), h.SelfID(), reason)
 				} else {
-					served, why := h.serveHere(w, r, session, conversation, body, moved, nil)
+					served, why := h.serveHere(w, r, session, conversation, body, selfMoved, nil)
 					if served {
+						if selfMoved {
+							h.markMoved(session, conversation)
+						}
 						h.remember(placement, "")
 					} else {
 						log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), h.SelfID(), why)
@@ -1267,8 +1314,11 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			} else {
 				// An unknown status is not proof of a bad account; keep the
 				// old hint behavior.
-				served, why := h.serveHere(w, r, session, conversation, body, moved, nil)
+				served, why := h.serveHere(w, r, session, conversation, body, selfMoved, nil)
 				if served {
+					if selfMoved {
+						h.markMoved(session, conversation)
+					}
 					h.remember(placement, "")
 				} else {
 					log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), h.SelfID(), why)
@@ -1282,9 +1332,13 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				// nothing knows enough about.
 				log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hint, reason)
 			} else {
-				handled, sent, why := h.servePeer(w, r, session, conversation, body, hint, moved, e.role == config.KindHub, nil)
+				hintMoved := moved || (maybe != "" && maybe != hint)
+				handled, sent, why := h.servePeer(w, r, session, conversation, body, hint, hintMoved, e.role == config.KindHub, nil)
 				if handled {
 					if sent {
+						if hintMoved {
+							h.markMoved(session, conversation)
+						}
 						h.remember(placement, hint)
 					} else {
 						// prepare refused: nothing was sent and no account saw
@@ -1300,11 +1354,12 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				// re-placement actually serves another account, so the move is
 				// marked by the serve below and not here. A refused
 				// re-placement leaves the conversation on the old account,
-				// which is exactly where it can recover raw.
-				// Treat it as a move: invalidate the cached status, summarize
-				// before another account sees the prefix, and exclude it from
-				// the redraw so one client request cannot try it twice. Its old
-				// pace is captured first so the move line does not lose it.
+				// which is exactly where it can recover raw. Remember which
+				// account may have it, so another conversation of the same
+				// session cannot later make it look safe elsewhere.
+				if sent {
+					h.recordMaybeServed(session, conversation, hint)
+				}
 				oldPace = h.cachedPace(hint)
 				h.mu.Lock()
 				delete(h.cached, hint)
@@ -1389,7 +1444,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// A new conversation under a known affinity is still a first placement:
 		// only the session-level target change is not enough to call it moved.
 		fromName, fromPace := h.oldSide(prev, true, -1, p)
-		targetMoved := moved || (p.Node != prev && !newConversation)
+		targetMoved := moved || (p.Node != prev && !newConversation) || (maybe != "" && p.Node != maybe)
 		var summary *placementSummary
 		if !p.Kept {
 			kind := placementKindFirst
@@ -1436,7 +1491,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		}
 	}
 	fromName, fromPace := h.oldSide("", false, -1, p)
-	h.serveTarget(w, r, session, conversation, body, p.Node, moved, true, p.Self, p.SelfOK, fromName, fromPace, h.placementSummaryFor(placementKindFirst, p, ""))
+	firstMoved := moved || (maybe != "" && p.Node != maybe)
+	h.serveTarget(w, r, session, conversation, body, p.Node, firstMoved, true, p.Self, p.SelfOK, fromName, fromPace, h.placementSummaryFor(placementKindFirst, p, ""))
 }
 
 // placeMoved places an existing session that must leave its previous account.
