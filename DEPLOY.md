@@ -99,14 +99,16 @@ monthly reset, not by raw headroom:
 `stay_bonus` is subtracted from a peer's advantage and `home_bonus` added when
 the peer is the session's home node, so a session stays put unless the peer is
 clearly further behind. `move_slope` turns the pace difference into a
-probability, capped at `move_cap`. A new session goes to the node with the
-highest pace; an existing one is only reconsidered when its context collapses.
+probability, capped at `move_cap`. A new session is placed by a weighted draw
+over the entry node and the hubs, and the owner hub repeats it over its pool;
+the account with the most headroom gets double weight. An existing session is
+only reconsidered when its context collapses.
 
 A request that reaches the hub from a node is placed there too: the hub scores
-itself and every connected peer by pace and hands the session to the best one,
-remembering the choice (up to 8192 sessions). A peer's status is read over its
-own tunnel with `GET /status`, so a node serves its whole mux over the tunnel,
-not only the proxy.
+itself and every connected peer by pace, draws by weight, and never picks the
+source node. It remembers the choice (up to 8192 sessions, first in first out).
+A peer's status is read over its own tunnel with `GET /status`, so a node serves
+its whole mux over the tunnel, not only the proxy.
 
 ## When a move is summarized
 A session keeps its full prefix while it stays on the account serving it. When
@@ -385,13 +387,16 @@ schtasks /Create /TN FluffleNode /SC ONLOGON /RL LIMITED `
 Placement and transport are separate: placement picks the account that serves a
 session, transport is the path the request takes to reach it.
 
-- **Owner.** A new session picks a reachable, non-draining hub uniformly at
-  random. The node records that hub as the owner (`X-Fluffle-Owner`), its epoch
-  and the session's home. The owner places the request by `pace` in its own
-  pool and remembers the choice (up to 8192 sessions, first in first out). It
-  logs every candidate with `month`, `reset`, `pace`, `headroom` and `usable`,
-  then the selected node and the reason. The entry node logs the full session
-  and hop chain, for example
+- **Owner.** A new session is drawn by pace from the accounts the entry node can
+  reach, its own included, with the account that has the most headroom getting
+  double weight. When the local account wins, the session stays there and is
+  served with this node's key. Otherwise the chosen hub records the owner
+  (`X-Fluffle-Owner`), its epoch and the session's home, and repeats the
+  weighted draw over its pool, skipping the source node. It remembers the
+  choice (up to 8192 sessions, first in first out) and reuses it on later turns.
+  A placement logs every candidate with `month`, `reset`, `pace`, `headroom`
+  and `usable`, then the selected node, its weight and the reason. The entry
+  node logs the full session and hop chain, for example
   `router: session=ses_db48... laptop -> hub-a -> node-c answered 200`.
 - **Pool.** A hub's pool is itself, every node directly connected to it, and the
   peer hub's own key. It is not recursive: every node is expected to connect to

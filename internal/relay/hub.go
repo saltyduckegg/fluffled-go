@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -60,6 +61,9 @@ type Hub struct {
 	cached     map[string]statusEntry
 	draining   bool
 	compactor  *compact.Manager
+	// Rnd is uniform in [0,1), injectable for tests. A nil value is
+	// deterministic and picks the heaviest candidate.
+	Rnd func() float64
 	// Status answers a node's request for this hub's headroom.
 	Status http.Handler
 }
@@ -122,6 +126,7 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(c
 		epochs:     map[string]epochRecord{},
 		cached:     map[string]statusEntry{},
 		compactor:  compactor,
+		Rnd:        rand.Float64,
 	}
 	for _, p := range peers {
 		h.tokens[p.Token] = p.ID
@@ -331,6 +336,8 @@ type placement struct {
 	Node     string
 	Entry    statusEntry
 	Pace     float64
+	Weight   float64
+	Share    float64
 	Skip     string
 	Self     statusEntry
 	SelfOK   bool
@@ -362,7 +369,6 @@ func (h *Hub) bestNodePlacementExcept(ctx context.Context, skip, session, conver
 // session never reaches it, so the candidate list is not dumped per request.
 func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string) (placement, bool) {
 	now := time.Now()
-	bestPace := -1.0
 	best := placement{Skip: skip}
 	var self statusEntry
 	selfOK := false
@@ -373,6 +379,8 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 	h.mu.Unlock()
 
 	fields := sessionFields(session, conversation)
+	var cands []placementCandidate
+	entries := make(map[string]statusEntry, len(ids))
 	for _, id := range ids {
 		name := id
 		if name == "" {
@@ -410,12 +418,10 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		if reason != "" {
 			continue
 		}
-		if p > bestPace {
-			best = placement{Node: id, Entry: e, Pace: p, Skip: skip}
-			bestPace = p
-		}
+		cands = append(cands, placementCandidate{ID: id, Status: e.s, Known: true})
+		entries[id] = e
 	}
-	if bestPace < 0 {
+	if len(cands) == 0 {
 		return placement{Skip: skip, Self: self, SelfOK: selfOK, SelfPace: selfPace}, false
 	}
 	if ctx.Err() != nil {
@@ -423,12 +429,31 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		// would only be a placement nobody asked for.
 		return placement{Skip: skip, Self: self, SelfOK: selfOK, SelfPace: selfPace}, false
 	}
+
+	assignPlacementWeights(cands, h.targetPct, now)
+	c := cands[pickPlacement(cands, h.rnd())]
+	total := 0.0
+	for _, x := range cands {
+		total += x.Weight
+	}
+	share := 0.0
+	if total > 0 {
+		share = c.Weight / total
+	}
+	best = placement{
+		Node:   c.ID,
+		Entry:  entries[c.ID],
+		Pace:   health.Pace(c.Status, h.targetPct, now),
+		Weight: c.Weight,
+		Share:  share,
+		Skip:   skip,
+	}
 	best.Self, best.SelfOK, best.SelfPace = self, selfOK, selfPace
 	bestName := best.Node
 	if bestName == "" {
 		bestName = h.SelfID()
 	}
-	reason := fmt.Sprintf("highest usable pace %.4f", best.Pace)
+	reason := fmt.Sprintf("weighted pace %.4f weight=%.4f share=%.0f%%", best.Pace, best.Weight, best.Share*100)
 	if skip != "" {
 		reason += fmt.Sprintf("; skipped source %s", skip)
 	}
@@ -436,6 +461,14 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		bestName, best.Entry.s.MonthlyPct*100, best.Entry.s.ResetAt.Format("2006-01-02"),
 		best.Pace, best.Entry.s.Headroom, fields, reason)
 	return best, true
+}
+
+// rnd is the draw source. A hub built without NewHub (tests) is deterministic.
+func (h *Hub) rnd() float64 {
+	if h.Rnd != nil {
+		return h.Rnd()
+	}
+	return 0
 }
 
 // cachedEntry returns a peer's cached status without fetching it.

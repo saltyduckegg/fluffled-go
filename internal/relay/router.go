@@ -360,13 +360,42 @@ func (r *NodeRouter) availableIDs(except string) []string {
 	return out
 }
 
-// pickOwner chooses a reachable, non-draining hub uniformly.
-func (r *NodeRouter) pickOwner(except string) (string, bool) {
-	ids := r.availableIDs(except)
-	if len(ids) == 0 {
+// pickOwner picks the account that owns a new session: this node or a healthy
+// hub, weighted by deadline pressure. The local account is a real candidate, so
+// a new session can stay here and serve locally instead of a hub round trip.
+func (r *NodeRouter) pickOwner(ctx context.Context) (string, bool) {
+	ids := append([]string{r.Local}, r.availableIDs("")...)
+	now := time.Now()
+	// A status probe must not delay a new session for the whole placement
+	// budget; a link that does not answer in time is simply weighted low.
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var cands []placementCandidate
+	for _, id := range ids {
+		s, ok := r.statusOf(probeCtx, id)
+		if id == r.Local && ok && !health.Usable(s, 0.02) {
+			continue
+		}
+		cands = append(cands, placementCandidate{ID: id, Status: s, Known: ok})
+	}
+	if len(cands) == 0 {
 		return "", false
 	}
-	return ids[r.pick(len(ids))], true
+	assignPlacementWeights(cands, r.TargetPct, now)
+	c := cands[pickPlacement(cands, r.rnd())]
+	if c.ID == r.Local {
+		return "", true
+	}
+	return c.ID, true
+}
+
+// rnd is the draw source. A router built without NewNodeRouter (tests) is
+// deterministic and picks the heaviest candidate.
+func (r *NodeRouter) rnd() float64 {
+	if r.Rnd != nil {
+		return r.Rnd()
+	}
+	return 0
 }
 
 func (r *NodeRouter) pick(n int) int {
@@ -484,6 +513,9 @@ func (r *NodeRouter) statusOf(ctx context.Context, id string) (health.Status, bo
 		return s, true
 	}
 	if id == r.Local {
+		if r.LocalStatus == nil {
+			return health.Status{}, false
+		}
 		s, ok := r.LocalStatus(ctx)
 		if !ok {
 			return health.Status{}, false
@@ -625,7 +657,7 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 	r.mu.Unlock()
 
 	if !exists {
-		owner, ok := r.pickOwner("")
+		owner, ok := r.pickOwner(ctx)
 		if !ok {
 			// No hub is reachable: this node keeps serving with its own key.
 			r.store(key, &sessionRecord{
@@ -641,6 +673,24 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 			r.noteTokensLocked(conversation, tokens)
 			r.mu.Unlock()
 			log.Printf("router: %s starts locally (no hub reachable)", sessionFields(key, conversation))
+			return "", false, false
+		}
+		if owner == "" {
+			// The weighted draw kept the new session here; serve it with this
+			// node's own key without a hub round trip.
+			r.store(key, &sessionRecord{
+				OwnerHub:    "",
+				ServingKey:  r.Local,
+				Served:      map[string]string{conversation: r.Local},
+				ServedOrder: []string{conversation},
+				Boot:        r.boot,
+				Epoch:       1,
+				LastSeen:    time.Now(),
+			})
+			r.mu.Lock()
+			r.noteTokensLocked(conversation, tokens)
+			r.mu.Unlock()
+			log.Printf("router: %s starts locally (weighted pace)", sessionFields(key, conversation))
 			return "", false, false
 		}
 		r.store(key, &sessionRecord{
