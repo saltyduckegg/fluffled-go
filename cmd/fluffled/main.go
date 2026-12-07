@@ -18,7 +18,9 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/compact"
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/edge"
+	"github.com/saltyduckegg/fluffled-go/internal/egress"
 	"github.com/saltyduckegg/fluffled-go/internal/health"
+	"github.com/saltyduckegg/fluffled-go/internal/meter"
 	"github.com/saltyduckegg/fluffled-go/internal/netdial"
 	"github.com/saltyduckegg/fluffled-go/internal/relay"
 	"github.com/saltyduckegg/fluffled-go/internal/status"
@@ -27,7 +29,10 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/usage"
 )
 
-const statusTTL = 20 * time.Minute
+const (
+	defaultStatusRefresh = 120 * time.Second
+	defaultStatusMaxAge  = 300 * time.Second
+)
 
 func main() {
 	var cfgPath string
@@ -58,10 +63,24 @@ func main() {
 
 	store := &status.Store{}
 	e.OnReport = store.AddReport
+
+	refreshEvery := time.Duration(cfg.StatusRefreshSeconds) * time.Second
+	if refreshEvery <= 0 {
+		refreshEvery = defaultStatusRefresh
+	}
+	maxAge := time.Duration(cfg.StatusMaxAgeSeconds) * time.Second
+	if maxAge <= 0 {
+		maxAge = defaultStatusMaxAge
+	}
+	egressHealth := egress.New(cfg.EgressFailureThreshold, time.Duration(cfg.EgressCooldownSeconds)*time.Second)
+	e.SetEgress(egressHealth)
+
 	var hubRef *relay.Hub
 	statusHandler := status.HandlerWithOptions(status.Options{
-		ID:   cfg.ID,
-		Role: cfg.Role,
+		ID:     cfg.ID,
+		Role:   cfg.Role,
+		MaxAge: maxAge,
+		Egress: egressHealth.Snapshot,
 		Draining: func() bool {
 			return hubRef != nil && hubRef.Draining()
 		},
@@ -69,6 +88,7 @@ func main() {
 	var uc *usage.Client
 	if endpoint := cfg.Provider.UsageEndpoint(); endpoint != "" {
 		uc = usage.New(endpoint, cfg.Provider.AuthHeader, cfg.Provider.AuthValue(key), cfg.Provider.ExtraHeaders)
+		go runStatusRefresh(context.Background(), refreshEvery, uc.Fetch, store)
 	}
 
 	localStatus := func(ctx context.Context) (health.Status, bool) {
@@ -76,7 +96,7 @@ func main() {
 			return health.Status{}, false
 		}
 		snap, ok := store.Get()
-		if !ok || time.Since(snap.FetchedAt) > statusTTL {
+		if !ok || time.Since(snap.FetchedAt) > maxAge {
 			ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			fresh, err := uc.Fetch(ctx)
@@ -92,9 +112,11 @@ func main() {
 			}
 		}
 		return health.Status{
-			MonthlyPct: float64(snap.Monthly.Percent) / 100,
-			ResetAt:    snap.Monthly.ResetsAt,
-			Headroom:   snap.Headroom(),
+			MonthlyPct:   float64(snap.Monthly.Percent) / 100,
+			ResetAt:      snap.Monthly.ResetsAt,
+			Headroom:     snap.Headroom(),
+			Stale:        time.Since(snap.FetchedAt) > maxAge,
+			EgressFailed: !egressHealth.ServeLocal(),
 		}, true
 	}
 
@@ -116,6 +138,43 @@ func main() {
 
 	log.Printf("node %s listening %s -> %s (%s%s)", cfg.ID, cfg.Listen, cfg.Provider.Name, cfg.Provider.BaseURL, cfg.Provider.PathPrefix)
 	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+}
+
+// runStatusRefresh fetches the usage snapshot on its own schedule, independent
+// of placement. A process with no request still refreshes, so a hub's snapshot
+// cannot go stale just because nobody asked. A failed fetch is recorded and the
+// next tick tries again; the loop stops when ctx is done.
+func runStatusRefresh(ctx context.Context, interval time.Duration, fetch func(context.Context) (meter.Snapshot, error), store *status.Store) {
+	if interval <= 0 {
+		interval = defaultStatusRefresh
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			snap, err := fetch(fetchCtx)
+			cancel()
+			if err != nil {
+				log.Printf("status refresh: %v", err)
+				store.Fail(err)
+				continue
+			}
+			store.Set(snap)
+		}
+	}
+}
+
+// statusMaxAge returns the configured freshness limit or its default.
+func statusMaxAge(cfg *config.Config) time.Duration {
+	d := time.Duration(cfg.StatusMaxAgeSeconds) * time.Second
+	if d <= 0 {
+		return defaultStatusMaxAge
+	}
+	return d
 }
 
 // startNode keeps one tunnel per configured hub. A hub restart or a dropped
@@ -140,6 +199,7 @@ func startNode(cfg *config.Config, e *edge.Edge, handler http.Handler, localStat
 	}
 	router := relay.NewNodeRouter(cfg.ID, links, cfg.Target, cfg.Policy(), localStatus)
 	router.SessionHeader = cfg.Provider.SessionHeader
+	router.SetStatusMaxAge(statusMaxAge(cfg))
 	e.SetForwarder(router)
 
 	info := relay.HelloInfo{
@@ -219,6 +279,7 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	hub.KeyID = cfg.KeyID
 	hub.ClusterID = cfg.ClusterID
 	hub.SaltFP = relay.SaltFingerprint(cfg.SessionSalt)
+	hub.MaxStatusAge = statusMaxAge(cfg)
 	hub.Status = hub.StatusHandler(statusHandler)
 	register(hub)
 

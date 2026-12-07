@@ -161,6 +161,7 @@ internal/usage/   /v1/usage client
 internal/tunnel/  yamux link, HTTP over streams
 internal/relay/   hub routing, node-side placement, affinity
 internal/health/  pace, usability, legacy move policy
+internal/egress/  local upstream transport health and cooldown
 internal/compact/ summariser and its cache
 internal/secret/  AES-GCM credential files
 internal/tlsutil/ self-signed certificate and fingerprint pinning
@@ -212,6 +213,27 @@ node runs this build.
 A hub only sends `X-Fluffle-Serve-Local` to a source that advertises it; when an
 older source is drawn, it is left out of the re-draw, so a rolling upgrade never
 receives a header it cannot interpret.
+
+`GET /status` always emits `fresh`, `serveLocal` and an `egress` object, and keeps
+the older `ok`, `headroom`, `ageSeconds`, `error`, `windows`, `draining`, `id`,
+`role`, `key`, `binding` and `spend` fields. `ok` still means "a usage snapshot
+exists"; `fresh` says that snapshot is newer than `status_max_age_seconds`.
+`egress` reports `ok`, `consecutiveFailures`, `cooling`, and the last success,
+failure and cooldown times; `serveLocal` is false while that cooldown is live.
+A missing field on an older peer means usable, so a mixed cluster keeps working.
+
+Usage is refreshed in the background every `status_refresh_seconds` (default
+120), independent of placement. A snapshot older than `status_max_age_seconds`
+(default 300) is stale and is skipped by placement, both here and at a peer.
+Only a transport failure before any upstream bytes were written (dial, DNS or
+TLS handshake) starts the egress cooldown after `egress_failure_threshold`
+(default 3) consecutive failures; the cooldown lasts `egress_cooldown_seconds`
+(default 60). An upstream HTTP response, including a 5xx or 429, counts as an
+egress success and is never marked retryable. A marked local failure answers
+`503` with `X-Fluffle-Not-Served` and `X-Fluffle-Egress-Failed` on a relayed
+request, so the entry retries one other hub once; a client-facing local error
+carries no internal markers. This is status/placement/egress plumbing only: it
+does not change compaction, the provider fallback chain, or DNS resolution.
 
 The `provider` block is a clean break from the old top-level `upstream` and
 `path_prefix`. Update the binary and every config together: an old binary

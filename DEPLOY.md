@@ -110,11 +110,23 @@ monthly reset, not by raw headroom:
 
 ```json
 "target": 0.9,
+"status_refresh_seconds": 120,
+"status_max_age_seconds": 300,
+"egress_failure_threshold": 3,
+"egress_cooldown_seconds": 60,
 "stay_bonus": 0.15,
 "home_bonus": 0.05,
 "move_slope": 2.0,
 "move_cap": 0.85
 ```
+
+Usage is refreshed on its own `status_refresh_seconds` schedule, with no request
+needed. A snapshot older than `status_max_age_seconds` is stale: it is shown as
+`fresh:false` and skipped by placement. After `egress_failure_threshold`
+consecutive pre-connect upstream transport failures, the account reports
+`serveLocal:false` and the edge refuses before dialing for
+`egress_cooldown_seconds`; a later success recovers it without a restart. Any
+upstream HTTP response (5xx and 429 included) is an egress success.
 
 `stay_bonus`, `home_bonus`, `move_slope` and `move_cap` are still parsed so an
 existing config loads, but they no longer affect placement or moves: the weighted
@@ -368,12 +380,16 @@ curl http://127.0.0.1:8787/status
 ```
 
 ```json
-{"key":"laptop","ok":true,"headroom":0.44,"binding":"monthly",
+{"key":"laptop","ok":true,"fresh":true,"headroom":0.44,"binding":"monthly",
+ "serveLocal":true,
+ "egress":{"ok":true,"consecutiveFailures":0,"cooling":false},
  "windows":{"rolling":{"percent":0},"weekly":{"percent":4},"monthly":{"percent":56}},
  "spend":{"requests":12,"allowance":0.0003}}
 ```
 
-`headroom` under `spill_below` means the node is spilling.
+`headroom` under `spill_below` means the node is spilling. `fresh:false` means
+the usage snapshot is older than `status_max_age_seconds`, and `serveLocal:false`
+means local upstream egress is in a cooldown; either skips the account.
 
 ## 5. Run as a service
 
@@ -444,8 +460,10 @@ session, transport is the path the request takes to reach it.
   returns it re-enters the pool and new sessions may pick it again.
 - **Status.** The hub answers `GET /status?pool=1` with its own status, each
   connected node's and the peer hub's, minus the node that asked; a node caches
-  that comparison for 20 minutes. `GET /status` also exposes `id`, `role`,
-  `key` and `draining`. The plain shape is the fallback for an older hub.
+  that comparison for the configured `status_max_age_seconds` (default five
+  minutes). `GET /status` also exposes `id`, `role`, `key`, `draining`, `fresh`,
+  `serveLocal` and the `egress` object. The plain shape is the fallback for an
+  older hub, and a missing `fresh`/`serveLocal`/`egress` defaults to usable.
 - **Path.** A node behind NAT is only reachable through its hub, so the hub
   relays once. A request that arrives over a node's tunnel is identified by
   that authenticated tunnel, not by a header, and is never bounced back and
@@ -460,7 +478,11 @@ session, transport is the path the request takes to reach it.
   `X-Fluffle-Placement` carries the candidates, the selected node and the reason
   back; the entry node prints it and strips it before the client sees it. A
   hub's own pool-full `429` carries `X-Fluffle-Pool-Full` and is passed through,
-  not retried as a moved account.
+  not retried as a moved account. A local pre-connect upstream failure answers
+  `503` with `X-Fluffle-Not-Served` and `X-Fluffle-Egress-Failed`; the entry
+  retries one other hub exactly once (a first placement stays first, a served
+  conversation moves and is summarized), and both failing returns one readable
+  `503`, not a loop.
 
 A session that has moved stays where it moved to; only the node serving it can
 move it again, using the same rules.
