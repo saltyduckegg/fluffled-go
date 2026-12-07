@@ -114,7 +114,11 @@ remaining limits are: the hub's own affinity, moved and summary-cache state is
 still in memory, so a hub restart re-opens the window for sessions it was
 serving; a corrupt, unreadable or oversized state file runs that process
 degraded (every affinity not yet placed is treated as moved), and the affinities
-a damaged file lost stay lost; an unusable state path (a missing parent
+a damaged file lost stay lost; a state file with a malformed data line keeps its
+valid entries and is compacted, but also runs degraded because the lost line may
+have held a known affinity; a marker that cannot be written also degrades the
+run, since a later lost state file could then look like a first enable; an
+unusable state path (a missing parent
 directory, a permission or stat error, a directory at the path) disables
 persistence and also runs that process degraded, so nothing is first-placed raw;
 a missing or empty file is a fresh set that is not degraded only on first

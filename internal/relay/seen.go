@@ -26,6 +26,10 @@ const seenMaxBytes = 8 << 20
 // seenVersion is the on-disk format version.
 const seenVersion = 1
 
+// writeMarker creates the enabled marker. It is a variable so a test can force
+// the write to fail without depending on platform permissions.
+var writeMarker = os.WriteFile
+
 // seenHeader is the first line of a state file. Salt is a fingerprint of the
 // node's session_salt, never the salt itself.
 type seenHeader struct {
@@ -67,7 +71,8 @@ type SeenAffinity struct {
 // with a header when it is missing or empty. It returns an error only for I/O
 // that makes the path unusable (permission, bad directory); a damaged file is
 // preserved and the set is marked degraded, so every affinity not yet placed is
-// treated as moved for the rest of this process.
+// treated as moved for the rest of this process. A malformed data line is
+// compacted away and also degrades the run, because the hash it held is lost.
 //
 // A marker file beside the state file records that the feature was enabled. A
 // missing or empty state file with the marker present was lost after enable, so
@@ -172,20 +177,23 @@ func (s *SeenAffinity) markerPresent() bool {
 }
 
 // ensureMarker creates the empty marker when it is missing. A write failure is
-// logged and does not fail startup; the run keeps working, but a later lost
-// state file could be mistaken for a first enable.
+// logged, does not fail startup, and degrades the run: without the marker a
+// later lost state file could be mistaken for a first enable and first-placed
+// raw.
 func (s *SeenAffinity) ensureMarker() {
 	if s.path == "" || s.markerPresent() {
 		return
 	}
-	if err := os.WriteFile(s.markerPath(), nil, 0o600); err != nil {
-		log.Printf("session state: write %s: %v; a lost state file may look like a first enable", s.markerPath(), err)
+	if err := writeMarker(s.markerPath(), nil, 0o600); err != nil {
+		log.Printf("session state: write %s: %v; a lost state file may look like a first enable; every affinity not yet placed is treated as moved this run", s.markerPath(), err)
+		s.degraded = true
 	}
 }
 
-// load parses a state file. A malformed data line is skipped and compacted; a
-// missing, unreadable or wrong-version header, or a salt from another process,
-// preserves the file and starts a fresh, degraded set.
+// load parses a state file. A malformed data line is skipped and compacted,
+// and the run is degraded because the hash it held is lost; a missing,
+// unreadable or wrong-version header, or a salt from another process, preserves
+// the file and starts a fresh, degraded set.
 func (s *SeenAffinity) load(data []byte) {
 	lines := strings.Split(string(data), "\n")
 	i := 0
@@ -249,6 +257,13 @@ func (s *SeenAffinity) load(data []byte) {
 		log.Printf("session state: %s: last line has no trailing newline; rewriting", s.path)
 	} else if skipped > 0 || duplicates > 0 || overCap {
 		log.Printf("session state: %s: skipped %d malformed and %d duplicate line(s); compacting", s.path, skipped, duplicates)
+	}
+	// A skipped line is lost data: the hash it held may be a known affinity, so
+	// every affinity not yet placed is treated as moved for this run. Duplicates
+	// and over-cap drops are expected normalization, not damage.
+	if skipped > 0 {
+		log.Printf("session state: %s: lost %d malformed data line(s); every affinity not yet placed is treated as moved this run", s.path, skipped)
+		s.degraded = true
 	}
 	if skipped > 0 || duplicates > 0 || overCap || unterminated {
 		if err := s.rewriteLocked(); err != nil {

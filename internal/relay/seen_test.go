@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -85,8 +86,9 @@ func TestOpenSeenAffinityCorruptDegrades(t *testing.T) {
 	}
 }
 
-// TestOpenSeenAffinitySkipsBadLines covers a damaged tail: valid entries are
-// kept, the bad line is skipped without degrading, and the file is compacted.
+// TestOpenSeenAffinitySkipsBadLines covers a malformed data line: valid entries
+// are kept and the file is compacted, but the run is degraded because the lost
+// line may have held a known affinity.
 func TestOpenSeenAffinitySkipsBadLines(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session-state.jsonl")
 	hasher := &SeenAffinity{seed: testSalt}
@@ -100,8 +102,8 @@ func TestOpenSeenAffinitySkipsBadLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Degraded() {
-		t.Fatal("a malformed data line degraded the set")
+	if !s.Degraded() {
+		t.Fatal("a malformed data line did not degrade the set")
 	}
 	if !s.Known("s1") || !s.Known("s2") {
 		t.Fatal("valid affinities were lost")
@@ -395,6 +397,48 @@ func TestOpenSeenAffinityFirstEnableWritesMarker(t *testing.T) {
 	if s.Known("fresh") {
 		t.Fatal("a fresh set knows an affinity it never saw")
 	}
+}
+
+// TestSeenAffinityMarkerWriteFailureDegrades covers a marker that cannot be
+// written: the run degrades so a later lost state file is not mistaken for a
+// first enable and first-placed raw.
+func TestSeenAffinityMarkerWriteFailureDegrades(t *testing.T) {
+	orig := writeMarker
+	defer func() { writeMarker = orig }()
+	writeMarker = func(string, []byte, os.FileMode) error {
+		return errors.New("injected marker write failure")
+	}
+
+	t.Run("first enable", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "session-state.jsonl")
+		s, err := OpenSeenAffinity(path, testSalt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !s.Degraded() {
+			t.Fatal("a failed marker write on first enable did not degrade the set")
+		}
+	})
+
+	t.Run("upgrade with a valid file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "session-state.jsonl")
+		hasher := &SeenAffinity{seed: testSalt}
+		content := fmt.Sprintf("{\"v\":1,\"salt\":%q}\n{\"h\":%q}\n",
+			seenSaltFingerprint(testSalt), hasher.hash("s1"))
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := OpenSeenAffinity(path, testSalt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !s.Degraded() {
+			t.Fatal("a failed marker write on the upgrade path did not degrade the set")
+		}
+		if !s.Known("s1") {
+			t.Fatal("the valid entry was lost")
+		}
+	})
 }
 
 // TestOpenSeenAffinityLostFileDegrades covers a state file deleted after the

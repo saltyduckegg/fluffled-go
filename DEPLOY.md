@@ -634,7 +634,11 @@ a persisted set of the affinities it has already placed.
   (the marker is present) is a lost set: the node writes a fresh header, keeps
   the marker, and runs degraded. A file larger than 8 MiB, or one whose header is
   missing, unparseable or the wrong version, is preserved beside the state file
-  as `<path>.corrupt-<unix>` and replaced with a fresh header. A changed
+  as `<path>.corrupt-<unix>` and replaced with a fresh header. A file with a
+  malformed data line keeps its valid entries and is compacted, but also
+  degrades the run, because the lost line may have held a known affinity. A
+  marker that cannot be written also degrades the run, since a later lost state
+  file could then be mistaken for a first enable. A changed
   `session_salt` also starts a fresh header. In each of those cases the run is
   degraded: for the rest of that process every affinity not yet placed is treated
   as moved (summarized, or `503`), so a damaged cache cannot leak a raw prefix;
