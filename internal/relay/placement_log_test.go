@@ -1258,6 +1258,51 @@ func TestFallbackSummaryListsServingHubOnce(t *testing.T) {
 	}
 }
 
+// A first placement retried after an unmarked refusal keeps the account the
+// hub named: the retry carries it as the serving hint, so the other hub
+// forwards to the same account with no summary and one placement prints one
+// line. An old target node never sets Served-By, so the entry has to read the
+// account from the refusal's summary.
+func TestRetriedFirstPlacementOldTargetLogsOnce(t *testing.T) {
+	buf := captureLog(t)
+	var ca, cb int32
+	peersA := []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "la"},
+		{ID: "node-c", Kind: config.KindNode, Token: "nca"},
+	}
+	peersB := []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
+		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
+	}
+	a, b := newTwoHubs(t, peersA, peersB, countingCompactor(t, &ca), countingCompactor(t, &cb), 0.9, 0.9)
+	// node-c is an old node: no Served-By, and an unmarked 409 refusal.
+	legacy := func() http.Handler {
+		mux := http.NewServeMux()
+		mux.Handle("/status", identityStatusHandler("node-c", config.KindNode, "node-c", 0.001, 0.95, nil))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte("legacy"))
+		})
+		return mux
+	}
+	ncA := startHubSession(t, a.hub, "node-c", "nca", legacy())
+	defer ncA.Close()
+	ncB := startHubSession(t, b.hub, "node-c", "ncb", legacy())
+	defer ncB.Close()
+	laptop := newNodeRig(t, "laptop", 0.60, 0.99,
+		hubConn{rig: a, token: "la"}, hubConn{rig: b, token: "lb"})
+
+	const key = "ses_retry_oldtarget_0011223344"
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	laptop.do(key, body)
+	if n := strings.Count(buf.String(), "router: place session="+key); n != 1 {
+		t.Fatalf("placement lines = %d; want 1: %q", n, buf.String())
+	}
+}
+
 // A retried first placement served by the same account prints one line even
 // when the target reported no Served-By (an old target node), so the entry
 // cannot name the retry's old side and must not render a second "move".

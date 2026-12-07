@@ -687,6 +687,34 @@ func (r *NodeRouter) placementLine(summary placementSummary, prevServing, moveRe
 	return summary.line(), fingerprint, ""
 }
 
+// rememberPlacementServing records the account a hub's placement summary named
+// as served, so a retry on another hub keeps that account. With the hint the
+// second hub forwards to it and carries no summary, instead of placing it again
+// and reporting a second move for one placement. The emitting hub itself and
+// this node are not serving hints.
+func (r *NodeRouter) rememberPlacementServing(key, conversation, raw string) {
+	s, ok := decodePlacement(raw)
+	if !ok || s.Selected.ID == "" || s.Selected.ID == s.Owner || s.Selected.ID == r.Local {
+		return
+	}
+	r.update(key, func(rec *sessionRecord) {
+		if rec.Served == nil {
+			rec.Served = map[string]string{}
+		}
+		if _, ok := rec.Served[conversation]; !ok {
+			rec.ServedOrder = append(rec.ServedOrder, conversation)
+			if len(rec.ServedOrder) > servedCap {
+				oldest := rec.ServedOrder[0]
+				rec.ServedOrder = rec.ServedOrder[1:]
+				delete(rec.Served, oldest)
+			}
+		}
+		rec.Served[conversation] = s.Selected.ID
+		rec.ServingKey = s.Selected.ID
+		rec.LastSeen = time.Now()
+	})
+}
+
 // settlePlacement clears the one-shot placement markers after a response the
 // client will see.
 func (r *NodeRouter) settlePlacement(key string) {
@@ -1242,6 +1270,11 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				// first placement, a previously sent one is a move.
 				next = r.failoverTo(req.Context(), key, peer, conversation, "hub refused before routing")
 			} else {
+				// The refusal carried the hub's placement: keep the account
+				// it named as the serving hint, so the other hub forwards to
+				// the same account instead of placing it again and reporting
+				// a second move for one placement.
+				r.rememberPlacementServing(key, conversation, placementHdr)
 				next = r.failoverToMoved(req.Context(), key, peer, conversation)
 			}
 			if next != "" {
