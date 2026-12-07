@@ -458,8 +458,14 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		// An account that just failed to serve a request is not drawn again
 		// for the same one: its status can still say usable until its cooldown
 		// threshold is reached, so a second draw would retry the failing
-		// account instead of moving the session.
+		// account instead of moving the session. It is still a candidate in
+		// the summary, and its failed attempt keeps the refusal retryable: a
+		// redirect that excluded the only usable account must not turn into a
+		// false "out of headroom" 429.
 		if excludedID(exclude, id) {
+			sawEgress = true
+			summaryCands = append(summaryCands, placementNode{ID: name, Reason: "egress failed; not drawn again"})
+			log.Printf("hub: place candidate %s %s reason=egress failed; not drawn again", name, fields)
 			continue
 		}
 		if skip != "" && id == skip {
@@ -1281,16 +1287,24 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 					if sent {
 						h.remember(placement, hint)
 					} else {
-						h.markMoved(session, conversation)
-						h.remember(placement, "")
+						// prepare refused: nothing was sent and no account saw
+						// the body. The conversation is still on its old
+						// account, so neither remember a new one nor mark it
+						// moved here.
+						log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), hint, why)
 					}
 					return
 				}
-				// The hinted account did not serve. Treat it as a move:
-				// invalidate the cached status, summarize before another
-				// account sees the prefix, and exclude it from the redraw so
-				// one client request cannot try it twice. Its old pace is
-				// captured first so the move line does not lose it.
+				// The hinted account did not serve. It may still have received
+				// the request, so mark the move now; a later refused
+				// re-placement must not leave the old account looking current.
+				if sent {
+					h.markMoved(session, conversation)
+				}
+				// Treat it as a move: invalidate the cached status, summarize
+				// before another account sees the prefix, and exclude it from
+				// the redraw so one client request cannot try it twice. Its old
+				// pace is captured first so the move line does not lose it.
 				oldPace = h.cachedPace(hint)
 				h.mu.Lock()
 				delete(h.cached, hint)
@@ -1300,13 +1314,14 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			}
 		}
 		// The serving account is gone or unusable: summarize before another
-		// key sees the prefix.
+		// key sees the prefix. Do not mark the move yet: if placement is
+		// refused, no account has served and the old account keeps its
+		// affinity.
 		if r.Context().Err() != nil {
 			// The caller left during the lookup: an unreachable status is not
 			// proof that the account is gone, so keep its affinity.
 			return
 		}
-		h.markMoved(session, conversation)
 		h.forget(placement)
 		var exclude []string
 		if excludedHint != "" {
@@ -1428,9 +1443,6 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 		// The caller is gone; do not record a move it did not ask for.
 		return
 	}
-	// Mark first: once the session is committed to leaving its account every
-	// later turn must be summarized, even if this caller cancels mid-placement.
-	h.markMoved(session, conversation)
 	p, ok := h.selectNode(r.Context(), source, session, conversation, exclude...)
 	if !ok {
 		refuseUnavailable(w, p)
@@ -1457,12 +1469,14 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 		return
 	}
 	placement := placementKey(session, conversation, edge.Subagent(r.Header))
-	if moved {
-		h.markMoved(session, conversation)
-	}
 	if target == "" {
 		served, why := h.serveHere(w, r, session, conversation, body, moved, summary)
 		if served {
+			// Mark only once this account has actually served the request. A
+			// refused placement leaves the old affinity intact.
+			if moved && from != h.SelfID() {
+				h.markMoved(session, conversation)
+			}
 			h.remember(placement, "")
 			return
 		}
@@ -1487,6 +1501,11 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	if handled {
 		if sent {
 			// The peer wrote a response, so it is the account that served.
+			// Mark the move before the request ends: bytes may have reached the
+			// peer even if its response later fails.
+			if moved {
+				h.markMoved(session, conversation)
+			}
 			h.remember(placement, target)
 		} else {
 			// prepare refused (503); nothing was sent and no account saw the
@@ -1495,13 +1514,16 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 			// the move line before this one already named.
 			log.Printf("hub: place %s not served %s target_pace=%s reason=%s",
 				sessionFields(session, conversation), target, paceValue(h.cachedPace(target)), reason)
-			h.markMoved(session, conversation)
-			h.remember(placement, "")
 		}
 		return
 	}
-	// The peer was in the pool a moment ago but did not serve. Drop its
-	// cached status so a later placement does not pick it again.
+	// The peer was in the pool a moment ago but did not serve. It may still
+	// have received the request (a transport error or a rate limit), so a
+	// moved conversation is marked before the fallback can refuse.
+	if moved && sent {
+		h.markMoved(session, conversation)
+	}
+	// Drop its cached status so a later placement does not pick it again.
 	discardedPace := h.cachedPace(target)
 	h.mu.Lock()
 	delete(h.cached, target)
@@ -1515,7 +1537,8 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	fallback := h.fallbackSummaryFor(target, discardedPace, summaryCandidates(summary), self, selfOK, reason)
 	var served bool
 	var why string
-	if first && !sent && !moved {
+	summarized := !(first && !sent && !moved)
+	if !summarized {
 		// No account has seen this conversation yet: the hub's own key is a
 		// safe first placement and needs no summary.
 		served, why = h.serveHere(w, r, session, conversation, body, false, fallback)
@@ -1524,7 +1547,6 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 		// received the prefix before failing (a transport error or a 429).
 		// Serving here is a move either way: prepare must summarize it or
 		// refuse with 503.
-		h.markMoved(session, conversation)
 		served, why = h.serveHere(w, r, session, conversation, body, true, fallback)
 	}
 	// Log the fallback at its outcome: a 503 is not a completed transition.
@@ -1538,7 +1560,11 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 			sessionFields(session, conversation), h.SelfID(), target, paceValue(discardedPace), why)
 		return
 	}
-	// Only a successful serve records this hub as the session's account.
+	// Only a successful serve marks the move and records this hub as the
+	// session's account. A refused fallback leaves both untouched.
+	if summarized {
+		h.markMoved(session, conversation)
+	}
 	h.remember(placement, "")
 	if selfOK {
 		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=%s month=%.0f%% reset=%s headroom=%.2f reason=%s",

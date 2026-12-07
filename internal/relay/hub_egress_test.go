@@ -691,6 +691,101 @@ func TestStaleSelfHintIsNotServed(t *testing.T) {
 	}
 }
 
+// A refused stale or egress-failed hint leaves the conversation on its old
+// account: once that account recovers, the next turn is served raw instead of
+// being summarized as a move (or refused when no summary is possible).
+func TestRefusedStaleHintKeepsAffinityForRecovery(t *testing.T) {
+	cases := []struct {
+		name      string
+		stale     bool
+		egress    bool
+		compactor bool
+	}{
+		{name: "stale with compactor", stale: true, compactor: true},
+		{name: "stale without compactor", stale: true},
+		{name: "egress with compactor", egress: true, compactor: true},
+		{name: "egress without compactor", egress: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newUpstream(http.StatusOK)
+			defer up.srv.Close()
+			var broken atomic.Bool
+			broken.Store(true)
+			status := func(context.Context) (health.Status, bool) {
+				s := statusAt(0.50, 0.90)
+				if broken.Load() {
+					s.Stale = tc.stale
+					s.EgressFailed = tc.egress
+				}
+				return s, true
+			}
+			var compactCalls int32
+			comp := countingCompactor(t, &compactCalls)
+			if !tc.compactor {
+				comp = nil
+			}
+			h := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{{ID: "laptop", Token: "la"}}, 0.15, status, 0.90, comp)
+			h.ID = "hub"
+			h.KeyID = "hub"
+			sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+			defer sess.Close()
+
+			body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}`
+			do := func() *http.Response {
+				req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+				req.Header.Set("X-Opencode-Session", "sess")
+				req.Header.Set(edge.HeaderOwner, "hub")
+				req.Header.Set(edge.HeaderServedBy, "hub")
+				resp, err := sess.Transport().RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resp
+			}
+
+			first := do()
+			if first.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("first status = %d; want a refused re-placement", first.StatusCode)
+			}
+			if first.Header.Get(edge.HeaderNotServed) != "1" {
+				t.Fatalf("first markers = %v; want Not-Served", first.Header)
+			}
+			first.Body.Close()
+
+			broken.Store(false)
+			second := do()
+			defer second.Body.Close()
+			if second.StatusCode != http.StatusOK {
+				t.Fatalf("recovered status = %d; want 200 from the same account (body %q)", second.StatusCode, readTestBody(t, second.Body))
+			}
+			if got := readTestBody(t, second.Body); got != "data: hello\n\n" {
+				t.Fatalf("recovered body = %q; want the upstream response", got)
+			}
+			if got := atomic.LoadInt32(&compactCalls); got != 0 {
+				t.Fatalf("compaction calls = %d; want none after a refused placement", got)
+			}
+			select {
+			case got := <-up.bodies:
+				if string(got) != body {
+					t.Fatalf("upstream body = %q; want the raw short prompt", got)
+				}
+			default:
+				t.Fatal("the recovered request never reached the upstream")
+			}
+		})
+	}
+}
+
+func readTestBody(t *testing.T, r io.Reader) string {
+	t.Helper()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 // A stale peer Served-By hint is skipped and a fresh account is drawn.
 func TestStalePeerHintIsReplaced(t *testing.T) {
 	buf := captureLog(t)
@@ -793,6 +888,54 @@ func TestMarkedHintPeerIsNotDrawnTwice(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&otherCalls); got != 1 {
 		t.Fatalf("other account attempts = %d; want exactly one", got)
+	}
+}
+
+// An excluded egress-failed hint must not turn a redraw with no other usable
+// account into a false headroom 429: the refusal is a marked 503.
+func TestExcludedEgressHintRefusesAsEgressFailure(t *testing.T) {
+	buf := captureLog(t)
+	hubUp := newUpstream(http.StatusOK)
+	defer hubUp.srv.Close()
+	var failedCalls int32
+	h := NewHub(newEdge(t, "hub", hubUp.srv.URL), []config.Peer{
+		{ID: "laptop", Token: "la"},
+		{ID: "peer", Token: "p"},
+	}, 0.15, hubStatus(0.99, 0.01), 0.90, nil)
+	h.ID = "hub"
+	h.KeyID = "hub"
+	h.cached["peer"] = statusEntry{s: statusAt(0.05, 0.95), key: "peer", role: config.KindNode, at: time.Now()}
+	h.links["peer"] = &link{kind: config.KindNode, tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		atomic.AddInt32(&failedCalls, 1)
+		return markedEgress503(), nil
+	})}
+	sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+	defer sess.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("X-Opencode-Session", "sess")
+	req.Header.Set(edge.HeaderOwner, "hub")
+	req.Header.Set(edge.HeaderServedBy, "peer")
+	resp, err := sess.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503, not a false 429 (body %q)", resp.StatusCode, body)
+	}
+	if strings.Contains(strings.ToLower(string(body)), "out of headroom") {
+		t.Fatalf("body = %q; want the egress refusal, not a PoolFull 429", body)
+	}
+	if resp.Header.Get(edge.HeaderNotServed) != "1" || resp.Header.Get(edge.HeaderEgressFailed) != "1" {
+		t.Fatalf("markers = %v; want Not-Served and Egress-Failed", resp.Header)
+	}
+	if got := atomic.LoadInt32(&failedCalls); got != 1 {
+		t.Fatalf("failed hint attempts = %d; want exactly one", got)
+	}
+	if log := buf.String(); !strings.Contains(log, "reason=egress failed; not drawn again") {
+		t.Fatalf("log = %q; want the excluded egress reason", log)
 	}
 }
 
