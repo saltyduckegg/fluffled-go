@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -102,5 +103,44 @@ func TestNilTrackerIsHealthy(t *testing.T) {
 	}
 	if s := tr.Snapshot(); !s.OK || s.Cooling {
 		t.Fatalf("nil snapshot = %+v", s)
+	}
+}
+
+// The tracker is shared by the edge, the refresher and /status. Parallel
+// readers and writers must not panic or observe an inconsistent final state.
+func TestTrackerIsSafeUnderConcurrentUse(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	tr := New(3, time.Minute)
+	tr.Now = func() time.Time { return now }
+
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			tr.Failure()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = tr.ServeLocal()
+		}()
+		go func() {
+			defer wg.Done()
+			s := tr.Snapshot()
+			if s.ConsecutiveFailures < 0 {
+				t.Errorf("negative failures: %+v", s)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// A success after the parallel phase clears the run and the cooldown.
+	tr.Success()
+	s := tr.Snapshot()
+	if !s.OK || s.Cooling || s.ConsecutiveFailures != 0 {
+		t.Fatalf("after success = %+v; want healthy and cleared", s)
+	}
+	if s.LastSuccessAt.IsZero() {
+		t.Fatal("the concurrent run lost the success timestamp")
 	}
 }

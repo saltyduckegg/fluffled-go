@@ -13,6 +13,7 @@ import (
 
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/edge"
+	"github.com/saltyduckegg/fluffled-go/internal/egress"
 	"github.com/saltyduckegg/fluffled-go/internal/health"
 )
 
@@ -139,8 +140,11 @@ func TestPeerStatusFreshnessDecode(t *testing.T) {
 	}{
 		{"old peer", statusJSON(nil, nil, nil), false, false},
 		{"fresh false", statusJSON(boolPtr(false), nil, nil), true, false},
+		{"fresh false not overridden", statusJSON(boolPtr(false), boolPtr(true), boolPtr(true)), true, false},
 		{"serveLocal false", statusJSON(nil, boolPtr(false), nil), false, true},
+		{"serveLocal false not overridden", statusJSON(boolPtr(true), boolPtr(false), boolPtr(true)), false, true},
 		{"egress false", statusJSON(nil, nil, boolPtr(false)), false, true},
+		{"egress false not overridden", statusJSON(boolPtr(true), boolPtr(true), boolPtr(false)), false, true},
 		{"healthy", statusJSON(boolPtr(true), boolPtr(true), boolPtr(true)), false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -383,7 +387,270 @@ func TestNoUsableAccountStaleIs503HeadroomIs429(t *testing.T) {
 	})
 }
 
-// A peer status endpoint (not a hand-written cache entry) can mark an account
+// A known affinity whose current account is stale and whose re-placement has
+// no usable account must return the marked 503, not a false headroom 429.
+func TestKnownAffinityAllStaleIs503(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status health.Status
+	}{
+		{"stale", health.Status{MonthlyPct: 0.50, Headroom: 0.90, Stale: true}},
+		{"egress", health.Status{MonthlyPct: 0.50, Headroom: 0.90, EgressFailed: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newUpstream(http.StatusOK)
+			defer up.srv.Close()
+			h := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{{ID: "laptop", Token: "la"}}, 0.15,
+				func(context.Context) (health.Status, bool) { return tc.status, true }, 0.90, nil)
+			h.ID = "hub"
+			h.KeyID = "hub"
+			h.mu.Lock()
+			h.affinity["sess"] = ""
+			h.mu.Unlock()
+			sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+			defer sess.Close()
+
+			req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+			req.Header.Set("X-Opencode-Session", "sess")
+			req.Header.Set(edge.HeaderOwner, "hub")
+			req.Header.Set(edge.HeaderHome, "hub")
+			resp, err := sess.Transport().RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d; want 503 (not a headroom 429)", resp.StatusCode)
+			}
+			if resp.Header.Get(edge.HeaderNotServed) != "1" || resp.Header.Get(edge.HeaderEgressFailed) != "1" {
+				t.Fatalf("markers = %v; want Not-Served and Egress-Failed", resp.Header)
+			}
+		})
+	}
+}
+
+// A known-affinity placement must not record an account before the serve
+// succeeds: a failed self fallback leaves the old affinity, and a later success
+// records this hub.
+func TestKnownAffinityFailedServeIsNotRemembered(t *testing.T) {
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	e := newEdge(t, "hub", up.srv.URL)
+	now := time.Now()
+	tracker := egress.New(1, time.Minute)
+	tracker.Now = func() time.Time { return now }
+	e.SetEgress(tracker)
+	tracker.Failure() // cooling: the hub's serveHere refuses before dialing
+
+	h := NewHub(e, []config.Peer{{ID: "laptop", Token: "la"}}, 0.15,
+		hubStatus(0.50, 0.50), 0.90, nil)
+	h.ID = "hub"
+	h.KeyID = "hub"
+	h.mu.Lock()
+	h.affinity["sess"] = "old"
+	h.cached["old"] = statusEntry{s: health.Status{MonthlyPct: 0.10, Headroom: 0.90, Stale: true}, at: time.Now()}
+	h.mu.Unlock()
+	var compactCalls int32
+	h.compactor = countingCompactor(t, &compactCalls)
+	sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+	defer sess.Close()
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+
+	send := func() *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Opencode-Session", "sess")
+		req.Header.Set(edge.HeaderOwner, "hub")
+		req.Header.Set(edge.HeaderHome, "hub")
+		resp, err := sess.Transport().RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	resp := send()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 from the failed self serve", resp.StatusCode)
+	}
+	h.mu.Lock()
+	aff := h.affinity["sess"]
+	h.mu.Unlock()
+	if aff != "old" {
+		t.Fatalf("affinity = %q; a failed self serve must not be remembered", aff)
+	}
+
+	// Cooldown expiry allows the half-open attempt; success records this hub.
+	now = now.Add(2 * time.Minute)
+	resp = send()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want 200 after recovery", resp.StatusCode)
+	}
+	h.mu.Lock()
+	aff = h.affinity["sess"]
+	h.mu.Unlock()
+	if aff != "" {
+		t.Fatalf("affinity = %q; want this hub after a successful serve", aff)
+	}
+}
+
+// A peer selected for a known affinity is remembered only after it serves; a
+// failed peer plus failed fallback leaves the old affinity, and a later
+// successful fallback records this hub.
+func TestKnownAffinityFailedPeerIsNotRemembered(t *testing.T) {
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	e := newEdge(t, "hub", up.srv.URL)
+	now := time.Now()
+	tracker := egress.New(1, time.Minute)
+	tracker.Now = func() time.Time { return now }
+	e.SetEgress(tracker)
+	tracker.Failure() // the fallback self serve starts cooling
+
+	var peerCalls int32
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		edge:      e,
+		targetPct: 0.90,
+		status:    hubStatus(0.50, 0.50),
+		affinity:  map[string]string{"sess": "peer"},
+		cached:    map[string]statusEntry{"peer": {s: statusAt(0.10, 0.90), key: "peer", role: config.KindNode, at: time.Now()}},
+		links: map[string]*link{"peer": {
+			kind: config.KindNode,
+			tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				atomic.AddInt32(&peerCalls, 1)
+				return markedEgress503(), nil
+			}),
+		}},
+		priority: []string{"peer"},
+	}
+	send := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		req.Header.Set("X-Opencode-Session", "sess")
+		h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "peer", false, true, statusEntry{}, false, "", -1, nil)
+		return rec
+	}
+
+	rec := send()
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 when both the peer and the fallback fail", rec.Code)
+	}
+	h.mu.Lock()
+	aff := h.affinity["sess"]
+	h.mu.Unlock()
+	if aff != "peer" {
+		t.Fatalf("affinity = %q; a failed peer/fallback must not be remembered", aff)
+	}
+
+	now = now.Add(2 * time.Minute)
+	rec = send()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200 after recovery (body %s)", rec.Code, rec.Body.String())
+	}
+	h.mu.Lock()
+	aff = h.affinity["sess"]
+	h.mu.Unlock()
+	if aff != "" {
+		t.Fatalf("affinity = %q; want this hub after a successful fallback", aff)
+	}
+	if got := atomic.LoadInt32(&peerCalls); got != 2 {
+		t.Fatalf("peer attempts = %d; want one per turn", got)
+	}
+}
+
+// A hub-peer marked 503 stays one hop: the peer is called once, the hub falls
+// back here and the client sees 200, never a 508.
+func TestHubPeerMarked503StaysOneHop(t *testing.T) {
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	var peerCalls int32
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		edge:      newEdge(t, "hub", up.srv.URL),
+		targetPct: 0.90,
+		status:    hubStatus(0.50, 0.50),
+		affinity:  map[string]string{},
+		cached:    map[string]statusEntry{"peer": {s: statusAt(0.10, 0.90), key: "peer", role: config.KindHub, at: time.Now()}},
+		links: map[string]*link{"peer": {
+			kind: config.KindHub,
+			tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				atomic.AddInt32(&peerCalls, 1)
+				return markedEgress503(), nil
+			}),
+		}},
+		priority: []string{"peer"},
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("X-Opencode-Session", "sess")
+	h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "peer", false, true, statusEntry{}, false, "", -1, nil)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200 after the local fallback", rec.Code)
+	}
+	if rec.Code == http.StatusLoopDetected {
+		t.Fatal("a 508 reached the client")
+	}
+	if got := atomic.LoadInt32(&peerCalls); got != 1 {
+		t.Fatalf("peer attempts = %d; want exactly one", got)
+	}
+}
+
+// A peer that answers a marked 503 without Egress-Failed (for example a
+// draining hub with Retry-After) is also not served.
+func TestPeerNotServedWithoutEgressMarkerFallsBack(t *testing.T) {
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	var peerCalls int32
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		edge:      newEdge(t, "hub", up.srv.URL),
+		targetPct: 0.90,
+		status:    hubStatus(0.50, 0.50),
+		affinity:  map[string]string{},
+		cached:    map[string]statusEntry{"peer": {s: statusAt(0.10, 0.90), key: "peer", role: config.KindNode, at: time.Now()}},
+		links: map[string]*link{"peer": {
+			kind: config.KindNode,
+			tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				atomic.AddInt32(&peerCalls, 1)
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header: http.Header{
+						"Retry-After":        []string{"30"},
+						edge.HeaderNotServed: []string{"1"},
+					},
+					Body: io.NopCloser(strings.NewReader("draining")),
+				}, nil
+			}),
+		}},
+		priority: []string{"peer"},
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("X-Opencode-Session", "sess")
+	h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "peer", false, true, statusEntry{}, false, "", -1, nil)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200 from the fallback (body %s)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get(edge.HeaderNotServed) != "" || rec.Header().Get(edge.HeaderEgressFailed) != "" {
+		t.Fatal("the peer's internal markers reached the client")
+	}
+	if got := atomic.LoadInt32(&peerCalls); got != 1 {
+		t.Fatalf("peer attempts = %d; want exactly one", got)
+	}
+}
+
 // stale or egress-failed, and selectNode skips it.
 func TestPeerStatusHandlerStaleIsSkipped(t *testing.T) {
 	var calls int32

@@ -235,10 +235,13 @@ A missing field on an older peer means usable, so a mixed cluster keeps working.
 Usage is refreshed in the background every `status_refresh_seconds` (default
 120), independent of placement. A snapshot older than `status_max_age_seconds`
 (default 300) is stale and is skipped by placement, both here and at a peer.
-Only a transport failure before any upstream bytes were written (dial, DNS or
-TLS handshake) starts the egress cooldown after `egress_failure_threshold`
-(default 3) consecutive failures; the cooldown lasts `egress_cooldown_seconds`
-(default 60). An upstream HTTP response, including a 5xx or 429, counts as an
+A peer's cached status is reused for the smaller of 20 minutes and
+`status_max_age_seconds`. Only a transport failure before the request write was
+attempted (dial, DNS or TLS handshake) starts the egress cooldown after
+`egress_failure_threshold` (default 3) consecutive failures; a failure after a
+write attempt is neither retryable nor counted, and the cooldown lasts
+`egress_cooldown_seconds` (default 60). An upstream HTTP response, including a
+5xx or 429, counts as an
 egress success and is never marked retryable. A marked local failure answers
 `503` with `X-Fluffle-Not-Served` and `X-Fluffle-Egress-Failed` on a relayed
 request, so the entry retries one other hub once; a client-facing local error

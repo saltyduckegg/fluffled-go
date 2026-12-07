@@ -481,10 +481,11 @@ session, transport is the path the request takes to reach it.
   returns it re-enters the pool and new sessions may pick it again.
 - **Status.** The hub answers `GET /status?pool=1` with its own status, each
   connected node's and the peer hub's, minus the node that asked; a node caches
-  that comparison for the configured `status_max_age_seconds` (default five
-  minutes). `GET /status` also exposes `id`, `role`, `key`, `draining`, `fresh`,
-  `serveLocal` and the `egress` object. The plain shape is the fallback for an
-  older hub, and a missing `fresh`/`serveLocal`/`egress` defaults to usable.
+  that comparison for the smaller of 20 minutes and the configured
+  `status_max_age_seconds` (five minutes by default). `GET /status` also exposes
+  `id`, `role`, `key`, `draining`, `fresh`, `serveLocal` and the `egress` object.
+  The plain shape is the fallback for an older hub, and a missing
+  `fresh`/`serveLocal`/`egress` defaults to usable.
 - **Path.** A node behind NAT is only reachable through its hub, so the hub
   relays once. A request that arrives over a node's tunnel is identified by
   that authenticated tunnel, not by a header, and is never bounced back and

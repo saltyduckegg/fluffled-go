@@ -733,7 +733,13 @@ func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldP
 // new one by pace weight. skip is the request's source, which must not be
 // selected; passing it here keeps selection and its log single-pass.
 func (h *Hub) targetFor(ctx context.Context, session, conversation, skip string) (string, bool) {
-	p, ok := h.targetPlacementFor(ctx, placementKey(session, conversation, false), session, conversation, skip)
+	key := placementKey(session, conversation, false)
+	p, ok := h.targetPlacementFor(ctx, key, session, conversation, skip)
+	if ok {
+		// This is the selection-only helper tests use; a real route remembers
+		// only after the selected account actually serves.
+		h.remember(key, p.Node)
+	}
 	return p.Node, ok
 }
 
@@ -774,13 +780,14 @@ func (h *Hub) targetPlacementFor(ctx context.Context, affinityKey, session, conv
 
 	p, ok := h.selectNode(ctx, skip, session, conversation)
 	if !ok {
-		return placement{Skip: skip}, false
+		// Keep the selection's diagnostics: route needs SawStale/SawEgress to
+		// answer a readable 503 instead of a false headroom 429.
+		return p, false
 	}
 	if ctx.Err() != nil {
 		// A canceled caller must not move the session's affinity.
-		return placement{Skip: skip}, false
+		return p, false
 	}
-	h.remember(affinityKey, p.Node)
 	return p, true
 }
 
@@ -1286,7 +1293,6 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				refuseUnavailable(w, p)
 				return
 			}
-			h.remember(placement, p.Node)
 		}
 		// The hub already placed this conversation, but the node sent no serving
 		// hint. Re-placing it on a different account is a move: summarize (or

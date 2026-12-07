@@ -2,9 +2,11 @@
 //
 // It answers two questions the rest of the daemon asks: can this account serve
 // a request now (ServeLocal), and what should /status show about recent
-// upstream transport failures (Snapshot). A failure is a transport failure only:
-// a dial, DNS or TLS error before the request was written. Any HTTP response,
-// including a 5xx or a 429, proves the path works and counts as a success.
+// upstream transport failures (Snapshot). A failure is a pre-connect transport
+// failure only: a dial, DNS or TLS error before the request write was even
+// attempted. Any HTTP response, including a 5xx or a 429, proves the path works
+// and counts as a success. A failure after a write attempt may have reached the
+// upstream and is neither retryable nor counted toward the cooldown.
 package egress
 
 import (

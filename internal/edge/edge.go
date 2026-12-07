@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/clientidentity"
@@ -384,14 +385,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The trace tells a failure before the request was written (dial, DNS or
-	// TLS, safe to retry) from one after it (the upstream may have seen it).
-	var wroteRequest bool
+	// The trace tells whether the request was attempted at all. Only a request
+	// whose WroteRequest never fired (dial, DNS or TLS failed first) is safe to
+	// retry: a WroteRequest with an error may still have sent some bytes.
+	var wroteRequest atomic.Bool
 	trace := &httptrace.ClientTrace{
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				wroteRequest = true
-			}
+			wroteRequest.Store(true)
 		},
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
@@ -399,10 +399,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, err := e.client.Do(req)
 	if err != nil {
 		log.Printf("upstream: %v", err)
-		if e.egress != nil {
-			e.egress.Failure()
-		}
-		if retryableEgress(wroteRequest) {
+		// Only a failure before the write attempt counts toward the egress
+		// cooldown. A post-write failure may have reached the upstream and is
+		// not a health signal about the path.
+		if retryableEgress(wroteRequest.Load()) {
+			if e.egress != nil {
+				e.egress.Failure()
+			}
 			e.writeEgressFailure(w, forwarded)
 			return
 		}

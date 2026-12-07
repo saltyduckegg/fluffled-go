@@ -1,10 +1,12 @@
 package edge
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 	"time"
@@ -169,8 +171,34 @@ func TestPostWriteFailureIsNotMarked(t *testing.T) {
 			t.Fatalf("post-write failure carried %s=%q", h, got)
 		}
 	}
-	if s := tr.Snapshot(); s.ConsecutiveFailures != 1 {
-		t.Fatalf("tracker = %+v; want one transport failure recorded", s)
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 0 {
+		t.Fatalf("tracker = %+v; a post-write failure must not count toward the cooldown", s)
+	}
+}
+
+// A WroteRequest with an error still attempted a write, so it is not safely
+// retryable and does not count toward the cooldown.
+func TestWriteErrorIsNotRetryable(t *testing.T) {
+	e, tr := newEgressEdge(t, "http://unused.example")
+	e.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("write failed")})
+		}
+		return nil, errors.New("connection reset after write")
+	})}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d; want 502 (body %q)", rec.Code, rec.Body.String())
+	}
+	for _, h := range []string{HeaderNotServed, HeaderEgressFailed} {
+		if got := rec.Header().Get(h); got != "" {
+			t.Fatalf("write failure carried %s=%q", h, got)
+		}
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 0 {
+		t.Fatalf("tracker = %+v; a write failure must not count toward the cooldown", s)
 	}
 }
 

@@ -211,6 +211,48 @@ func TestBothHubsEgressFailureIsReadable503(t *testing.T) {
 	}
 }
 
+// With no reachable hub at all the client gets a readable 503, not a bare 502.
+func TestForwardWithoutHubTransportIs503(t *testing.T) {
+	link := &HubLink{ID: "hub-a", Healthy: true}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	r.Forward(rec, req, []byte(`{}`), "hub-a")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 with no transport", rec.Code)
+	}
+	if rec.Body.Len() == 0 {
+		t.Fatal("the 503 body is empty")
+	}
+}
+
+// A transport error with no other hub is a readable 503, not a 502.
+func TestForwardTransportErrorWithNoOtherHubIs503(t *testing.T) {
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, io.ErrUnexpectedEOF
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s1")
+	r.Forward(rec, req, []byte(`{}`), "hub-a")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 with no other hub", rec.Code)
+	}
+	if rec.Body.Len() == 0 {
+		t.Fatal("the 503 body is empty")
+	}
+}
+
 // An unmarked 502 is a served upstream response: pass it through and do not try
 // the other hub.
 func TestUnmarked502PassesThrough(t *testing.T) {
