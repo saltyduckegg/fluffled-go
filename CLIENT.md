@@ -128,7 +128,7 @@ curl -s http://127.0.0.1:18787/v1/chat/completions \
 | `401` / `403` | 节点上的 key 无效或过期 | 换 `/home/trinity/trinity/key.txt` 或对应机器的 key 文件，重启节点 |
 | `404 model not found` | 模型 id 不对 | 用 `deepseek-v4.1-flash` |
 | `429 rate_limit_error` | 短时并发限制 | 等几秒重试，别换节点 |
-| 首轮很慢（3~5 秒） | 刚好触发迁移压缩 | 正常，同一会话后续请求是毫秒级 |
+| 首轮很慢（3~5 秒） | 刚好触发额度迁移后的摘要压缩 | 正常，同一会话后续请求是毫秒级 |
 | 一直 `forwarded` 到别的节点 | 本机 headroom 低于阈值 | 正常行为；想看细节看节点日志 |
 | 端口被占用 | 该机器上已有服务占用 | 换一个空闲端口，改 config 的 `listen` 和客户端 `baseURL` |
 

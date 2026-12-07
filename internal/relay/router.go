@@ -145,8 +145,6 @@ type NodeRouter struct {
 	mu         sync.Mutex
 	sessions   map[string]*sessionRecord
 	sessionOps []string
-	lastTokens map[string]int
-	lastOrder  []string // conversations in the order lastTokens first saw them
 	boot       string
 }
 
@@ -154,10 +152,6 @@ type NodeRouter struct {
 // session's owner draw. Probes run concurrently, so a slow hub cannot starve
 // the others and the whole draw waits at most this long.
 const statusProbeTimeout = 3 * time.Second
-
-// lastTokensCap bounds the per-conversation baseline map. Subagents add one
-// conversation each, so it would otherwise grow for the life of the tunnel.
-const lastTokensCap = 8192
 
 // servedCap bounds the per-session conversation hint map. A session and all its
 // subagents share one affinity, so without a bound a client rotating the
@@ -180,7 +174,6 @@ func NewNodeRouter(local string, links []*HubLink, target float64, _ health.Poli
 		Links:       links,
 		Rnd:         rand.Float64,
 		sessions:    map[string]*sessionRecord{},
-		lastTokens:  map[string]int{},
 		boot:        newBoot(),
 	}
 }
@@ -568,52 +561,6 @@ func (r *NodeRouter) cachedPace(id string) float64 {
 	return health.Pace(s, r.TargetPct, time.Now())
 }
 
-// maybeMoveLocal decides whether a local session leaves its account at a cold
-// point, using the same weighted draw as placement. The local account and every
-// reachable, usable hub are candidates; if the local account wins, the session
-// stays. It also returns both sides' paces (-1 when unknown) and why the session
-// moves.
-func (r *NodeRouter) maybeMoveLocal(ctx context.Context, key, conversation string) (string, bool, float64, float64, string) {
-	now := time.Now()
-	oldPace := -1.0
-	reason := "local status unavailable"
-	var cands []placementCandidate
-	if ls, ok := r.statusOf(ctx, r.Local); ok {
-		oldPace = health.Pace(ls, r.TargetPct, now)
-		if health.Usable(ls, 0.02) {
-			cands = append(cands, placementCandidate{ID: r.Local, Status: ls, Known: true})
-			reason = "weighted draw"
-		} else {
-			reason = "local key unusable"
-		}
-	}
-	for _, id := range r.availableIDs("") {
-		s, ok := r.statusOf(ctx, id)
-		if !ok || !health.Usable(s, 0.02) {
-			continue
-		}
-		cands = append(cands, placementCandidate{ID: id, Status: s, Known: true})
-	}
-	if len(cands) == 0 {
-		return "", false, 0, 0, ""
-	}
-	assignPlacementWeights(cands, r.TargetPct, now)
-	chosen := cands[pickPlacement(cands, r.rnd())]
-	if chosen.ID == r.Local {
-		log.Printf("router: %s compacted, kept locally by weighted draw (pace=%s)",
-			sessionFields(key, conversation), paceValue(oldPace))
-		return "", false, oldPace, oldPace, "kept locally by weighted draw"
-	}
-	r.update(key, func(rec *sessionRecord) {
-		rec.HomeHub = rec.OwnerHub
-		rec.OwnerHub = chosen.ID
-		rec.markMoved(conversation)
-		rec.Epoch++
-		rec.LastSeen = time.Now()
-	})
-	return chosen.ID, true, oldPace, health.Pace(chosen.Status, r.TargetPct, now), reason
-}
-
 // pickHub draws another reachable, non-draining hub with the same pace weights.
 // It is used when a hub must be left (failure or a spent plan), so the hub being
 // left is not a candidate.
@@ -637,7 +584,12 @@ func (r *NodeRouter) pickHub(ctx context.Context, except string) (string, bool) 
 // so it can run on a different node or hub from its parent. moved is true when
 // an existing conversation is being moved off the account that served it, the
 // case where the prompt must be summarized first.
-func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent bool) (peer string, moved bool, blocked bool) {
+//
+// A session stays on the account serving it while that account is reachable.
+// A client-side compaction is not a move: the account keeps the session, the
+// same way a model switch does. Only a spent plan (a 429 that is not the burst
+// limiter) or a failed/unreachable account moves an existing conversation.
+func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool) (peer string, moved bool, blocked bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
@@ -650,10 +602,6 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 			serving = rec.ServingKey
 		}
 	}
-
-	r.mu.Lock()
-	last := r.lastTokens[conversation]
-	r.mu.Unlock()
 
 	if !exists {
 		owner, ok := r.pickOwner(ctx)
@@ -668,9 +616,6 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 				Epoch:       1,
 				LastSeen:    time.Now(),
 			})
-			r.mu.Lock()
-			r.noteTokensLocked(conversation, tokens)
-			r.mu.Unlock()
 			log.Printf("router: %s starts locally (no hub reachable)", sessionFields(key, conversation))
 			return "", false, false
 		}
@@ -681,25 +626,8 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 			Epoch:    1,
 			LastSeen: time.Now(),
 		})
-		r.mu.Lock()
-		r.noteTokensLocked(conversation, tokens)
-		r.mu.Unlock()
 		log.Printf("router: %s starts on owner hub %q", sessionFields(key, conversation), owner)
 		return owner, false, false
-	}
-
-	// A collapse in the context is a compaction: the cache is being rebuilt
-	// anyway, so this is the cheapest moment to move. The comparison is per
-	// conversation: a subagent's short prompt is not a collapse of its parent.
-	if last > 0 && tokens*2 < last && (rec.OwnerHub == "" || rec.OwnerHub == r.Local) {
-		if owner, moved, oldPace, newPace, reason := r.maybeMoveLocal(ctx, key, conversation); moved {
-			r.mu.Lock()
-			r.noteTokensLocked(conversation, tokens)
-			r.mu.Unlock()
-			log.Printf("router: %s compacted, moves to hub %q (%q -> %q old_pace=%s new_pace=%s reason=%s)",
-				sessionFields(key, conversation), owner, r.Local, owner, paceValue(oldPace), paceValue(newPace), reason)
-			return owner, true, false
-		}
 	}
 
 	// A local session whose last serving account is this node continues here
@@ -708,9 +636,6 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 	// seen there.
 	if rec.OwnerHub == "" || rec.OwnerHub == r.Local {
 		if serving == r.Local || (serving == "" && !rec.Sent[conversation]) {
-			r.mu.Lock()
-			r.noteTokensLocked(conversation, tokens)
-			r.mu.Unlock()
 			r.update(key, func(rec *sessionRecord) { rec.LastSeen = time.Now() })
 			return "", false, false
 		}
@@ -719,9 +644,6 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 	// Stick to the owner while its link is up. Draining does not evict an
 	// existing session; it only keeps new sessions away.
 	if r.linkHealthy(rec.OwnerHub) {
-		r.mu.Lock()
-		r.noteTokensLocked(conversation, tokens)
-		r.mu.Unlock()
 		return rec.OwnerHub, false, false
 	}
 
@@ -742,9 +664,6 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 				rec.Epoch++
 				rec.LastSeen = time.Now()
 			})
-			r.mu.Lock()
-			r.noteTokensLocked(conversation, tokens)
-			r.mu.Unlock()
 			log.Printf("router: %s blocked; previous serving account/sent request cannot be continued locally (serving=%q)", sessionFields(key, conversation), serving)
 			return "", false, true
 		}
@@ -754,9 +673,6 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 			rec.Epoch++
 			rec.LastSeen = time.Now()
 		})
-		r.mu.Lock()
-		r.noteTokensLocked(conversation, tokens)
-		r.mu.Unlock()
 		log.Printf("router: %s fell back local; owner %q unreachable", sessionFields(key, conversation), old)
 		return "", false, false
 	}
@@ -778,26 +694,9 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 		epoch = rec.Epoch
 		rec.LastSeen = time.Now()
 	})
-	r.mu.Lock()
-	r.noteTokensLocked(conversation, tokens)
-	r.mu.Unlock()
 	log.Printf("router: %s failed over %q -> %q (epoch %d old_pace=%s new_pace=%s reason=owner hub unreachable)",
 		sessionFields(key, conversation), old, next, epoch, paceValue(r.cachedPace(old)), paceValue(r.cachedPace(next)))
 	return next, currentMoved, false
-}
-
-// noteTokensLocked records a conversation's context size and evicts the oldest
-// baseline once the map is full. The caller holds r.mu.
-func (r *NodeRouter) noteTokensLocked(conversation string, tokens int) {
-	if _, ok := r.lastTokens[conversation]; !ok {
-		r.lastOrder = append(r.lastOrder, conversation)
-		if len(r.lastOrder) > lastTokensCap {
-			oldest := r.lastOrder[0]
-			r.lastOrder = r.lastOrder[1:]
-			delete(r.lastTokens, oldest)
-		}
-	}
-	r.lastTokens[conversation] = tokens
 }
 
 // Failover is called after a 429 that is not the burst limiter: the plan is

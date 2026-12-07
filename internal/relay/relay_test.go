@@ -381,10 +381,10 @@ func TestBestNodeExceptSkipsTheMovingNode(t *testing.T) {
 	}
 }
 
-// A subagent shares its parent's affinity id but not its context: a short
-// child prompt must not look like a compaction of the parent, while a real
-// collapse of the parent must still move the session.
-func TestSubagentDoesNotResetTheParentContext(t *testing.T) {
+// A subagent shares its parent's affinity id but not its context. Neither a
+// short child prompt nor a real collapse of the parent moves the session: a
+// client-side compaction keeps the account that was already serving it.
+func TestSubagentAndCompactionKeepTheSession(t *testing.T) {
 	link := &HubLink{
 		ID:        "hub",
 		Healthy:   true,
@@ -401,21 +401,11 @@ func TestSubagentDoesNotResetTheParentContext(t *testing.T) {
 		t.Fatal("a new conversation moved")
 	}
 	if _, moved, _ := r.Target("aff", "child", 150, false); moved {
-		t.Fatal("a subagent looked like a parent compaction")
+		t.Fatal("a subagent moved")
 	}
-	// A real collapse of the parent must still move the session.
-	if _, moved, _ := r.Target("aff", "parent", 200, false); !moved {
-		t.Fatal("a real compaction did not move")
-	}
-
-	r.mu.Lock()
-	parent, child := r.lastTokens["parent"], r.lastTokens["child"]
-	r.mu.Unlock()
-	if parent != 200 {
-		t.Fatalf("parent context = %d, want 200", parent)
-	}
-	if child != 150 {
-		t.Fatalf("child context = %d, want 150", child)
+	// A real collapse of the parent must not move the session either.
+	if owner, moved, blocked := r.Target("aff", "parent", 200, false); moved || blocked || owner != "" {
+		t.Fatalf("compaction moved the session: owner=%q moved=%v blocked=%v", owner, moved, blocked)
 	}
 }
 
@@ -884,15 +874,15 @@ func TestHubMoveLogsOldAndNewPace(t *testing.T) {
 	}
 }
 
-// A compaction move off an unusable local key names the selected hub's cached
-// pace instead of dropping it.
-func TestCompactionMoveLogsTheTargetPace(t *testing.T) {
+// A client-side compaction is not a quota move: the session keeps the account
+// that was serving it, even when another account has more room.
+func TestCompactionDoesNotMoveTheSession(t *testing.T) {
 	buf := captureLog(t)
 	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return statusResponse(10, 0.90), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.50, 0.50), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	const key = "ses_compaction_0011223344"
@@ -901,27 +891,33 @@ func TestCompactionMoveLogsTheTargetPace(t *testing.T) {
 		ServedOrder: []string{key}, Boot: r.boot, Epoch: 1, LastSeen: time.Now(),
 	})
 	r.Cache.Put("hub-a", statusAt(0.10, 0.90))
-	r.mu.Lock()
-	r.lastTokens[key] = 1000
-	r.mu.Unlock()
 
 	owner, moved, blocked := r.Target(key, key, 100, false)
-	if owner != "hub-a" || !moved || blocked {
-		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-a, moved", owner, moved, blocked)
+	if owner != "" || moved || blocked {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want the local account", owner, moved, blocked)
 	}
-	log := buf.String()
-	for _, want := range []string{
-		"router: session=" + key + " compacted, moves to hub",
-		"old_pace=0.0000",
-		"new_pace=0.1000",
-		"reason=local key unusable",
-	} {
-		if !strings.Contains(log, want) {
-			t.Fatalf("log = %q; missing %q", log, want)
-		}
+	if strings.Contains(buf.String(), "compacted, moves to hub") {
+		t.Fatalf("log = %q; a compaction must not move the session", buf.String())
 	}
-	if strings.Contains(log, "new_pace=unknown") {
-		t.Fatalf("target pace was dropped: %q", log)
+}
+
+// A hub-owned session also stays on its account through a client compaction.
+func TestCompactionKeepsAHubOwnedSession(t *testing.T) {
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(10, 0.90), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.50, 0.50), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+	r.sessions["ses_hub_0011223344"] = &sessionRecord{
+		OwnerHub: "hub-a", ServingKey: "node-c", Served: map[string]string{"conv": "node-c"},
+		ServedOrder: []string{"conv"}, Boot: r.boot, Epoch: 1,
+	}
+
+	owner, moved, blocked := r.Target("ses_hub_0011223344", "conv", 100, false)
+	if owner != "hub-a" || moved || blocked {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-a, stayed", owner, moved, blocked)
 	}
 }
 

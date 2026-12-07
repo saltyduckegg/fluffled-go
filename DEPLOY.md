@@ -121,8 +121,8 @@ existing config loads, but they no longer affect placement or moves: the weighte
 pace draw below replaced the probabilistic move decision. A new session draws a
 reachable hub as its owner, weighted by pace; the owner draws the serving account
 from its pool, including the entry node, weighted by pace, with the highest-pace
-account doubled. An existing session is only reconsidered when its context
-collapses or its plan is spent.
+account doubled. An existing session only moves when its plan is spent or its
+account fails; a client-side context collapse keeps the same account.
 
 A request that reaches the hub from a node is placed there too: the hub scores
 itself and every connected peer by pace and draws by weight. A new session may
@@ -423,8 +423,9 @@ session, transport is the path the request takes to reach it.
   peer hub's own key. It is not recursive: every node is expected to connect to
   both hubs, so there is no need to import the peer's downstream nodes.
 - **Existing session.** It stays on its owner hub while that link is healthy.
-  Only a cold point reconsiders it: the context collapsing by more than half
-  (the client compacted) or a plan-spent `429`.
+  Only a plan-spent `429` (or a failed/unreachable account) moves it; a
+  client-side context collapse keeps the same account and only resends the
+  conversation it already has.
 - **Failover.** When the owner link is down, unhealthy or draining, the node
   promotes the other hub and increments the epoch (`<boot>-<counter>`). The
   request carries `Home` (the old owner) and `Served-By` (the account that last
