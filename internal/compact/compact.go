@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/saltyduckegg/fluffled-go/internal/netdial"
 )
 
 var (
@@ -52,7 +54,7 @@ func NewClient(base, key, model string) *Client {
 		Base:  strings.TrimRight(base, "/"),
 		Key:   key,
 		Model: model,
-		HTTP:  &http.Client{Timeout: 5 * time.Minute},
+		HTTP:  &http.Client{Timeout: 5 * time.Minute, Transport: netdial.Transport(http.ProxyFromEnvironment)},
 	}
 }
 

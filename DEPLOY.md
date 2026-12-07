@@ -659,6 +659,23 @@ The hub only needs a peer entry:
 Verified: `hub: node "node-c" connected`, `/status` ok, and a request through it
 was served locally with its own key (`forwarded=false`).
 
+## Outbound address family
+
+Every outbound connection (upstream, usage, compaction, client identity and the
+tunnel to a hub) uses the same dialer. `network.family` selects its policy:
+
+```json
+"network": { "family": "auto" }
+```
+
+- `auto` (default) follows the system address order and retries over IPv4 when
+  an attempt ends with `network is unreachable`, which is what a host without a
+  usable IPv6 route returns.
+- `ipv4` dials A records only; `ipv6` dials AAAA only.
+
+A node on an IPv4-only network needs no configuration. Set `ipv4` to skip the
+failed IPv6 attempt entirely.
+
 ## Local proxy
 
 The HTTP clients here honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` and
