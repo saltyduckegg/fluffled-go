@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/netdial"
 )
 
 // Defaults used when a caller supplies a partial configuration.
@@ -76,7 +77,7 @@ type Deps struct {
 
 func (d *Deps) setDefaults() {
 	if d.HTTPClient == nil {
-		d.HTTPClient = &http.Client{Timeout: githubTimeout}
+		d.HTTPClient = &http.Client{Timeout: githubTimeout, Transport: netdial.Transport(http.ProxyFromEnvironment)}
 	}
 	if d.ReleasesURL == "" {
 		d.ReleasesURL = defaultReleasesURL

@@ -19,6 +19,7 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/edge"
 	"github.com/saltyduckegg/fluffled-go/internal/health"
+	"github.com/saltyduckegg/fluffled-go/internal/netdial"
 	"github.com/saltyduckegg/fluffled-go/internal/relay"
 	"github.com/saltyduckegg/fluffled-go/internal/status"
 	"github.com/saltyduckegg/fluffled-go/internal/tlsutil"
@@ -39,6 +40,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	family, err := netdial.ParseFamily(cfg.Network.Family)
+	if err != nil {
+		log.Fatalf("network: %v", err)
+	}
+	netdial.Configure(family)
+	log.Printf("outbound connections: %s address family", family)
 	key, err := cfg.Key()
 	if err != nil {
 		log.Fatalf("key: %v", err)

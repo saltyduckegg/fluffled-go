@@ -2,15 +2,19 @@ package edge
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/hex"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/session"
 	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
@@ -28,6 +32,7 @@ type recordingFwd struct {
 	client       string
 	affinity     string
 	conversation string
+	sessions     http.Header
 	subagent     bool
 }
 
@@ -46,6 +51,7 @@ func (f *recordingFwd) Forward(w http.ResponseWriter, r *http.Request, body []by
 	f.header = r.Header.Get(HeaderMoved)
 	f.userAgent = r.Header.Get("User-Agent")
 	f.client = r.Header.Get("X-Opencode-Client")
+	f.sessions = r.Header.Clone()
 	w.WriteHeader(http.StatusOK)
 	return true
 }
@@ -654,14 +660,16 @@ func TestLocalSessionIsUnchanged(t *testing.T) {
 	}
 }
 
+var derivedIDShape = regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
+
 func TestRelayedSessionIsDerived(t *testing.T) {
 	e := newTestEdge(t, "node-1")
 	got := e.upstreamSession("sess-abc", true)
 	if got == "sess-abc" {
 		t.Fatal("relayed session was not re-identified")
 	}
-	if len(got) != 36 {
-		t.Fatalf("derived id is not a uuid: %q", got)
+	if !derivedIDShape.MatchString(got) || len(got) != 30 {
+		t.Fatalf("derived id is not OpenCode-shaped: %q", got)
 	}
 	if again := e.upstreamSession("sess-abc", true); again != got {
 		t.Fatalf("not stable: %q != %q", again, got)
@@ -681,4 +689,326 @@ func TestEmptySessionStaysEmpty(t *testing.T) {
 	if got := e.upstreamSession("", true); got != "" {
 		t.Fatalf("empty session became %q", got)
 	}
+}
+
+// The six headers a real client sends must all be derived on a relayed request.
+// Derivation is deterministic, so equal ids stay equal and parent ids map to the
+// same derived parent.
+func TestRelayedEgressDerivesEverySessionHeader(t *testing.T) {
+	var got http.Header
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		KeyID:       "node-1",
+		Provider:    config.Provider{BaseURL: up.URL, SessionHeader: "X-Opencode-Session"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	originals := map[string]string{
+		"X-Opencode-Session":           "affinity",
+		"X-Opencode-Session-Id":        "session",
+		"X-Session-Affinity":           "affinity",
+		"X-Session-Id":                 "affinity",
+		"X-Opencode-Parent-Session-Id": "parent",
+		"X-Parent-Session-Id":          "parent",
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req = req.WithContext(tunnel.WithRelayed(req.Context()))
+	for h, v := range originals {
+		req.Header.Set(h, v)
+	}
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	if got == nil {
+		t.Fatal("upstream was not called")
+	}
+	salt, _ := hex.DecodeString(testSalt)
+	for h, original := range originals {
+		want := session.Derive(salt, original, "node-1")
+		if got.Get(h) != want {
+			t.Fatalf("%s = %q, want %q", h, got.Get(h), want)
+		}
+		if got.Get(h) == original {
+			t.Fatalf("%s kept the original id %q", h, original)
+		}
+	}
+	if got.Get("X-Opencode-Session") != got.Get("X-Session-Affinity") {
+		t.Fatal("equal affinity headers did not stay equal")
+	}
+	if got.Get("X-Opencode-Session-Id") != session.Derive(salt, "session", "node-1") {
+		t.Fatalf("session id = %q", got.Get("X-Opencode-Session-Id"))
+	}
+	if got.Get("X-Opencode-Parent-Session-Id") != got.Get("X-Parent-Session-Id") {
+		t.Fatal("equal parent headers did not stay equal")
+	}
+	if got.Get("X-Opencode-Parent-Session-Id") != session.Derive(salt, "parent", "node-1") {
+		t.Fatalf("parent id = %q", got.Get("X-Opencode-Parent-Session-Id"))
+	}
+}
+
+// A local session keeps the ids its client sent even when the request is
+// forwarded to its hub: derivation happens only at the final egress.
+func TestForwardKeepsOriginalSessionHeaders(t *testing.T) {
+	e := newIdentityEdge(t, "http://127.0.0.1:1")
+	fwd := &recordingFwd{peer: "hub"}
+	e.Fwd = fwd
+
+	originals := map[string]string{
+		"X-Opencode-Session":           "affinity",
+		"X-Opencode-Session-Id":        "session",
+		"X-Session-Affinity":           "affinity",
+		"X-Session-Id":                 "affinity",
+		"X-Opencode-Parent-Session-Id": "parent",
+		"X-Parent-Session-Id":          "parent",
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	for h, v := range originals {
+		req.Header.Set(h, v)
+	}
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	if !fwd.called {
+		t.Fatal("request was not forwarded")
+	}
+	for h, want := range originals {
+		if got := fwd.sessions.Get(h); got != want {
+			t.Fatalf("forwarded %s = %q, want the client's %q", h, got, want)
+		}
+	}
+}
+
+func TestShouldGzip(t *testing.T) {
+	jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+	cases := []struct {
+		name     string
+		encoding string
+		method   string
+		base     string
+		header   http.Header
+		body     []byte
+		want     bool
+	}{
+		{"opencode host", "", http.MethodPost, "https://opencode.ai", jsonHeader, []byte(`{"model":"m"}`), true},
+		{"opencode subdomain", "", http.MethodPost, "https://api.opencode.ai", jsonHeader, []byte(`{"model":"m"}`), true},
+		{"plain http host", "", http.MethodPost, "http://opencode.ai", jsonHeader, []byte(`{"model":"m"}`), false},
+		{"other host", "", http.MethodPost, "https://example.com", jsonHeader, []byte(`{"model":"m"}`), false},
+		{"other subdomain", "", http.MethodPost, "https://notopencode.ai", jsonHeader, []byte(`{"model":"m"}`), false},
+		{"non-json", "", http.MethodPost, "https://opencode.ai", http.Header{"Content-Type": []string{"text/plain"}}, []byte("hi"), false},
+		{"empty body", "", http.MethodPost, "https://opencode.ai", jsonHeader, nil, false},
+		{"get", "", http.MethodGet, "https://opencode.ai", jsonHeader, []byte(`{"model":"m"}`), false},
+		{"already encoded", "", http.MethodPost, "https://opencode.ai", http.Header{"Content-Type": []string{"application/json"}, "Content-Encoding": []string{"gzip"}}, []byte("x"), false},
+		{"forced gzip", "gzip", http.MethodPost, "https://example.com", http.Header{"Content-Type": []string{"text/plain"}}, []byte("x"), true},
+		{"forced gzip without type", "gzip", http.MethodGet, "http://127.0.0.1:1", http.Header{}, []byte("x"), true},
+		{"disabled", "none", http.MethodPost, "https://opencode.ai", jsonHeader, []byte(`{"model":"m"}`), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := &Edge{cfg: &config.Config{Provider: config.Provider{BaseURL: c.base, RequestEncoding: c.encoding}}}
+			if got := e.shouldGzip(c.method, c.header, c.body); got != c.want {
+				t.Fatalf("shouldGzip = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestOutboundGzipRoundTrip(t *testing.T) {
+	const original = `{"model":"m"}`
+	var gotBody []byte
+	var gotLength int64
+	var gotEncoding string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		gotLength = r.ContentLength
+		gotEncoding = r.Header.Get("Content-Encoding")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	e, err := New(&config.Config{
+		KeyID: "n",
+		Provider: config.Provider{
+			BaseURL:         up.URL,
+			SessionHeader:   "X-Session-Id",
+			RequestEncoding: "gzip",
+		},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(original))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	if gotEncoding != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", gotEncoding)
+	}
+	if int(gotLength) != len(gotBody) {
+		t.Fatalf("Content-Length = %d, body is %d bytes", gotLength, len(gotBody))
+	}
+	if plain := gunzip(t, gotBody); plain != original {
+		t.Fatalf("body = %q, want %q", plain, original)
+	}
+	// The real client has no minimum size, so a tiny JSON body is compressed.
+	if len(gotBody) < 2 || gotBody[0] != 0x1f || gotBody[1] != 0x8b {
+		t.Fatalf("body is not gzip: %x", gotBody)
+	}
+}
+
+// An inbound gzipped body is decoded once; the final egress compresses it only
+// when the target wants gzip, never twice.
+func TestInboundGzipIsDecodedOnce(t *testing.T) {
+	const original = `{"model":"m","messages":[]}`
+	cases := []struct {
+		name     string
+		encoding string
+		wantGzip bool
+	}{
+		{"plain target", "none", false},
+		{"auto non-opencode target", "", false},
+		{"gzip target", "gzip", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var gotBody []byte
+			var gotLength int64
+			var gotEncoding string
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotBody, _ = io.ReadAll(r.Body)
+				gotLength = r.ContentLength
+				gotEncoding = r.Header.Get("Content-Encoding")
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer up.Close()
+
+			e, err := New(&config.Config{
+				KeyID: "n",
+				Provider: config.Provider{
+					BaseURL:         up.URL,
+					SessionHeader:   "X-Session-Id",
+					RequestEncoding: c.encoding,
+				},
+				SessionSalt: testSalt,
+			}, "k")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			compressed := gzipBytes(t, original)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(compressed))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", "gzip")
+			req.Header.Set("X-Session-Id", "sess-1")
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d", rec.Code)
+			}
+			if int(gotLength) != len(gotBody) {
+				t.Fatalf("Content-Length = %d, body is %d bytes", gotLength, len(gotBody))
+			}
+			if c.wantGzip {
+				if gotEncoding != "gzip" {
+					t.Fatalf("Content-Encoding = %q, want gzip", gotEncoding)
+				}
+				if plain := gunzip(t, gotBody); plain != original {
+					t.Fatalf("body gunzipped to %q, want %q", plain, original)
+				}
+				return
+			}
+			if gotEncoding != "" {
+				t.Fatalf("Content-Encoding = %q, want none", gotEncoding)
+			}
+			if string(gotBody) != original {
+				t.Fatalf("body = %q, want plain %q", gotBody, original)
+			}
+		})
+	}
+}
+
+func TestGzipBodyLevelSwitch(t *testing.T) {
+	if gzipLevelSwitch != 2*1024*1024 {
+		t.Fatalf("gzipLevelSwitch = %d, want 2 MiB", gzipLevelSwitch)
+	}
+	small := bytes.Repeat([]byte("a"), gzipLevelSwitch)
+	large := bytes.Repeat([]byte("a"), gzipLevelSwitch+1)
+
+	gotSmall, err := gzipBody(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLarge, err := gzipBody(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := gzipAt(t, small, gzip.DefaultCompression); !bytes.Equal(gotSmall, want) {
+		t.Fatalf("2 MiB body was not gzipped at the default level")
+	}
+	if want := gzipAt(t, large, gzip.BestSpeed); !bytes.Equal(gotLarge, want) {
+		t.Fatalf("2 MiB + 1 body was not gzipped at level 1")
+	}
+	if want := gzipAt(t, large, gzip.DefaultCompression); bytes.Equal(gotLarge, want) {
+		t.Fatal("2 MiB + 1 body used the default level, not level 1")
+	}
+}
+
+func gzipBytes(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := gzipAtBytes([]byte(s), gzip.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func gzipAt(t *testing.T, body []byte, level int) []byte {
+	t.Helper()
+	b, err := gzipAtBytes(body, level)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func gzipAtBytes(body []byte, level int) ([]byte, error) {
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, level)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(body); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func gunzip(t *testing.T, body []byte) string {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	defer zr.Close()
+	plain, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	return string(plain)
 }

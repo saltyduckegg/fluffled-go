@@ -26,6 +26,16 @@ const (
 	DefaultClientIdentityRefreshHours = 24
 )
 
+// Network controls how outbound connections choose an address family.
+type Network struct {
+	// Family is auto (the default), ipv4 or ipv6. Auto follows the system
+	// order and retries over IPv4 when an attempt has no IPv6 route.
+	Family string `json:"family,omitempty"`
+}
+
+// DefaultNetworkFamily follows the system address order with an IPv4 retry.
+const DefaultNetworkFamily = "auto"
+
 // Peer is another node or hub this hub may relay to.
 type Peer struct {
 	ID string `json:"id"`
@@ -92,6 +102,10 @@ type Provider struct {
 	PathPrefix string `json:"path_prefix,omitempty"`
 	// SessionHeader is the request header that identifies a conversation.
 	SessionHeader string `json:"session_header"`
+	// RequestEncoding controls compression of the outbound request body:
+	// "auto" (the default) gzips JSON to an OpenCode host the way a real
+	// client does, "gzip" always gzips, "none" never does.
+	RequestEncoding string `json:"request_encoding,omitempty"`
 	// UsageURL is the quota endpoint: a path under BaseURL, or a full URL. Empty
 	// disables quota polling, which is useful for an upstream that does not
 	// expose a usage endpoint.
@@ -210,6 +224,8 @@ type Config struct {
 	AdminToken string `json:"admin_token,omitempty"`
 	// ClientIdentity controls the identity this node presents to upstreams.
 	ClientIdentity ClientIdentity `json:"client_identity"`
+	// Network controls the address family of outbound dials.
+	Network Network `json:"network,omitempty"`
 }
 
 // HubList returns the configured hubs, treating the legacy single hub as a
@@ -283,6 +299,9 @@ func (c *Config) applyDefaults() {
 	}
 	c.applyHubDefaults()
 	c.ClientIdentity.applyDefaults()
+	if c.Network.Family == "" {
+		c.Network.Family = DefaultNetworkFamily
+	}
 }
 
 // applyHubDefaults names a hub that was configured without an id. A legacy
@@ -333,6 +352,9 @@ func (p *Provider) applyDefaults() {
 	}
 	if p.AuthScheme == "" && !p.authSchemeSet {
 		p.AuthScheme = "Bearer"
+	}
+	if p.RequestEncoding == "" {
+		p.RequestEncoding = "auto"
 	}
 }
 
@@ -526,6 +548,11 @@ func (c *Config) validate() error {
 	}
 	if err := c.ClientIdentity.validate(); err != nil {
 		return fmt.Errorf("client_identity: %w", err)
+	}
+	switch c.Network.Family {
+	case "auto", "ipv4", "ipv6":
+	default:
+		return fmt.Errorf("network.family must be auto, ipv4 or ipv6, got %q", c.Network.Family)
 	}
 	return nil
 }

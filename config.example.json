@@ -8,6 +8,7 @@
     "base_url": "https://upstream.example.com",
     "path_prefix": "",
     "session_header": "X-Session-Id",
+    "request_encoding": "auto",
     "usage_url": "/v1/usage",
     "usage_key": "provider",
     "auth_header": "Authorization",
@@ -31,6 +32,9 @@
     "lag": 2,
     "fallback_version": "2.4.3",
     "refresh_hours": 24
+  },
+  "network": {
+    "family": "auto"
   },
   "hubs": [
     {

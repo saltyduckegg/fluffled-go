@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"github.com/saltyduckegg/fluffled-go/internal/netdial"
 )
 
 // Session is one multiplexed link, from either end.
@@ -22,7 +23,7 @@ type Session struct {
 
 // Dial opens a link to the hub. A nil tlsCfg uses plain TCP.
 func Dial(ctx context.Context, addr string, tlsCfg *tls.Config) (*Session, error) {
-	var d net.Dialer
+	var d netdial.Dialer
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err

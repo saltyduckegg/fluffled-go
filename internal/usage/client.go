@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/meter"
+	"github.com/saltyduckegg/fluffled-go/internal/netdial"
 )
 
 // Client reads a key's live allowance from the configured usage endpoint.
@@ -28,7 +29,7 @@ func New(endpoint, authHeader, authValue string, extraHeaders map[string]string)
 		AuthHeader:   authHeader,
 		AuthValue:    authValue,
 		ExtraHeaders: extraHeaders,
-		HTTP:         &http.Client{Timeout: 15 * time.Second},
+		HTTP:         &http.Client{Timeout: 15 * time.Second, Transport: netdial.Transport(http.ProxyFromEnvironment)},
 	}
 }
 

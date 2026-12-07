@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/hex"
+	"regexp"
 	"testing"
 )
 
@@ -14,6 +15,10 @@ func testSalt(t *testing.T) []byte {
 	return b
 }
 
+// A derived id has the shape a real OpenCode client creates: ses_ plus 12
+// lowercase hex characters and 14 base62 characters, 30 bytes in all.
+var sessionIDShape = regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
+
 func TestDeriveIsStable(t *testing.T) {
 	salt := testSalt(t)
 	a := Derive(salt, "sess-1", "node-1")
@@ -21,8 +26,11 @@ func TestDeriveIsStable(t *testing.T) {
 	if a != b {
 		t.Fatalf("not deterministic: %s != %s", a, b)
 	}
-	if len(a) != 36 {
-		t.Fatalf("not a uuid: %q", a)
+	if !sessionIDShape.MatchString(a) {
+		t.Fatalf("not an OpenCode-shaped id: %q", a)
+	}
+	if len(a) != 30 {
+		t.Fatalf("id length = %d, want 30: %q", len(a), a)
 	}
 }
 
@@ -48,10 +56,9 @@ func TestDeriveDependsOnSalt(t *testing.T) {
 	}
 }
 
-func TestDeriveLooksLikeV4(t *testing.T) {
-	id := Derive(testSalt(t), "sess-1", "node-1")
-	if id[14] != '4' {
-		t.Fatalf("version nibble is %q, want 4: %s", id[14], id)
+func TestDeriveEmptyStaysEmpty(t *testing.T) {
+	if got := Derive(testSalt(t), "", "node-1"); got != "" {
+		t.Fatalf("empty session became %q", got)
 	}
 }
 

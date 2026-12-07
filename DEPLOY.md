@@ -1,24 +1,27 @@
 # Fluffle deployment
 
 Fluffle is the project name. The running deployment still uses the pre-rename
-`noded` binaries and the `TrinityNode` / `trinity-node` service names; those
-operational names are unchanged for now. New builds are `fluffled`, and the
-commands below use the new name.
+service names (`TrinityNode`, `trinity-node`, `trinity-hub-b`); the binary names
+differ per host: `fluffed.exe` on the laptop, `noded-linux-amd64` on hub A and
+node-c, and `fluffled-linux-amd64` on hub B.
 
 ## Current deployment
 
-Deployed 2026-12-05 11:14 from `f6228a3` (sealed keys, move-only compaction with
-a bounded per-session summary cache, 429 classification, routing parameters in
-configuration, automatic rejoin after a hub restart, and hub-side placement by
-pace across itself and every connected node).
+Deployed 2026-12-07 11:38 CST from `f4c412a` (OpenCode-shaped session ids and
+gzip on relayed egress, outbound IPv4 fallback, sealed keys, move-only
+compaction with a bounded per-session summary cache, 429 classification,
+routing parameters in configuration, automatic rejoin after a hub restart,
+dual-hub mesh, and hub-side placement by pace across itself and every connected
+node).
 
 | Where | Binary | SHA256 | Started by |
 |---|---|---|---|
-| laptop | `bin\noded.exe` | `f2c3a6cf…201d06` | scheduled task `TrinityNode`, config `tmp\node-live.json` |
-| hub, 101.200.36.237 | `~/trinity/noded-linux-amd64` | `271d4358…a849fa` | cron `@reboot` with `setsid`, log `~/trinity/hub.log` |
-| node-c, intranet | `/home/trinity/trinity/noded-linux-amd64` | `271d4358…a849fa` | user unit `trinity-node.service`, linger on |
+| laptop | `bin\fluffed.exe` | `D962F393…27EF79` | scheduled task `TrinityNode` (`run-node.cmd`), config `tmp\node-live.json` |
+| hub A, 101.200.36.237 | `~/trinity/noded-linux-amd64` | `E469B3AF…0A9002` | cron `@reboot` with `setsid`, log `~/trinity/hub.log` |
+| hub B, 101.42.239.160 | `~/trinity/fluffled-linux-amd64` | `E469B3AF…0A9002` | systemd `trinity-hub-b.service` |
+| node-c, intranet | `/home/trinity/trinity/noded-linux-amd64` | `E469B3AF…0A9002` | user unit `trinity-node.service`, linger on |
 
-The hub and node-c run the same Linux build. Each node keeps its own key on its
+The three Linux processes run the same build. Each node keeps its own key on its
 own disk; the tunnel only carries requests.
 
 A node rejoins its hub on its own: when the tunnel ends it retries with a
@@ -26,41 +29,58 @@ backoff (1s doubling to 30s) and swaps in a fresh router. While the tunnel is
 down it serves locally with its own key instead of failing. A hub restart is
 therefore invisible after about half a second.
 
-Rollback: the previous builds are kept as `bin\noded.exe.prev` on the laptop
-(`f9696d5e…`), `~/trinity/noded-linux-amd64.prev` on the hub (`fc00a244…`) and
-`/home/trinity/trinity/noded-linux-amd64.prev` on node-c (`de8e82e8…`). Stop the
-process, move the `.prev` file back over the live name, start it the same way.
+Rollback: the previous builds are kept beside the live ones. Stop the process,
+move the `.prev` file back over the live name, start it the same way.
 
-Verified on the deployed set: a first-seen session keeps its full prefix (1377
-prompt tokens), a request carrying the moved marker drops the old prefix to a
-summary (559), later turns of that session keep the cached summary (559, no
-second summariser call), another session stays at 1377, and a new session arriving
-from the laptop is relayed by the hub to node-c. Restarting the hub reconnected
-the laptop node in 0.5 s without touching it. 24 parallel requests all returned
-200.
+| Where | Previous build |
+|---|---|
+| laptop | `bin\fluffed.exe.prev` (`042F8D22…`); older: `bin\fluffed.exe.pre-9` (`7507E8C4…`), `bin\noded.exe.prev` (`F9696D5E…`) |
+| hub A | `~/trinity/noded-linux-amd64.prev` (`15f65a8a…`) |
+| hub B | `~/trinity/fluffled-linux-amd64.prev` (`15f65a8a…`) |
+| node-c | `/home/trinity/trinity/noded-linux-amd64.prev` (`3cf537db…`) |
+
+Restart commands: laptop stop/start the `TrinityNode` task; hub A
+`pkill -f '^./noded-linux-amd64'` then `setsid ./noded-linux-amd64 -config
+config.json >> hub.log 2>&1`; hub B `sudo systemctl restart trinity-hub-b`;
+node-c `systemctl --user restart trinity-node`.
+
+Verified on the 2026-12-07 deployment: all four `/status` endpoints return
+`ok:true`; hub A's log shows `hub-b`, `node-c` and `laptop` reconnecting after
+the restart; a new session from the laptop is placed on hub A across the hub
+link and returns 200; node-c serves relayed requests with `forwarded=true`.
 
 Rebuild and redeploy:
 
 ```sh
 go build -o bin/fluffled.exe ./cmd/fluffled                                  # laptop
-GOOS=linux GOARCH=amd64 go build -o bin/fluffled-linux-amd64 ./cmd/fluffled  # hub, node-c
+GOOS=linux GOARCH=amd64 go build -o bin/noded-linux-amd64 ./cmd/fluffled     # hub A, node-c
+GOOS=linux GOARCH=amd64 go build -o bin/fluffled-linux-amd64 ./cmd/fluffled  # hub B
 ```
 
-The build target is `fluffled`. The running services still look for `noded`, so
-until the unit and task names are renamed together, deploy the new build under
-the existing `noded` file name:
+The build target is `fluffled`. The running services keep their pre-rename
+names, so deploy each build under the file name its service already uses:
+`bin\fluffed.exe` on the laptop, `noded-linux-amd64` on hub A and node-c, and
+`fluffled-linux-amd64` on hub B.
 
 ```sh
-scp bin/fluffled-linux-amd64 zhangyz@101.200.36.237:trinity/noded-linux-amd64.new
+# hub A (setsid, cron @reboot)
+scp bin/noded-linux-amd64 zhangyz@101.200.36.237:trinity/noded-linux-amd64.new
 ssh zhangyz@101.200.36.237 'cd ~/trinity && chmod +x noded-linux-amd64.new && \
-  mv noded-linux-amd64 noded-linux-amd64.prev && mv noded-linux-amd64.new noded-linux-amd64 && \
-  pkill -f "noded-linux-amd64 -config" && \
-  setsid ./noded-linux-amd64 -config config.json >> hub.log 2>&1 &'
+  cp -p noded-linux-amd64 noded-linux-amd64.prev && mv noded-linux-amd64.new noded-linux-amd64 && \
+  (pkill -f "^./noded-linux-amd64" || true) && sleep 1 && \
+  setsid ./noded-linux-amd64 -config config.json >> hub.log 2>&1 < /dev/null &'
+
+# hub B (systemd)
+scp bin/fluffled-linux-amd64 ubuntu@101.42.239.160:trinity/fluffled-linux-amd64.new
+ssh ubuntu@101.42.239.160 'cd ~/trinity && chmod +x fluffled-linux-amd64.new && \
+  cp -p fluffled-linux-amd64 fluffled-linux-amd64.prev && mv fluffled-linux-amd64.new fluffled-linux-amd64 && \
+  sudo systemctl restart trinity-hub-b'
 ```
 
-On the laptop, stop `TrinityNode`, copy `bin\fluffled.exe` over `bin\noded.exe`,
-and start the task again. For node-c, copy the same binary through the hub and
-swap it the same way, then `systemctl --user restart trinity-node`.
+On the laptop, stop `TrinityNode`, copy the new build over `bin\fluffed.exe`,
+and start the task again. For node-c, copy `bin/noded-linux-amd64` through the
+hub (`scp -P 22022 -i ~/.ssh/id_intranet ... trinity@127.0.0.1:trinity/`), swap
+it the same way, then `systemctl --user restart trinity-node`.
 
 ## Sealed keys
 
@@ -662,8 +682,25 @@ The hub only needs a peer entry:
 { "id": "node-c", "token": "<random>" }
 ```
 
-Verified: `hub: node "node-c" connected`, `/status` ok, and a request through it
-was served locally with its own key (`forwarded=false`).
+Verified on 2026-12-07: `hub: node "node-c" connected`, `/status` ok, and a
+relayed request through it returned 200 (`forwarded=true`).
+
+## Outbound address family
+
+Every outbound connection (upstream, usage, compaction, client identity and the
+tunnel to a hub) uses the same dialer. `network.family` selects its policy:
+
+```json
+"network": { "family": "auto" }
+```
+
+- `auto` (default) follows the system address order and retries over IPv4 when
+  an attempt ends with `network is unreachable`, which is what a host without a
+  usable IPv6 route returns.
+- `ipv4` dials A records only; `ipv6` dials AAAA only.
+
+A node on an IPv4-only network needs no configuration. Set `ipv4` to skip the
+failed IPv6 attempt entirely.
 
 ## Local proxy
 

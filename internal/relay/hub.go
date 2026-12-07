@@ -929,6 +929,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Routing and compaction work on plain JSON. A node normally sends plain
+	// bytes already, but an older or direct sender may gzip them.
+	body = edge.DecodeRequestBody(r.Header, body)
 	r.Header.Del("Authorization")
 	r.Header.Del(legacyRelay)
 	conversation := edge.Conversation(r.Header, h.edge.SessionHeader())
