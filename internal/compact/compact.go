@@ -332,6 +332,18 @@ func (m *Manager) sanitize(s string) string {
 	return s
 }
 
+// fallbackLabel names what the chain tries after provider i: the next
+// configured provider, the Go fallback, or nothing left.
+func (m *Manager) fallbackLabel(i int) string {
+	if i+1 < len(m.providers) {
+		return m.providers[i+1].Name
+	}
+	if m.fallback != nil {
+		return "go:" + m.fallback.Model
+	}
+	return "no provider or fallback left"
+}
+
 // failureClass turns a provider error into the short category status and logs
 // carry. The raw error can contain a URL or response body, so it never leaves
 // this function unclassified.
@@ -421,10 +433,11 @@ func (m *Manager) Prepare(ctx context.Context, conversation string, body []byte,
 
 	text := p.TextFor(cut)
 	last := ""
-	for _, prov := range m.providers {
+	for i, prov := range m.providers {
+		next := m.fallbackLabel(i)
 		if prov.Client == nil {
 			last = prov.Name + ": unavailable"
-			log.Printf("WARN compact: %s unavailable: %s; trying next", prov.Name, "no client")
+			log.Printf("WARN compact: %s unavailable: no client; falling back to %s", prov.Name, next)
 			continue
 		}
 		if prov.QuotaFloor > 0 {
@@ -433,19 +446,19 @@ func (m *Manager) Prepare(ctx context.Context, conversation string, body []byte,
 			cancel()
 			if err != nil {
 				last = prov.Name + ": unavailable"
-				log.Printf("WARN compact: %s unavailable: %s; trying next", prov.Name, failureClass(err))
+				log.Printf("WARN compact: %s unavailable: %s; falling back to %s", prov.Name, failureClass(err), next)
 				continue
 			}
 			if float64(q.Percent)/100 < prov.QuotaFloor {
 				last = fmt.Sprintf("%s quota %d%% below %.0f%%", prov.Name, q.Percent, prov.QuotaFloor*100)
-				log.Printf("WARN compact: %s; trying next", last)
+				log.Printf("WARN compact: %s; falling back to %s", last, next)
 				continue
 			}
 		}
 		summary, err := summarizeSplit(ctx, text, prov.MaxInputTokens, prov.Client.Summarize)
 		if err != nil {
 			last = prov.Name + ": " + failureClass(err)
-			log.Printf("WARN compact: %s failed: %s; trying next", prov.Name, failureClass(err))
+			log.Printf("WARN compact: %s failed: %s; falling back to %s", prov.Name, failureClass(err), next)
 			continue
 		}
 		out, err := p.Rewrite(summary, cut)

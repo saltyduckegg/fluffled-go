@@ -159,6 +159,9 @@ func TestChainSkipsProviderBelowQuota(t *testing.T) {
 	if !strings.Contains(logs.String(), "p1") || !strings.Contains(logs.String(), "quota") {
 		t.Fatalf("log does not name p1's quota demotion: %s", logs.String())
 	}
+	if !strings.Contains(logs.String(), "falling back to p2") {
+		t.Fatalf("log does not name the next provider: %s", logs.String())
+	}
 	st := m.Status()
 	if st.LastProvider != "p2" || st.LastError != "" {
 		t.Fatalf("status = %+v", st)
@@ -222,6 +225,9 @@ func TestChainSkipsFailingProvider(t *testing.T) {
 			}
 			if !strings.Contains(logs.String(), "p1") || !strings.Contains(logs.String(), tc.want) {
 				t.Fatalf("log = %q; want p1 and %q", logs.String(), tc.want)
+			}
+			if !strings.Contains(logs.String(), "falling back to p2") {
+				t.Fatalf("log does not name the next provider: %q", logs.String())
 			}
 			st := m.Status()
 			if st.LastProvider != "p2" || st.LastError != "" {

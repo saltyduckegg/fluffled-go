@@ -111,6 +111,9 @@ func TestGoFallbackRequestShape(t *testing.T) {
 	if !strings.Contains(logs.String(), "original conversation") || !strings.Contains(logs.String(), "Go account") {
 		t.Fatalf("log lacks the privacy warning: %s", logs.String())
 	}
+	if !strings.Contains(logs.String(), "falling back to go:hy4-flash") {
+		t.Fatalf("log does not name the Go fallback as the next target: %s", logs.String())
+	}
 	if got := p.summaryCalls.Load(); got != 1 {
 		t.Fatalf("provider summaries = %d, want 1", got)
 	}
