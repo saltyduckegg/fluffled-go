@@ -1283,6 +1283,195 @@ func TestSentHintFailureMaybeSiblingAffinity(t *testing.T) {
 	}
 }
 
+// After a sent hint failure, a hint-less first placement that draws the
+// recorded peer and then sees it fail before writing must summarize on the
+// hub's fallback. The recorded peer itself may still serve raw.
+func TestMaybeFirstPlacementFallbackSummarizes(t *testing.T) {
+	cases := []struct {
+		name    string
+		healthy bool
+	}{
+		{name: "recorded peer serves raw", healthy: true},
+		{name: "recorded peer fails before write, fallback summarizes"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hubUp := newUpstream(http.StatusOK)
+			defer hubUp.srv.Close()
+			var compactCalls, peerChat int32
+			var healthy atomic.Bool
+			healthy.Store(tc.healthy)
+			peerBodies := make(chan []byte, 4)
+			h := NewHub(newEdge(t, "hub", hubUp.srv.URL), []config.Peer{
+				{ID: "laptop", Token: "la"},
+				{ID: "peer", Token: "p"},
+			}, 0.15, hubStatus(0.99, 0.01), 0.90, countingCompactor(t, &compactCalls))
+			h.ID = "hub"
+			h.KeyID = "hub"
+			h.mu.Lock()
+			h.cached["peer"] = statusEntry{s: statusAt(0.10, 0.90), key: "peer", role: config.KindNode, at: time.Now()}
+			h.mu.Unlock()
+			h.links["peer"] = &link{kind: config.KindNode, tr: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/status" {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(statusJSON(nil, nil, nil)))}, nil
+				}
+				atomic.AddInt32(&peerChat, 1)
+				body, _ := io.ReadAll(req.Body)
+				peerBodies <- body
+				if !healthy.Load() && atomic.LoadInt32(&peerChat) == 2 {
+					return markedEgress503(), nil
+				}
+				if atomic.LoadInt32(&peerChat) == 1 {
+					return nil, errors.New("peer reset after read")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("data: peer\n\n"))}, nil
+			})}
+			sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+			defer sess.Close()
+
+			body := `{"model":"m","messages":[` +
+				`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+				`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+				`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+			send := func(hint string) *http.Response {
+				req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+				req.Header.Set("X-Opencode-Session", "sess")
+				req.Header.Set("X-Opencode-Session-Id", "c1")
+				req.Header.Set(edge.HeaderOwner, "hub")
+				if hint != "" {
+					req.Header.Set(edge.HeaderServedBy, hint)
+				}
+				resp, err := sess.Transport().RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resp
+			}
+
+			first := send("peer")
+			if first.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("first status = %d; want a refused redraw", first.StatusCode)
+			}
+			first.Body.Close()
+			if got := h.maybeServed("sess", "c1"); got != "peer" {
+				t.Fatalf("maybe(c1) = %q; want peer", got)
+			}
+
+			second := send("")
+			got := readTestBody(t, second.Body)
+			second.Body.Close()
+			if second.StatusCode != http.StatusOK {
+				t.Fatalf("second status = %d; want 200 (body %q)", second.StatusCode, got)
+			}
+			select {
+			case peerBody := <-peerBodies:
+				if string(peerBody) != body {
+					t.Fatalf("first peer body = %q; want the raw prompt", peerBody)
+				}
+			default:
+				t.Fatal("the first peer attempt was not recorded")
+			}
+			select {
+			case peerBody := <-peerBodies:
+				if string(peerBody) != body {
+					t.Fatalf("second peer body = %q; want the raw prompt", peerBody)
+				}
+			default:
+				t.Fatal("the second peer attempt was not recorded")
+			}
+			if tc.healthy {
+				if got := atomic.LoadInt32(&compactCalls); got != 0 {
+					t.Fatalf("compaction calls = %d; want none when the recorded peer served", got)
+				}
+				return
+			}
+			select {
+			case hubBody := <-hubUp.bodies:
+				if string(hubBody) == body {
+					t.Fatal("the fallback served the raw prefix although the recorded peer may have it")
+				}
+				if !strings.Contains(string(hubBody), "THE SUMMARY") {
+					t.Fatalf("fallback body = %q; want a summary", hubBody)
+				}
+			default:
+				t.Fatal("the fallback never reached the hub upstream")
+			}
+			if got := atomic.LoadInt32(&compactCalls); got == 0 {
+				t.Fatal("the fallback was not summarized")
+			}
+		})
+	}
+}
+
+// A maybe-recorded conversation must not be told to serve locally on a
+// different source account; only the recorded source may stay raw.
+func TestMaybeServeLocalRequiresSameAccount(t *testing.T) {
+	cases := []struct {
+		name      string
+		maybe     string
+		wantLocal bool
+	}{
+		{name: "other source is redrawn or refused", maybe: "oldpeer"},
+		{name: "recorded source serves locally", maybe: "laptop", wantLocal: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newUpstream(http.StatusOK)
+			defer up.srv.Close()
+			var compactCalls int32
+			nodeHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/status" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, statusJSON(boolPtr(true), boolPtr(true), boolPtr(true)))
+					return
+				}
+				_, _ = io.WriteString(w, "node")
+			})
+			h := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{
+				{ID: "laptop", Token: "la"},
+				{ID: "oldpeer", Token: "op"},
+				{ID: "other", Token: "o"},
+			}, 0.15, hubStatus(0.99, 0.01), 0.90, countingCompactor(t, &compactCalls))
+			h.ID = "hub"
+			h.KeyID = "hub"
+			h.mu.Lock()
+			h.cached["oldpeer"] = statusEntry{s: health.Status{MonthlyPct: 0.10, Headroom: 0.90, Stale: true}, key: "oldpeer", role: config.KindNode, at: time.Now()}
+			h.cached["other"] = statusEntry{s: health.Status{MonthlyPct: 0.10, Headroom: 0.90, Stale: true}, key: "other", role: config.KindNode, at: time.Now()}
+			h.mu.Unlock()
+			h.recordMaybeServed("sess", "c1", tc.maybe)
+			sess := startHubSession(t, h, "laptop", "la", nodeHandler)
+			defer sess.Close()
+
+			body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}`
+			req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("X-Opencode-Session", "sess")
+			req.Header.Set("X-Opencode-Session-Id", "c1")
+			req.Header.Set(edge.HeaderOwner, "hub")
+			resp, err := sess.Transport().RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := readTestBody(t, resp.Body)
+			resp.Body.Close()
+			if tc.wantLocal {
+				if resp.StatusCode != http.StatusConflict || resp.Header.Get(edge.HeaderServeLocal) != "1" {
+					t.Fatalf("status = %d, serve-local = %q; want a local 409 for the recorded source (body %q)", resp.StatusCode, resp.Header.Get(edge.HeaderServeLocal), got)
+				}
+			} else {
+				if resp.StatusCode == http.StatusConflict || resp.Header.Get(edge.HeaderServeLocal) == "1" {
+					t.Fatalf("status = %d, serve-local = %q; a different source must not serve locally raw", resp.StatusCode, resp.Header.Get(edge.HeaderServeLocal))
+				}
+				if resp.StatusCode != http.StatusServiceUnavailable {
+					t.Fatalf("status = %d; want a readable 503 after redrawing without the source (body %q)", resp.StatusCode, got)
+				}
+			}
+			if got := atomic.LoadInt32(&compactCalls); got != 0 {
+				t.Fatalf("compaction calls = %d; want none for a serve-local check", got)
+			}
+		})
+	}
+}
+
 // The per-conversation maybe record is bounded like the affinity and moved maps.
 func TestMaybeServedIsBounded(t *testing.T) {
 	h := &Hub{}

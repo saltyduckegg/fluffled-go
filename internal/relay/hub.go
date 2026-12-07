@@ -1472,7 +1472,11 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		return
 	}
 	if source != "" && p.Node == source {
-		if p.Entry.serveLocal {
+		// A maybe-recorded conversation may stay raw only on the account that
+		// may already have it. When the source is some other account, do not
+		// ask it to serve locally: redraw without it (the recorded account may
+		// still be selected) or refuse below.
+		if p.Entry.serveLocal && !(maybe != "" && source != maybe) {
 			h.remember(placement, p.Node)
 			log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=source node; serving locally",
 				source, p.Entry.s.MonthlyPct*100, p.Entry.s.ResetAt.Format("2006-01-02"), p.Pace, p.Entry.s.Headroom,
@@ -1484,6 +1488,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		}
 		// An older source does not understand the serve-local signal; keep it
 		// out of the draw, as before, so a rolling upgrade stays compatible.
+		// The same redraw applies when the source may not have this
+		// conversation and another account already may.
 		p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation)
 		if !ok {
 			refuseUnavailable(w, p)
@@ -1598,7 +1604,11 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	fallback := h.fallbackSummaryFor(target, discardedPace, summaryCandidates(summary), self, selfOK, reason)
 	var served bool
 	var why string
-	summarized := !(first && !sent && !moved)
+	// A fallback serves this hub's own key. If another account may already have
+	// seen this conversation, the fallback must summarize even when the failed
+	// target was the recorded account: only that same account may stay raw.
+	maybe := h.maybeServed(session, conversation)
+	summarized := !(first && !sent && !moved) || (maybe != "" && h.SelfID() != maybe)
 	if !summarized {
 		// No account has seen this conversation yet: the hub's own key is a
 		// safe first placement and needs no summary.
