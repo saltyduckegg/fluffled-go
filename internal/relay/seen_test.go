@@ -368,6 +368,129 @@ func TestSeenAffinityRecreatesDeletedFile(t *testing.T) {
 	}
 }
 
+// TestOpenSeenAffinityFirstEnableWritesMarker covers a first enable: there is
+// neither a state file nor a marker, so the set is fresh and healthy and the
+// empty marker records that the feature was enabled.
+func TestOpenSeenAffinityFirstEnableWritesMarker(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-state.jsonl")
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Degraded() {
+		t.Fatal("a first enable is degraded")
+	}
+	if lines := readSeenLines(t, path); len(lines) != 1 {
+		t.Fatalf("lines = %v; want only a fresh header", lines)
+	}
+	marker := path + ".enabled"
+	info, err := os.Stat(marker)
+	if err != nil {
+		t.Fatalf("first enable did not write %s: %v", marker, err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("marker size = %d; want an empty file", info.Size())
+	}
+	if s.Known("fresh") {
+		t.Fatal("a fresh set knows an affinity it never saw")
+	}
+}
+
+// TestOpenSeenAffinityLostFileDegrades covers a state file deleted after the
+// feature was enabled: the marker remains, so the reopen is degraded and starts
+// a fresh header instead of mistaking the loss for a first enable.
+func TestOpenSeenAffinityLostFileDegrades(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-state.jsonl")
+	first, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Observe("placed")
+	if _, err := os.Stat(path + ".enabled"); err != nil {
+		t.Fatalf("first enable did not write the marker: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Degraded() {
+		t.Fatal("a state file lost after enable did not degrade the set")
+	}
+	if s.Known("placed") {
+		t.Fatal("a lost set still knows an affinity from before the loss")
+	}
+	if lines := readSeenLines(t, path); len(lines) != 1 {
+		t.Fatalf("lines = %v; want a fresh header", lines)
+	}
+	if _, err := os.Stat(path + ".enabled"); err != nil {
+		t.Fatalf("the marker was removed: %v", err)
+	}
+}
+
+// TestOpenSeenAffinityEmptyFileDegrades covers a state file truncated to zero
+// bytes after enable: it is a lost set, not a first enable.
+func TestOpenSeenAffinityEmptyFileDegrades(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	if _, err := OpenSeenAffinity(path, testSalt); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Degraded() {
+		t.Fatal("an empty state file with the marker did not degrade the set")
+	}
+}
+
+// TestOpenSeenAffinityUnusablePathReturnsError covers a path that cannot be
+// used at startup: a missing parent directory or a directory at the path.
+func TestOpenSeenAffinityUnusablePathReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	if s, err := OpenSeenAffinity(filepath.Join(dir, "missing", "session-state.jsonl"), testSalt); err == nil {
+		t.Fatalf("OpenSeenAffinity with a missing parent = %v, nil; want an error", s)
+	}
+	asDir := filepath.Join(dir, "state-dir")
+	if err := os.Mkdir(asDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := OpenSeenAffinity(asDir, testSalt); err == nil {
+		t.Fatalf("OpenSeenAffinity on a directory = %v, nil; want an error", s)
+	}
+}
+
+// TestNewDegradedSeenAffinity covers the in-memory fallback: it is non-nil,
+// degraded, keeps this run's placements in memory only, and never reports an
+// unobserved affinity as known.
+func TestNewDegradedSeenAffinity(t *testing.T) {
+	s := NewDegradedSeenAffinity()
+	if s == nil {
+		t.Fatal("NewDegradedSeenAffinity returned nil")
+	}
+	if s.path != "" {
+		t.Fatalf("path = %q; want in-memory only", s.path)
+	}
+	if !s.Degraded() {
+		t.Fatal("the fallback set is not degraded")
+	}
+	if s.Known("unseen") {
+		t.Fatal("the fallback set knows an affinity it never saw")
+	}
+	s.Observe("placed")
+	if !s.Known("placed") {
+		t.Fatal("the fallback set did not keep an observed affinity in memory")
+	}
+}
+
 // readSeenLines returns the non-empty lines of a state file.
 func readSeenLines(t *testing.T, path string) []string {
 	t.Helper()

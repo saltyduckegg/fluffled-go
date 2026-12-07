@@ -113,9 +113,15 @@ another hub or key. A brand-new affinity is still a normal first placement. The
 remaining limits are: the hub's own affinity, moved and summary-cache state is
 still in memory, so a hub restart re-opens the window for sessions it was
 serving; a corrupt, unreadable or oversized state file runs that process
-degraded (every affinity not yet placed is treated as moved), a missing or empty
-file is a fresh set that is not degraded, and the affinities a damaged file lost
-stay lost; a changed `session_salt` invalidates the file (degraded, as after
+degraded (every affinity not yet placed is treated as moved), and the affinities
+a damaged file lost stay lost; an unusable state path (a missing parent
+directory, a permission or stat error, a directory at the path) disables
+persistence and also runs that process degraded, so nothing is first-placed raw;
+a missing or empty file is a fresh set that is not degraded only on first
+enable, which writes an empty `<path>.enabled` marker beside it — a state file
+lost or emptied after that (marker present) degrades the run the same way, so
+every affinity not yet placed is moved (summarized, or refused with `503`),
+never raw; a changed `session_salt` invalidates the file (degraded, as after
 rotation); and the set holds only the newest 16 384 affinities, so an affinity
 older than that is no longer known. A new conversation under an already-placed
 affinity is summarized once after a restart. A subagent's owner and epoch are in

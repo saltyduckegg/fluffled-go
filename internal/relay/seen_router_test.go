@@ -602,3 +602,123 @@ func TestSeenAffinityCorruptDegrades(t *testing.T) {
 		t.Fatalf("record = %+v; want SeenOnly", rec)
 	}
 }
+
+// TestSeenAffinityFirstEnablePlacesRaw: a first enable (no state file, no
+// marker) is not degraded, writes the marker, and a fresh affinity is an
+// ordinary raw first placement.
+func TestSeenAffinityFirstEnablePlacesRaw(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-state.jsonl")
+	b := newHubRig(t, "hub-b", 0.9, 0.5,
+		[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, nil)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+
+	seen, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen.Degraded() {
+		t.Fatal("a first enable is degraded")
+	}
+	if _, err := os.Stat(path + ".enabled"); err != nil {
+		t.Fatalf("first enable did not write the marker: %v", err)
+	}
+	n := joinSeenNode(t, b, seen)
+	e := newEdge(t, "laptop", laptopUp.srv.URL)
+	e.SetForwarder(n.router)
+
+	body := `{"model":"m","messages":[{"role":"user","content":"FRESH-1"},{"role":"user","content":"FRESH-2"}]}`
+	rec := postSession(t, e, "s1", "conv1", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; body %s", rec.Code, rec.Body.String())
+	}
+	if got := string(<-b.up.bodies); got != body {
+		t.Fatalf("upstream body = %q; want the raw first placement", got)
+	}
+	reqs := n.hub.requestHeaders()
+	if len(reqs) != 1 || edge.Moved(reqs[0]) {
+		t.Fatalf("hub requests = %v; want one first placement", reqs)
+	}
+	if reqs[0].Get(edge.HeaderNewConversation) != "1" {
+		t.Fatal("a first-enabled fresh affinity was not marked as a new conversation")
+	}
+}
+
+// TestSeenAffinityLostFileIsMoved: a state file created once and then deleted
+// (marker present) degrades the next start, and a fresh affinity is moved and
+// refused instead of being first-placed raw.
+func TestSeenAffinityLostFileIsMoved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	first, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Observe("placed")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	b := newHubRig(t, "hub-b", 0.9, 0.5,
+		[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, nil)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+
+	seen, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !seen.Degraded() {
+		t.Fatal("a lost state file did not degrade the next start")
+	}
+	n := joinSeenNode(t, b, seen)
+	e := newEdge(t, "laptop", laptopUp.srv.URL)
+	e.SetForwarder(n.router)
+
+	body := `{"model":"m","messages":[{"role":"user","content":"FRESH-1"},{"role":"user","content":"FRESH-2"}]}`
+	rec := postSession(t, e, "fresh", "fresh", body)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 for a lost set's fresh affinity", rec.Code)
+	}
+	if len(b.up.bodies) != 0 {
+		t.Fatal("a lost set sent a raw first placement")
+	}
+	reqs := n.hub.requestHeaders()
+	if len(reqs) != 1 || !edge.Moved(reqs[0]) {
+		t.Fatalf("hub requests = %v; want one moved request", reqs)
+	}
+	if reqs[0].Get(edge.HeaderNewConversation) != "" {
+		t.Fatal("a lost set advertised a fresh affinity as a new conversation")
+	}
+}
+
+// TestSeenAffinityDegradedFallbackNeverFirstPlaces: a router given the in-memory
+// fallback (as cmd/fluffled does when the state path is unusable) never
+// first-places raw.
+func TestSeenAffinityDegradedFallbackNeverFirstPlaces(t *testing.T) {
+	seen := NewDegradedSeenAffinity()
+	if seen == nil || !seen.Degraded() {
+		t.Fatal("the fallback set is not degraded")
+	}
+	b := newHubRig(t, "hub-b", 0.9, 0.5,
+		[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, nil)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+
+	n := joinSeenNode(t, b, seen)
+	e := newEdge(t, "laptop", laptopUp.srv.URL)
+	e.SetForwarder(n.router)
+
+	body := `{"model":"m","messages":[{"role":"user","content":"FRESH-1"},{"role":"user","content":"FRESH-2"}]}`
+	rec := postSession(t, e, "fresh", "fresh", body)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 from the fallback set", rec.Code)
+	}
+	if len(b.up.bodies) != 0 {
+		t.Fatal("the fallback set sent a raw first placement")
+	}
+	reqs := n.hub.requestHeaders()
+	if len(reqs) != 1 || !edge.Moved(reqs[0]) {
+		t.Fatalf("hub requests = %v; want one moved request", reqs)
+	}
+}

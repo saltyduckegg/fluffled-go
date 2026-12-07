@@ -612,12 +612,14 @@ a persisted set of the affinities it has already placed.
   every affinity id it places to `session_state_file`
   (`session-state.jsonl` by default, next to the working directory, mode 0600).
   The file is a header line plus one fixed-width `{"h":"..."}` line per affinity,
-  so it names no session; a 4096-byte client id still costs one line. A node
-  restart or the 8192-session table eviction no longer makes a known affinity
-  look new: its next conversation is treated as moved, so the owner hub
-  summarizes it or refuses with `503` when it cannot. A brand-new affinity is
-  still a first placement with `X-Fluffle-New-Conversation: 1`, and a new
-  conversation under an already-placed affinity is summarized once after a
+  so it names no session; a 4096-byte client id still costs one line. An empty
+  `<path>.enabled` marker beside it (mode 0600, contents never read) records that
+  the feature was enabled, so a file lost after that is not mistaken for a first
+  enable. A node restart or the 8192-session table eviction no longer makes a
+  known affinity look new: its next conversation is treated as moved, so the
+  owner hub summarizes it or refuses with `503` when it cannot. A brand-new
+  affinity is still a first placement with `X-Fluffle-New-Conversation: 1`, and a
+  new conversation under an already-placed affinity is summarized once after a
   restart. The file is bounded: the newest 16 384 affinities (twice the session
   table) are kept, oldest first, and a larger file is compacted in place with an
   atomic rename.
@@ -626,18 +628,23 @@ a persisted set of the affinities it has already placed.
   still be placed as new, so the node-side set does not cover a hub restart. The
   hub's own boot check remains a second guard for the first request of a
   placement.
-- **A damaged state file degrades the run.** A missing or empty file is created
-  with a fresh header and is not degraded. A file larger than 8 MiB, or one
-  whose header is missing, unparseable or the wrong version, is preserved beside
-  the state file as `<path>.corrupt-<unix>` and replaced with a fresh header. A
-  changed `session_salt` also starts a fresh header. In each of those three
-  cases the run is degraded: for the rest of that process every affinity not yet
-  placed is treated as moved (summarized, or `503`), so a damaged cache cannot
-  leak a raw prefix; the affinities the file lost stay lost. A file that cannot
-  be read at all (for example a permission error) is left in place, persistence
-  is disabled for the run, and the run stays degraded the same way, so nothing
-  is first-placed raw. Rotating the salt means draining the node, stopping it
-  and deleting the state file before the restart.
+- **A damaged or lost state file degrades the run.** A missing or empty file is
+  created with a fresh header and is not degraded only on first enable, which
+  writes the empty `<path>.enabled` marker. A file lost or emptied after that
+  (the marker is present) is a lost set: the node writes a fresh header, keeps
+  the marker, and runs degraded. A file larger than 8 MiB, or one whose header is
+  missing, unparseable or the wrong version, is preserved beside the state file
+  as `<path>.corrupt-<unix>` and replaced with a fresh header. A changed
+  `session_salt` also starts a fresh header. In each of those cases the run is
+  degraded: for the rest of that process every affinity not yet placed is treated
+  as moved (summarized, or `503`), so a damaged cache cannot leak a raw prefix;
+  the affinities the file lost stay lost. A file that cannot be read at all (for
+  example a permission error) is left in place, persistence is disabled for the
+  run, and the run stays degraded the same way. An unusable path — a missing
+  parent directory, a permission or stat error, or a directory at the path — also
+  disables persistence and keeps the run degraded, so nothing is first-placed
+  raw. Rotating the salt means draining the node, stopping it, and deleting both
+  the state file and its `.enabled` marker before the restart.
 - **The set is bounded.** After 16 384 placements the oldest affinity is
   forgotten. A conversation that returns after that many newer affinities is
   first-placed, the same as a brand-new one.

@@ -68,6 +68,12 @@ type SeenAffinity struct {
 // that makes the path unusable (permission, bad directory); a damaged file is
 // preserved and the set is marked degraded, so every affinity not yet placed is
 // treated as moved for the rest of this process.
+//
+// A marker file beside the state file records that the feature was enabled. A
+// missing or empty state file with the marker present was lost after enable, so
+// the run is degraded; without the marker it is a first enable and the marker is
+// created. Callers that cannot open a usable path (an error is returned) should
+// use NewDegradedSeenAffinity so a lost set never first-places raw.
 func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 	if path == "" {
 		return nil, errors.New("session state file path is empty")
@@ -83,7 +89,7 @@ func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		if err := s.rewriteLocked(); err != nil {
+		if err := s.startFresh(); err != nil {
 			return nil, err
 		}
 		return s, nil
@@ -92,8 +98,11 @@ func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 		s.corrupt(fmt.Sprintf("%d bytes is larger than %d", info.Size(), seenMaxBytes))
 		return s, nil
 	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s is a directory", path)
+	}
 	if info.Size() == 0 {
-		if err := s.rewriteLocked(); err != nil {
+		if err := s.startFresh(); err != nil {
 			return nil, err
 		}
 		return s, nil
@@ -106,7 +115,72 @@ func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 		return s, nil
 	}
 	s.load(data)
+	s.ensureMarker()
 	return s, nil
+}
+
+// NewDegradedSeenAffinity returns an in-memory set for a node whose state path
+// could not be opened. It remembers the affinities placed this run, but every
+// affinity not yet placed is treated as moved, so a lost set never first-places
+// raw. It never touches the disk.
+func NewDegradedSeenAffinity() *SeenAffinity {
+	return &SeenAffinity{
+		ids:      map[string]bool{},
+		degraded: true,
+	}
+}
+
+// startFresh writes a fresh header after a missing or empty state file. With the
+// enabled marker present the file was lost after the feature was enabled, so the
+// run is degraded; without it this is a first enable and the marker is created.
+func (s *SeenAffinity) startFresh() error {
+	lost := s.markerPresent()
+	if err := s.rewriteLocked(); err != nil {
+		return err
+	}
+	if lost {
+		log.Printf("session state: %s is missing or empty but %s exists; the set was lost; every affinity not yet placed is treated as moved this run", s.path, s.markerPath())
+		s.degraded = true
+		return nil
+	}
+	s.ensureMarker()
+	return nil
+}
+
+// markerPath is the empty marker beside the state file that records the feature
+// was enabled, so a file lost after that is a lost set rather than a first
+// enable.
+func (s *SeenAffinity) markerPath() string {
+	return s.path + ".enabled"
+}
+
+// markerPresent reports whether the enabled marker exists. A stat error other
+// than "not exist" counts as present, so an unreadable marker fails closed.
+func (s *SeenAffinity) markerPresent() bool {
+	if s.path == "" {
+		return false
+	}
+	_, err := os.Stat(s.markerPath())
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	log.Printf("session state: stat %s: %v; treating the marker as present", s.markerPath(), err)
+	return true
+}
+
+// ensureMarker creates the empty marker when it is missing. A write failure is
+// logged and does not fail startup; the run keeps working, but a later lost
+// state file could be mistaken for a first enable.
+func (s *SeenAffinity) ensureMarker() {
+	if s.path == "" || s.markerPresent() {
+		return
+	}
+	if err := os.WriteFile(s.markerPath(), nil, 0o600); err != nil {
+		log.Printf("session state: write %s: %v; a lost state file may look like a first enable", s.markerPath(), err)
+	}
 }
 
 // load parses a state file. A malformed data line is skipped and compacted; a
@@ -207,6 +281,7 @@ func (s *SeenAffinity) corrupt(reason string) {
 		log.Printf("session state: write %s: %v; keeping the set in memory only", s.path, err)
 		s.path = ""
 	}
+	s.ensureMarker()
 }
 
 // Degraded reports whether the previous set was lost, so an affinity that is
