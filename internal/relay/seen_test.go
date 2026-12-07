@@ -1,0 +1,270 @@
+package relay
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+// TestOpenSeenAffinityCreatesFile covers a missing state file: a fresh header is
+// written with owner-only permissions and the set starts empty and healthy.
+func TestOpenSeenAffinityCreatesFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Known("x") {
+		t.Fatal("a fresh set knows an affinity it never saw")
+	}
+	if s.Degraded() {
+		t.Fatal("a fresh set is degraded")
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o; want 0600", info.Mode().Perm())
+	}
+	lines := readSeenLines(t, path)
+	if len(lines) != 1 {
+		t.Fatalf("lines = %d; want only the header", len(lines))
+	}
+	var hdr seenHeader
+	if err := json.Unmarshal([]byte(lines[0]), &hdr); err != nil {
+		t.Fatalf("header %q: %v", lines[0], err)
+	}
+	if hdr.Version != seenVersion || hdr.Salt != seenSaltFingerprint(testSalt) {
+		t.Fatalf("header = %+v; want version %d and the salt fingerprint", hdr, seenVersion)
+	}
+	if len(hdr.Salt) != 16 {
+		t.Fatalf("salt fingerprint %q is not 16 hex chars", hdr.Salt)
+	}
+}
+
+// TestOpenSeenAffinityCorruptDegrades covers an unusable file: it is preserved
+// beside the state file, the process keeps running, and every affinity not yet
+// placed is treated as moved.
+func TestOpenSeenAffinityCorruptDegrades(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-state.jsonl")
+	if err := os.WriteFile(path, []byte("not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Degraded() {
+		t.Fatal("a corrupt file did not degrade the set")
+	}
+	copies, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(copies) != 1 {
+		t.Fatalf("corrupt copies = %v; want one preserved file", copies)
+	}
+	if b, err := os.ReadFile(copies[0]); err != nil || string(b) != "not json\n" {
+		t.Fatalf("preserved file = %q, %v; want the original bytes", b, err)
+	}
+	if lines := readSeenLines(t, path); len(lines) != 1 {
+		t.Fatalf("fresh file lines = %v; want only a header", lines)
+	}
+	if s.Known("anything") {
+		// Known is pure membership; the router consults Degraded separately.
+		t.Fatal("a degraded set reported an affinity as known")
+	}
+}
+
+// TestOpenSeenAffinitySkipsBadLines covers a damaged tail: valid entries are
+// kept, the bad line is skipped without degrading, and the file is compacted.
+func TestOpenSeenAffinitySkipsBadLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	hasher := &SeenAffinity{seed: testSalt}
+	first, second := hasher.hash("s1"), hasher.hash("s2")
+	content := fmt.Sprintf("{\"v\":1,\"salt\":%q}\n{\"h\":%q}\n{\"h\":%q}\n{\"h\":\"zz\"}\n",
+		seenSaltFingerprint(testSalt), first, second)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Degraded() {
+		t.Fatal("a malformed data line degraded the set")
+	}
+	if !s.Known("s1") || !s.Known("s2") {
+		t.Fatal("valid affinities were lost")
+	}
+	lines := readSeenLines(t, path)
+	if len(lines) != 3 {
+		t.Fatalf("compacted lines = %v; want a header and two entries", lines)
+	}
+	// Reopening the compacted file keeps both entries.
+	again, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Known("s1") || !again.Known("s2") || again.Degraded() {
+		t.Fatal("the compacted file did not load cleanly")
+	}
+}
+
+// TestSeenAffinityBound covers the in-memory bound: the oldest hash is evicted
+// so the set never exceeds seenCap.
+func TestSeenAffinityBound(t *testing.T) {
+	s := &SeenAffinity{seed: testSalt, ids: map[string]bool{}}
+	for i := 0; i < seenCap+2; i++ {
+		s.Observe(fmt.Sprintf("affinity-%d", i))
+	}
+	if len(s.order) != seenCap {
+		t.Fatalf("order = %d; want %d", len(s.order), seenCap)
+	}
+	if s.Known("affinity-0") || s.Known("affinity-1") {
+		t.Fatal("the oldest affinities were not evicted")
+	}
+	if !s.Known(fmt.Sprintf("affinity-%d", seenCap+1)) {
+		t.Fatal("the newest affinity was evicted")
+	}
+}
+
+// TestSeenAffinityLoadCompactsOverCap covers the file bound: a file holding more
+// than seenCap entries keeps only the newest ones and is rewritten.
+func TestSeenAffinityLoadCompactsOverCap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	hasher := &SeenAffinity{seed: testSalt}
+	var b strings.Builder
+	fmt.Fprintf(&b, "{\"v\":1,\"salt\":%q}\n", seenSaltFingerprint(testSalt))
+	for i := 0; i < seenCap+10; i++ {
+		fmt.Fprintf(&b, "{\"h\":%q}\n", hasher.hash(fmt.Sprintf("f-%d", i)))
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Degraded() {
+		t.Fatal("an over-cap file degraded the set")
+	}
+	if len(s.order) != seenCap {
+		t.Fatalf("loaded entries = %d; want %d", len(s.order), seenCap)
+	}
+	if s.Known("f-0") || s.Known("f-9") {
+		t.Fatal("the oldest loaded affinities were not dropped")
+	}
+	if !s.Known(fmt.Sprintf("f-%d", seenCap+9)) {
+		t.Fatal("the newest loaded affinity was dropped")
+	}
+	if lines := readSeenLines(t, path); len(lines) != seenCap+1 {
+		t.Fatalf("rewritten lines = %d; want a header and %d entries", len(lines), seenCap)
+	}
+}
+
+// TestSeenAffinityAtomicWrite covers append and rewrite: no temporary file is
+// left behind, the main file reparses, a planted temporary file is ignored, and
+// an oversized file is treated as corrupt.
+func TestSeenAffinityAtomicWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Observe("s1")
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("leftover %s.tmp after a successful append", path)
+	}
+	if lines := readSeenLines(t, path); len(lines) != 2 {
+		t.Fatalf("lines = %v; want a header and one entry", lines)
+	}
+
+	// A temporary file from a crashed rewrite must not be loaded.
+	planted := (&SeenAffinity{seed: testSalt}).hash("planted")
+	tmp := fmt.Sprintf("{\"v\":1,\"salt\":%q}\n{\"h\":%q}\n", seenSaltFingerprint(testSalt), planted)
+	if err := os.WriteFile(path+".tmp", []byte(tmp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Known("planted") {
+		t.Fatal("a planted .tmp file was loaded")
+	}
+	if !loaded.Known("s1") {
+		t.Fatal("the main file did not load")
+	}
+
+	// A file over the load bound is corrupt, not parsed.
+	huge := filepath.Join(t.TempDir(), "session-state.jsonl")
+	if err := os.WriteFile(huge, bytes.Repeat([]byte("a"), seenMaxBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	big, err := OpenSeenAffinity(huge, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !big.Degraded() {
+		t.Fatal("an oversized file did not degrade the set")
+	}
+	if copies, _ := filepath.Glob(huge + ".corrupt-*"); len(copies) != 1 {
+		t.Fatalf("oversized corrupt copies = %v; want one preserved file", copies)
+	}
+}
+
+// TestSeenAffinityHashesIDs covers the on-disk privacy and fixed width: a huge
+// id never appears raw and every data line has the same shape.
+func TestSeenAffinityHashesIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("x", 4096)
+	s.Observe(id)
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(id)) {
+		t.Fatal("the raw affinity id was written to the state file")
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("lines = %d; want a header and one entry", len(lines))
+	}
+	if !regexp.MustCompile(`^\{"h":"[0-9a-f]{32}"\}$`).MatchString(lines[1]) {
+		t.Fatalf("data line = %q; want a fixed-width hash", lines[1])
+	}
+	if len(lines[1]) != len(`{"h":""}`)+32 {
+		t.Fatalf("data line length = %d; want a fixed width", len(lines[1]))
+	}
+}
+
+// readSeenLines returns the non-empty lines of a state file.
+func readSeenLines(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
