@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -936,6 +937,231 @@ func TestExcludedEgressHintRefusesAsEgressFailure(t *testing.T) {
 	}
 	if log := buf.String(); !strings.Contains(log, "reason=egress failed; not drawn again") {
 		t.Fatalf("log = %q; want the excluded egress reason", log)
+	}
+}
+
+// A refused hint re-placement must keep the old affinity: a later turn with no
+// Served-By hint either summarizes before another account (still broken) or
+// stays on the recovered account and serves the raw prompt.
+func TestRefusedHintReplacementKeepsOldAffinity(t *testing.T) {
+	cases := []struct {
+		name    string
+		recover bool
+	}{
+		{name: "still broken summarizes a move"},
+		{name: "recovered serves the old account raw", recover: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newUpstream(http.StatusOK)
+			defer up.srv.Close()
+			var compactCalls int32
+			h := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{
+				{ID: "laptop", Token: "la"},
+				{ID: "oldpeer", Token: "op"},
+				{ID: "other", Token: "o"},
+			}, 0.15, hubStatus(0.99, 0.01), 0.90, countingCompactor(t, &compactCalls))
+			h.ID = "hub"
+			h.KeyID = "hub"
+			h.priority = []string{"other", "oldpeer"}
+
+			oldBodies := make(chan []byte, 1)
+			otherBodies := make(chan []byte, 1)
+			h.links["oldpeer"] = &link{kind: config.KindNode, tr: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, _ := io.ReadAll(req.Body)
+				oldBodies <- body
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("data: old\n\n"))}, nil
+			})}
+			h.links["other"] = &link{kind: config.KindNode, tr: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, _ := io.ReadAll(req.Body)
+				otherBodies <- body
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("data: other\n\n"))}, nil
+			})}
+
+			h.mu.Lock()
+			h.affinity["sess"] = "oldpeer"
+			h.cached["oldpeer"] = statusEntry{s: health.Status{MonthlyPct: 0.10, Headroom: 0.90, Stale: true}, key: "oldpeer", role: config.KindNode, at: time.Now()}
+			h.cached["other"] = statusEntry{s: health.Status{MonthlyPct: 0.10, Headroom: 0.90, Stale: true}, key: "other", role: config.KindNode, at: time.Now()}
+			h.mu.Unlock()
+
+			body := `{"model":"m","messages":[` +
+				`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+				`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+				`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+			sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+			defer sess.Close()
+			send := func(hint string) *http.Response {
+				req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+				req.Header.Set("X-Opencode-Session", "sess")
+				req.Header.Set(edge.HeaderOwner, "hub")
+				if hint != "" {
+					req.Header.Set(edge.HeaderServedBy, hint)
+				}
+				resp, err := sess.Transport().RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resp
+			}
+
+			first := send("oldpeer")
+			if first.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("first status = %d; want a refused re-placement", first.StatusCode)
+			}
+			first.Body.Close()
+			h.mu.Lock()
+			aff := h.affinity["sess"]
+			h.mu.Unlock()
+			if aff != "oldpeer" {
+				t.Fatalf("affinity = %q after a refused re-placement; want oldpeer", aff)
+			}
+
+			h.mu.Lock()
+			if tc.recover {
+				h.cached["oldpeer"] = statusEntry{s: statusAt(0.10, 0.90), key: "oldpeer", role: config.KindNode, at: time.Now()}
+			}
+			h.cached["other"] = statusEntry{s: statusAt(0.10, 0.90), key: "other", role: config.KindNode, at: time.Now()}
+			h.mu.Unlock()
+
+			second := send("")
+			got := readTestBody(t, second.Body)
+			second.Body.Close()
+			if second.StatusCode != http.StatusOK {
+				t.Fatalf("second status = %d; want 200 (body %q)", second.StatusCode, got)
+			}
+			if tc.recover {
+				select {
+				case peerBody := <-oldBodies:
+					if string(peerBody) != body {
+						t.Fatalf("recovered old account body = %q; want the raw prompt", peerBody)
+					}
+				default:
+					t.Fatal("the recovered hinted account was not served")
+				}
+				select {
+				case peerBody := <-otherBodies:
+					t.Fatalf("another account received the raw prompt: %q", peerBody)
+				default:
+				}
+				if got := atomic.LoadInt32(&compactCalls); got != 0 {
+					t.Fatalf("compaction calls = %d; want none when the old account recovered", got)
+				}
+				return
+			}
+			select {
+			case peerBody := <-otherBodies:
+				if string(peerBody) == body {
+					t.Fatal("the still-broken conversation sent its raw prefix to another account")
+				}
+				if !strings.Contains(string(peerBody), "THE SUMMARY") {
+					t.Fatalf("other account body = %q; want a summarized move", peerBody)
+				}
+			default:
+				t.Fatal("the still-broken conversation did not move to another account")
+			}
+			if got := atomic.LoadInt32(&compactCalls); got == 0 {
+				t.Fatal("the still-broken move did not summarize")
+			}
+		})
+	}
+}
+
+// A hinted peer that may have received the request but failed must not mark the
+// conversation moved when the redraw is refused: the same peer can recover and
+// serve the raw prompt, with or without a compactor.
+func TestSentHintFailureDoesNotMarkMoved(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		compactor bool
+	}{
+		{name: "with compactor", compactor: true},
+		{name: "without compactor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newUpstream(http.StatusOK)
+			defer up.srv.Close()
+			var compactCalls, peerCalls int32
+			var fail atomic.Bool
+			fail.Store(true)
+			peerBodies := make(chan []byte, 2)
+			h := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{
+				{ID: "laptop", Token: "la"},
+				{ID: "peer", Token: "p"},
+			}, 0.15, hubStatus(0.99, 0.01), 0.90, countingCompactor(t, &compactCalls))
+			h.ID = "hub"
+			h.KeyID = "hub"
+			if !tc.compactor {
+				h.compactor = nil
+			}
+			h.mu.Lock()
+			h.affinity["sess"] = "peer"
+			h.cached["peer"] = statusEntry{s: statusAt(0.10, 0.90), key: "peer", role: config.KindNode, at: time.Now()}
+			h.mu.Unlock()
+			h.links["peer"] = &link{kind: config.KindNode, tr: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				atomic.AddInt32(&peerCalls, 1)
+				body, _ := io.ReadAll(req.Body)
+				peerBodies <- body
+				if fail.Load() {
+					return nil, errors.New("peer reset")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("data: peer\n\n"))}, nil
+			})}
+			sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+			defer sess.Close()
+
+			body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}`
+			send := func() *http.Response {
+				req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+				req.Header.Set("X-Opencode-Session", "sess")
+				req.Header.Set(edge.HeaderOwner, "hub")
+				req.Header.Set(edge.HeaderServedBy, "peer")
+				resp, err := sess.Transport().RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resp
+			}
+
+			first := send()
+			if first.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("first status = %d; want a refused redraw", first.StatusCode)
+			}
+			first.Body.Close()
+			if h.sessionMoved("sess", "") {
+				t.Fatal("a refused redraw marked the conversation moved")
+			}
+
+			fail.Store(false)
+			h.mu.Lock()
+			h.cached["peer"] = statusEntry{s: statusAt(0.10, 0.90), key: "peer", role: config.KindNode, at: time.Now()}
+			h.mu.Unlock()
+
+			second := send()
+			got := readTestBody(t, second.Body)
+			second.Body.Close()
+			if second.StatusCode != http.StatusOK {
+				t.Fatalf("recovered status = %d; want a raw 200 from the same peer (body %q)", second.StatusCode, got)
+			}
+			if got != "data: peer\n\n" {
+				t.Fatalf("recovered body = %q; want the peer response", got)
+			}
+			if got := atomic.LoadInt32(&peerCalls); got != 2 {
+				t.Fatalf("peer attempts = %d; want the failed attempt and the recovery", got)
+			}
+			for i := 0; i < 2; i++ {
+				select {
+				case peerBody := <-peerBodies:
+					if string(peerBody) != body {
+						t.Fatalf("peer attempt %d body = %q; want the raw short prompt", i+1, peerBody)
+					}
+				default:
+					t.Fatalf("peer attempt %d body was not recorded", i+1)
+				}
+			}
+			if got := atomic.LoadInt32(&compactCalls); got != 0 {
+				t.Fatalf("compaction calls = %d; want none after a refused redraw", got)
+			}
+		})
 	}
 }
 

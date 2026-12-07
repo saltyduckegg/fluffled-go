@@ -1296,11 +1296,11 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 					return
 				}
 				// The hinted account did not serve. It may still have received
-				// the request, so mark the move now; a later refused
-				// re-placement must not leave the old account looking current.
-				if sent {
-					h.markMoved(session, conversation)
-				}
+				// the request; a later turn must summarize only if the
+				// re-placement actually serves another account, so the move is
+				// marked by the serve below and not here. A refused
+				// re-placement leaves the conversation on the old account,
+				// which is exactly where it can recover raw.
 				// Treat it as a move: invalidate the cached status, summarize
 				// before another account sees the prefix, and exclude it from
 				// the redraw so one client request cannot try it twice. Its old
@@ -1322,7 +1322,12 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			// proof that the account is gone, so keep its affinity.
 			return
 		}
-		h.forget(placement)
+		// Keep the old affinity until another account actually serves: a
+		// successful serve overwrites it through remember, and a refused
+		// re-placement must leave the conversation on the account that has it.
+		// Dropping it here would lose the only record that the conversation
+		// was served, so a later turn without a Served-By hint would look like
+		// a new session and could send its raw prefix to another account.
 		var exclude []string
 		if excludedHint != "" {
 			exclude = append(exclude, excludedHint)
