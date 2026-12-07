@@ -10,7 +10,7 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/health"
 )
 
-func TestPlacementWeightsDoubleMostHeadroom(t *testing.T) {
+func TestPlacementWeightsDoubleHighestPace(t *testing.T) {
 	now := time.Now()
 	cands := []placementCandidate{
 		{ID: "node-c", Known: true, Status: health.Status{MonthlyPct: 0.71, ResetAt: now.Add(5 * 24 * time.Hour), Headroom: 0.29}},
@@ -21,15 +21,15 @@ func TestPlacementWeightsDoubleMostHeadroom(t *testing.T) {
 
 	for _, c := range cands {
 		want := health.Pace(c.Status, 0.90, now) + placementWeightFloor
-		if c.ID == "hub-b" {
+		if c.ID == "node-c" {
 			want *= 2
 		}
 		if math.Abs(c.Weight-want) > 1e-9 {
 			t.Fatalf("%s weight = %v; want %v", c.ID, c.Weight, want)
 		}
 	}
-	if cands[2].Weight <= cands[0].Weight {
-		t.Fatalf("most-headroom weight %v is not above node-c %v", cands[2].Weight, cands[0].Weight)
+	if cands[0].Weight <= cands[1].Weight {
+		t.Fatalf("highest-pace weight %v is not above hub-a %v", cands[0].Weight, cands[1].Weight)
 	}
 }
 
@@ -84,7 +84,7 @@ func TestPickOwnerKeepsLocalInTheDraw(t *testing.T) {
 	}
 }
 
-func TestHubPlacementDoublesMostHeadroom(t *testing.T) {
+func TestHubPlacementDoublesHighestPace(t *testing.T) {
 	now := time.Now()
 	h := &Hub{
 		ID:        "hub",
@@ -100,7 +100,7 @@ func TestHubPlacementDoublesMostHeadroom(t *testing.T) {
 		},
 	}
 	got, ok := h.bestNodeExcept(context.Background(), "", "s", "c")
-	if !ok || got != "laptop" {
-		t.Fatalf("placement = %q, %v; want laptop with the highest headroom and double weight", got, ok)
+	if !ok || got != "node-c" {
+		t.Fatalf("placement = %q, %v; want node-c with the highest pace and double weight", got, ok)
 	}
 }

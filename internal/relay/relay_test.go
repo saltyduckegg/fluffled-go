@@ -1301,7 +1301,7 @@ func TestSessionFlowCorrelatesPlacementAndAnswer(t *testing.T) {
 	b.hub.Rnd = func() float64 { return 0 }
 	nodeC := newNodeRig(t, "node-c", 0.01, 0.99, hubConn{a, "nca"}, hubConn{b, "ncb"})
 	_ = nodeC
-	laptop.router.Rnd = func() float64 { return 0 } // owner hub-a
+	laptop.router.Rnd = func() float64 { return 0.5 } // owner hub-a (local and both hubs tie)
 
 	const session = "ses_db48a1b2c3d4e5f6"
 	rec := laptop.do(session, `{"model":"m","messages":[{"role":"user","content":"BODY-SENTINEL"}]}`)

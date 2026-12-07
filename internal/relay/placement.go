@@ -21,24 +21,28 @@ type placementCandidate struct {
 }
 
 // assignPlacementWeights sets each candidate's weight from its deadline
-// pressure and doubles the account with the most headroom. The doubling is a
-// deliberate bias toward the least-used account: it keeps a steady share
-// without letting one account take every new session.
+// pressure and doubles the account with the highest pace. The doubling is a
+// deliberate bias toward the account that most needs traffic: it keeps a
+// steady share without letting one account take every new session.
 func assignPlacementWeights(cands []placementCandidate, target float64, now time.Time) {
-	maxHead := math.Inf(-1)
+	maxPace := math.Inf(-1)
 	for _, c := range cands {
-		if c.Known && c.Status.Headroom > maxHead {
-			maxHead = c.Status.Headroom
+		if !c.Known {
+			continue
+		}
+		if p := health.Pace(c.Status, target, now); p > maxPace {
+			maxPace = p
 		}
 	}
 	for i := range cands {
 		c := &cands[i]
 		w := placementWeightFloor
 		if c.Known {
-			w += health.Pace(c.Status, target, now)
-		}
-		if c.Known && !math.IsInf(maxHead, -1) && c.Status.Headroom >= maxHead-1e-9 {
-			w *= 2
+			p := health.Pace(c.Status, target, now)
+			w += p
+			if !math.IsInf(maxPace, -1) && p >= maxPace-1e-9 {
+				w *= 2
+			}
 		}
 		c.Weight = w
 	}

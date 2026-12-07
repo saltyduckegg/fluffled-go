@@ -101,7 +101,7 @@ the peer is the session's home node, so a session stays put unless the peer is
 clearly further behind. `move_slope` turns the pace difference into a
 probability, capped at `move_cap`. A new session is placed by a weighted draw
 over the entry node and the hubs, and the owner hub repeats it over its pool;
-the account with the most headroom gets double weight. An existing session is
+the account with the highest pace gets double weight. An existing session is
 only reconsidered when its context collapses.
 
 A request that reaches the hub from a node is placed there too: the hub scores
@@ -388,7 +388,7 @@ Placement and transport are separate: placement picks the account that serves a
 session, transport is the path the request takes to reach it.
 
 - **Owner.** A new session is drawn by pace from the accounts the entry node can
-  reach, its own included, with the account that has the most headroom getting
+  reach, its own included, with the account that has the highest pace getting
   double weight. When the local account wins, the session stays there and is
   served with this node's key. Otherwise the chosen hub records the owner
   (`X-Fluffle-Owner`), its epoch and the session's home, and repeats the
