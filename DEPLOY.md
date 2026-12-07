@@ -619,15 +619,18 @@ a persisted set of the affinities it has already placed.
   still be placed as new, so the node-side set does not cover a hub restart. The
   hub's own boot check remains a second guard for the first request of a
   placement.
-- **A damaged state file degrades the run.** A file that is unreadable, larger
-  than 8 MiB, or has a missing, unparseable or wrong-version header is preserved
-  beside the state file as `<path>.corrupt-<unix>` and replaced with a fresh
-  header. For the rest of that process every affinity not yet placed is treated
-  as moved (summarized, or `503`), so a damaged cache cannot leak a raw prefix;
-  the affinities the file lost stay lost. A changed `session_salt` invalidates
-  the file the same way, so rotating the salt means draining the node, stopping
-  it and deleting the state file before the restart. An unusable path (for
-  example a permission error) only logs and disables persistence for that run.
+- **A damaged state file degrades the run.** A missing or empty file is created
+  with a fresh header and is not degraded. A file larger than 8 MiB, or one
+  whose header is missing, unparseable or the wrong version, is preserved beside
+  the state file as `<path>.corrupt-<unix>` and replaced with a fresh header. A
+  changed `session_salt` also starts a fresh header. In each of those three
+  cases the run is degraded: for the rest of that process every affinity not yet
+  placed is treated as moved (summarized, or `503`), so a damaged cache cannot
+  leak a raw prefix; the affinities the file lost stay lost. A file that cannot
+  be read at all (for example a permission error) is left in place, persistence
+  is disabled for the run, and the run stays degraded the same way, so nothing
+  is first-placed raw. Rotating the salt means draining the node, stopping it
+  and deleting the state file before the restart.
 - **The set is bounded.** After 16 384 placements the oldest affinity is
   forgotten. A conversation that returns after that many newer affinities is
   first-placed, the same as a brand-new one.
