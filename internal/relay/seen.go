@@ -1,0 +1,353 @@
+package relay
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+// seenCap bounds the persisted set of affinity ids. It is twice the in-memory
+// session table, so an affinity whose record was evicted at affinityCap is
+// still known after a restart.
+const seenCap = 2 * affinityCap
+
+// seenMaxBytes is the largest state file that is loaded. A larger file is
+// treated as corrupt rather than parsed.
+const seenMaxBytes = 8 << 20
+
+// seenVersion is the on-disk format version.
+const seenVersion = 1
+
+// seenHeader is the first line of a state file. Salt is a fingerprint of the
+// node's session_salt, never the salt itself.
+type seenHeader struct {
+	Version int    `json:"v"`
+	Salt    string `json:"salt"`
+}
+
+// seenLine is one affinity in a state file. It holds a salted hash, so the
+// file never names a session and every line has the same width.
+type seenLine struct {
+	Hash string `json:"h"`
+}
+
+// SeenAffinity remembers, across a restart and a session-table eviction, which
+// affinities this node has already placed. A known affinity with no live
+// per-conversation record is a move: the owner hub summarizes it or refuses,
+// instead of a new account receiving the raw prefix.
+//
+// The set is FIFO and bounded: insert order only, no refresh on use, so an
+// affinity whose session record was evicted is always still inside the larger
+// persisted set.
+type SeenAffinity struct {
+	path     string // empty means in-memory only for this run
+	salt     string // fingerprint of the node's session_salt
+	seed     string // the session_salt itself; never written
+	mu       sync.Mutex
+	ids      map[string]bool // hash -> present
+	order    []string        // hashes, oldest first
+	lines    int             // data lines in the file, for compaction
+	degraded bool
+}
+
+// OpenSeenAffinity loads the persisted affinity set at path, creating the file
+// with a header when it is missing or empty. It returns an error only for I/O
+// that makes the path unusable (permission, bad directory); a damaged file is
+// preserved and the set is marked degraded, so every affinity not yet placed is
+// treated as moved for the rest of this process.
+func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
+	if path == "" {
+		return nil, errors.New("session state file path is empty")
+	}
+	s := &SeenAffinity{
+		path: path,
+		salt: seenSaltFingerprint(sessionSalt),
+		seed: sessionSalt,
+		ids:  map[string]bool{},
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if err := s.rewriteLocked(); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+	if info.Size() > seenMaxBytes {
+		s.corrupt(fmt.Sprintf("%d bytes is larger than %d", info.Size(), seenMaxBytes))
+		return s, nil
+	}
+	if info.Size() == 0 {
+		if err := s.rewriteLocked(); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		log.Printf("session state: read %s: %v; keeping the set in memory only", path, err)
+		s.path = ""
+		s.degraded = true
+		return s, nil
+	}
+	s.load(data)
+	return s, nil
+}
+
+// load parses a state file. A malformed data line is skipped and compacted; a
+// missing, unreadable or wrong-version header, or a salt from another process,
+// preserves the file and starts a fresh, degraded set.
+func (s *SeenAffinity) load(data []byte) {
+	lines := strings.Split(string(data), "\n")
+	i := 0
+	for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
+		i++
+	}
+	if i == len(lines) {
+		s.corrupt("no header")
+		return
+	}
+	var hdr seenHeader
+	if err := json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &hdr); err != nil || hdr.Version != seenVersion {
+		s.corrupt("missing or unparseable header")
+		return
+	}
+	if hdr.Salt != s.salt {
+		log.Printf("session state: session_salt changed since %s; starting a fresh set; every affinity not yet placed is treated as moved this run", s.path)
+		s.degraded = true
+		if err := s.rewriteLocked(); err != nil {
+			log.Printf("session state: write %s: %v; keeping the set in memory only", s.path, err)
+			s.path = ""
+		}
+		return
+	}
+
+	dataLines, skipped, duplicates := 0, 0, 0
+	for _, line := range lines[i+1:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		dataLines++
+		var d seenLine
+		if err := json.Unmarshal([]byte(trimmed), &d); err != nil || !validSeenHash(d.Hash) {
+			skipped++
+			continue
+		}
+		if s.ids[d.Hash] {
+			duplicates++
+			continue
+		}
+		s.ids[d.Hash] = true
+		s.order = append(s.order, d.Hash)
+	}
+
+	overCap := false
+	if len(s.order) > seenCap {
+		drop := len(s.order) - seenCap
+		for _, h := range s.order[:drop] {
+			delete(s.ids, h)
+		}
+		s.order = s.order[drop:]
+		overCap = true
+	}
+	s.lines = dataLines
+	if skipped > 0 || duplicates > 0 || overCap {
+		log.Printf("session state: %s: skipped %d malformed and %d duplicate line(s); compacting", s.path, skipped, duplicates)
+		if err := s.rewriteLocked(); err != nil {
+			log.Printf("session state: compact %s: %v", s.path, err)
+		}
+	}
+}
+
+// corrupt preserves an unusable file beside the path and starts a fresh set.
+// A rename or write failure leaves this run with an in-memory set only; it
+// stays degraded either way, so no raw first placement is sent.
+func (s *SeenAffinity) corrupt(reason string) {
+	target := fmt.Sprintf("%s.corrupt-%d", s.path, time.Now().Unix())
+	if err := os.Rename(s.path, target); err != nil {
+		log.Printf("session state: %s is unusable (%s) and cannot be preserved: %v; keeping the set in memory only for this run", s.path, reason, err)
+		s.path = ""
+		s.degraded = true
+		return
+	}
+	log.Printf("session state: %s is unusable (%s); preserved as %s; every affinity not yet placed is treated as moved this run", s.path, reason, target)
+	s.degraded = true
+	s.ids = map[string]bool{}
+	s.order = nil
+	s.lines = 0
+	if err := s.rewriteLocked(); err != nil {
+		log.Printf("session state: write %s: %v; keeping the set in memory only", s.path, err)
+		s.path = ""
+	}
+}
+
+// Degraded reports whether the previous set was lost, so an affinity that is
+// not known yet may still have been placed before.
+func (s *SeenAffinity) Degraded() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.degraded
+}
+
+// Known reports whether key (an affinity, or a conversation when the request
+// has no affinity) has already been placed.
+func (s *SeenAffinity) Known(key string) bool {
+	if s == nil || key == "" {
+		return false
+	}
+	h := s.hash(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ids[h]
+}
+
+// Observe records that an affinity has just been placed. The hash is appended
+// and fsynced before the placement is returned, so a crash after an account saw
+// the prefix cannot lose it. A write failure is logged; the in-memory set still
+// applies and the next successful append or compaction catches up.
+func (s *SeenAffinity) Observe(key string) {
+	if s == nil || key == "" {
+		return
+	}
+	h := s.hash(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ids[h] {
+		return
+	}
+	s.ids[h] = true
+	s.order = append(s.order, h)
+	if len(s.order) > seenCap {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		delete(s.ids, oldest)
+	}
+	if s.path == "" {
+		return
+	}
+	if err := s.appendLocked(h); err != nil {
+		log.Printf("session state: append %s: %v", s.path, err)
+		return
+	}
+	s.lines++
+	if s.lines > 2*seenCap {
+		if err := s.rewriteLocked(); err != nil {
+			log.Printf("session state: compact %s: %v", s.path, err)
+		}
+	}
+}
+
+// hash returns the on-disk form of key, salted so the file names no session.
+func (s *SeenAffinity) hash(key string) string {
+	sum := sha256.Sum256([]byte("fluffle-seen-affinity\x00" + s.seed + "\x00" + key))
+	return hex.EncodeToString(sum[:16])
+}
+
+// appendLocked adds one data line to the file. The caller must hold s.mu.
+func (s *SeenAffinity) appendLocked(h string) error {
+	f, err := os.OpenFile(s.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	line, err := json.Marshal(seenLine{Hash: h})
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// rewriteLocked replaces the file with the header and the retained entries. It
+// writes a temporary file beside the state file and renames it into place, so a
+// reader never sees a truncated header. The caller must hold s.mu.
+func (s *SeenAffinity) rewriteLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	tmp := s.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	bw := bufio.NewWriter(f)
+	header, err := json.Marshal(seenHeader{Version: seenVersion, Salt: s.salt})
+	if err != nil {
+		return fail(err)
+	}
+	if _, err := bw.Write(append(header, '\n')); err != nil {
+		return fail(err)
+	}
+	for _, h := range s.order {
+		line, err := json.Marshal(seenLine{Hash: h})
+		if err != nil {
+			return fail(err)
+		}
+		if _, err := bw.Write(append(line, '\n')); err != nil {
+			return fail(err)
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, s.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	s.lines = len(s.order)
+	return nil
+}
+
+// seenSaltFingerprint names the node's session_salt in the file header without
+// writing the salt itself.
+func seenSaltFingerprint(sessionSalt string) string {
+	sum := sha256.Sum256([]byte(sessionSalt))
+	return hex.EncodeToString(sum[:8])
+}
+
+// validSeenHash reports whether h is the fixed-width form this file stores.
+func validSeenHash(h string) bool {
+	if len(h) != 32 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}

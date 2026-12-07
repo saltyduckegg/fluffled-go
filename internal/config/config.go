@@ -218,6 +218,11 @@ type Config struct {
 	TLSKey  string `json:"tls_key,omitempty"`
 	// ClientCA, when set, requires and verifies a client certificate (mTLS).
 	ClientCA string `json:"client_ca,omitempty"`
+	// SessionStateFile is where this node persists the affinity ids it has
+	// placed, so a restart or an evicted session record is still treated as a
+	// move instead of a new placement. An empty value is defaulted; the file is
+	// created when missing.
+	SessionStateFile string `json:"session_state_file,omitempty"`
 	// Compact, when set, summarises spilled conversations before routing them.
 	Compact *Compact `json:"compact,omitempty"`
 	// AdminToken, when set, is required by the loopback drain endpoint.
@@ -296,6 +301,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.TLSKey == "" {
 		c.TLSKey = "hub-key.pem"
+	}
+	if c.SessionStateFile == "" {
+		c.SessionStateFile = "session-state.jsonl"
 	}
 	c.applyHubDefaults()
 	c.ClientIdentity.applyDefaults()
