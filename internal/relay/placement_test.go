@@ -167,8 +167,11 @@ func TestPickOwnerProbesHubsIndependently(t *testing.T) {
 		<-req.Context().Done()
 		return nil, req.Context().Err()
 	})}
-	fast := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	fast := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		atomic.AddInt32(&fastProbes, 1)
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
 		return statusResponse(5, 0.90), nil
 	})}
 	r := NewNodeRouter("node", []*HubLink{slow, fast}, 0.90, health.DefaultPolicy(),
@@ -188,7 +191,7 @@ func TestPickOwnerProbesHubsIndependently(t *testing.T) {
 		t.Fatalf("fast hub probes = %d; want it attempted once", got)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("owner draw took %s; a slow hub must not add its timeout per hub", elapsed)
+		t.Fatalf("owner draw took %s; a slow hub must not serialize the probes or add its timeout per hub", elapsed)
 	}
 }
 

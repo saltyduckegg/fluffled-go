@@ -349,7 +349,7 @@ type placement struct {
 	SelfPace float64
 }
 
-// bestNode picks the node that most needs traffic, the hub included.
+// bestNode draws a node by pace weight, the hub included.
 func (h *Hub) bestNode(ctx context.Context, session, conversation string) (string, bool) {
 	return h.bestNodeExcept(ctx, "", session, conversation)
 }
