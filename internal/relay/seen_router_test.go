@@ -96,6 +96,113 @@ func postSession(t *testing.T, e *edge.Edge, session, conversation, body string)
 	return rec
 }
 
+// postSubagent sends one subagent chat request: the child shares the parent's
+// affinity and names it in X-Opencode-Parent-Session-Id.
+func postSubagent(t *testing.T, e *edge.Edge, session, parent, child, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", session)
+	req.Header.Set("X-Opencode-Session-Id", child)
+	req.Header.Set("X-Opencode-Parent-Session-Id", parent)
+	e.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestSeenAffinityLiveSubagentIsFirstPlacement: on a live node, a brand-new
+// subagent under an affinity this process already placed is a first placement,
+// not a seen-only move that the hub has to summarize or refuse.
+func TestSeenAffinityLiveSubagentIsFirstPlacement(t *testing.T) {
+	b := newHubRig(t, "hub-b", 0.9, 0.5,
+		[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, nil)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+
+	seen, err := OpenSeenAffinity(filepath.Join(t.TempDir(), "session-state.jsonl"), testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := joinSeenNode(t, b, seen)
+	e := newEdge(t, "laptop", laptopUp.srv.URL)
+	e.SetForwarder(n.router)
+
+	parent := `{"model":"m","messages":[{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"}]}`
+	if rec := postSession(t, e, "s1", "conv1", parent); rec.Code != http.StatusOK {
+		t.Fatalf("parent status = %d; body %s", rec.Code, rec.Body.String())
+	}
+	if got := string(<-b.up.bodies); got != parent {
+		t.Fatalf("parent upstream body = %q; want the raw first placement", got)
+	}
+
+	child := `{"model":"m","messages":[{"role":"user","content":"CHILD"}]}`
+	rec := postSubagent(t, e, "s1", "conv1", "child1", child)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("subagent status = %d; body %s; want 200 first placement", rec.Code, rec.Body.String())
+	}
+	if got := string(<-b.up.bodies); got != child {
+		t.Fatalf("subagent upstream body = %q; want the raw first placement", got)
+	}
+
+	reqs := n.hub.requestHeaders()
+	if len(reqs) != 2 {
+		t.Fatalf("hub requests = %d; want 2", len(reqs))
+	}
+	if edge.Moved(reqs[1]) {
+		t.Fatal("a new subagent under a live affinity carried a move marker")
+	}
+	if reqs[1].Get(edge.HeaderNewConversation) != "1" {
+		t.Fatal("a new subagent under a live affinity was not advertised as new")
+	}
+}
+
+// TestSeenAffinityRestartSubagentIsMoved: after a restart the same subagent
+// shape has no live main record, so it is moved and never sent raw.
+func TestSeenAffinityRestartSubagentIsMoved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	parent := `{"model":"m","messages":[{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"}]}`
+	child := `{"model":"m","messages":[{"role":"user","content":"CHILD"}]}`
+
+	b := newHubRig(t, "hub-b", 0.9, 0.5,
+		[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, nil)
+	laptopUp := newUpstream(http.StatusOK)
+	defer laptopUp.srv.Close()
+
+	seen1, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1 := joinSeenNode(t, b, seen1)
+	e1 := newEdge(t, "laptop", laptopUp.srv.URL)
+	e1.SetForwarder(n1.router)
+	if rec := postSession(t, e1, "s1", "conv1", parent); rec.Code != http.StatusOK {
+		t.Fatalf("parent status = %d; body %s", rec.Code, rec.Body.String())
+	}
+	<-b.up.bodies
+
+	seen2, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2 := joinSeenNode(t, b, seen2)
+	e2 := newEdge(t, "laptop", laptopUp.srv.URL)
+	e2.SetForwarder(n2.router)
+
+	rec := postSubagent(t, e2, "s1", "conv1", "child1", child)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("post-restart subagent status = %d; want 503 from the moved refusal", rec.Code)
+	}
+	if len(b.up.bodies) != 0 {
+		t.Fatal("a post-restart subagent was first-placed raw")
+	}
+	reqs := n2.hub.requestHeaders()
+	if len(reqs) != 1 || !edge.Moved(reqs[0]) {
+		t.Fatalf("hub requests = %v; want one moved request", reqs)
+	}
+	if reqs[0].Get(edge.HeaderNewConversation) != "" {
+		t.Fatal("a post-restart subagent was advertised as new")
+	}
+}
+
 // TestSeenAffinityNewAffinityIsFirstPlacement: with a loaded state file, an
 // affinity that has never been placed is still a normal first placement.
 func TestSeenAffinityNewAffinityIsFirstPlacement(t *testing.T) {

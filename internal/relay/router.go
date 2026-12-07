@@ -468,6 +468,19 @@ func (r *NodeRouter) seenKnown(key string) bool {
 	return r.Seen.Known(key) || r.Seen.Degraded()
 }
 
+// affinityLive reports whether this process holds a live record for the
+// affinity's main conversation, i.e. one it placed rather than rebuilt from the
+// persisted set. A brand-new subagent under such an affinity is a first
+// placement; under an affinity that is only remembered on disk it is moved,
+// like any conversation restored after a restart.
+func (r *NodeRouter) affinityLive(affinity string) bool {
+	if affinity == "" {
+		return false
+	}
+	rec, ok := r.snapshot(affinity)
+	return ok && !rec.SeenOnly
+}
+
 // observeSeen records an affinity at its first placement in this process. It is
 // called outside r.mu, after the record is stored.
 func (r *NodeRouter) observeSeen(key string) {
@@ -863,8 +876,10 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 		// The affinity is in the persisted set (or the set is degraded), so it
 		// has been placed before even though this process has no record. It is
 		// moved on its first placement here; with no hub it is refused rather
-		// than served with this node's key.
-		if r.seenKnown(sk) {
+		// than served with this node's key. A live main record means the
+		// affinity was placed by this process, so a new conversation under it
+		// (typically a subagent) is a normal first placement.
+		if r.seenKnown(sk) && !r.affinityLive(affinity) {
 			owner, ok := r.pickOwner(ctx)
 			if !ok {
 				log.Printf("router: %s blocked; known affinity without live state and no hub reachable", sessionFields(key, conversation))
@@ -1095,13 +1110,12 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				rec.Served[conversation] == "" && !rec.Sent[conversation] {
 				out.Header.Set(edge.HeaderNewConversation, "1")
 			}
-		} else if r.Seen != nil {
+		} else if r.seenKnown(seenKey(session, conversation)) {
 			// Defence in depth: no record at all, but the persisted set knows
-			// the affinity, so an eviction may have raced Target or a caller
-			// skipped it. Never advertise such a request as new.
-			if sk := seenKey(session, conversation); sk != "" && r.Seen.Known(sk) {
-				edge.SetMoved(out.Header)
-			}
+			// the affinity (or the set is degraded), so an eviction may have
+			// raced Target or a caller skipped it. Never advertise such a
+			// request as new.
+			edge.SetMoved(out.Header)
 		}
 		// Always ask: the hub alone knows whether this turn places. A sticky
 		// turn can still become a hub move when the serving account is gone or
