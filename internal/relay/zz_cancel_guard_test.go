@@ -112,7 +112,7 @@ func TestProbeB_ServeTargetCancelWritesNothing(t *testing.T) {
 		links:    map[string]*link{},
 	}
 	rec := httptest.NewRecorder()
-	h.serveTarget(rec, req, "s", "s", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1)
+	h.serveTarget(rec, req, "s", "s", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1, nil)
 	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
 		t.Fatalf("canceled serveTarget wrote status=%d body=%q", rec.Code, rec.Body.String())
 	}
@@ -139,7 +139,7 @@ func TestProbeB_ServePeerCancelDoesNotDial(t *testing.T) {
 		})}},
 	}
 	rec := httptest.NewRecorder()
-	handled, sent, reason := h.servePeer(rec, req, "s", "s", []byte(`{}`), "peer", false, false)
+	handled, sent, reason := h.servePeer(rec, req, "s", "s", []byte(`{}`), "peer", false, false, nil)
 	if !handled || !sent || reason != "" || calls != 0 {
 		t.Fatalf("servePeer = handled=%v sent=%v reason=%q calls=%d; want a silent no-op", handled, sent, reason, calls)
 	}

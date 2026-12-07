@@ -56,6 +56,16 @@ type sessionRecord struct {
 	Boot        string            // this node process's random boot id
 	Epoch       uint64            // owner changes
 	LastSeen    time.Time
+	// PlacementWanted marks a request that may cause a new placement even
+	// though it is not a first or moved conversation, such as after an owner
+	// failover that kept the previous serving account.
+	PlacementWanted bool
+	// MoveReason is why the pending placement moves; it is printed once on the
+	// placement line and then cleared.
+	MoveReason string
+	// LastPlacement is the fingerprint of the last placement line printed for
+	// this session. Identical concurrent placements are logged once.
+	LastPlacement string
 }
 
 // markConversation records conv in a bounded per-session set.
@@ -568,6 +578,82 @@ func (r *NodeRouter) cachedPace(id string) float64 {
 	return health.Pace(s, r.TargetPct, time.Now())
 }
 
+// wantsPlacement reports whether a forwarded request may cause a new
+// placement. A first conversation, a moved conversation and an owner failover
+// can all change the serving account; a sticky turn cannot.
+func wantsPlacement(rec sessionRecord, conversation string) bool {
+	if rec.Served[conversation] == "" && !rec.Sent[conversation] {
+		return true
+	}
+	return rec.moved(conversation) || rec.MovedAll || rec.PlacementWanted
+}
+
+// claimPlacement records that this placement summary is logged and returns
+// whether this caller should print it, plus the entry's own reason for the
+// pending move. The claim and the fingerprint check happen under the router
+// lock, so identical concurrent placements produce one line.
+func (r *NodeRouter) claimPlacement(key, fingerprint string) (bool, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec := r.sessions[key]
+	if rec == nil || fingerprint == "" || rec.LastPlacement == fingerprint {
+		return false, ""
+	}
+	rec.LastPlacement = fingerprint
+	reason := rec.MoveReason
+	rec.MoveReason = ""
+	return true, reason
+}
+
+// settlePlacement clears the one-shot placement markers after a response the
+// client will see.
+func (r *NodeRouter) settlePlacement(key string) {
+	r.update(key, func(rec *sessionRecord) {
+		rec.PlacementWanted = false
+		rec.MoveReason = ""
+	})
+}
+
+// logPlacement prints one router: place line from the hub's summary. The old
+// side of a move falls back to the entry's last serving key when the hub did
+// not know it, and its pace comes from the entry's cache; nothing is fetched.
+func (r *NodeRouter) logPlacement(key, session, conversation, raw, prevServing string) bool {
+	summary, ok := decodePlacement(raw)
+	if !ok {
+		return false
+	}
+	logNow, moveReason := r.claimPlacement(key, raw)
+	if !logNow {
+		return false
+	}
+	if isMoveKind(summary.Kind) {
+		if summary.Old == "" || summary.Old == "unknown" {
+			if prevServing != "" {
+				summary.Old = prevServing
+			} else {
+				summary.Old = "unknown"
+			}
+		}
+		if summary.Old != "unknown" && summary.OldPace == nil {
+			if p := r.cachedPace(summary.Old); p >= 0 {
+				summary.OldPace = &p
+			}
+		}
+		if summary.New == "" {
+			summary.New = summary.Selected.ID
+		}
+		if summary.NewPace == nil && summary.Selected.Pace != nil {
+			p := *summary.Selected.Pace
+			summary.NewPace = &p
+		}
+		if moveReason != "" {
+			summary.MoveReason = moveReason
+		}
+	}
+	log.Printf("router: place %s %s", sessionFields(session, conversation), summary.line())
+	return true
+}
+
 // maybeMoveLocal decides whether a local session leaves its account at a cold
 // point, using the same weighted draw as placement. The local account and every
 // reachable, usable hub are candidates; if the local account wins, the session
@@ -608,6 +694,7 @@ func (r *NodeRouter) maybeMoveLocal(ctx context.Context, key, conversation strin
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = chosen.ID
 		rec.markMoved(conversation)
+		rec.MoveReason = reason
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
@@ -774,6 +861,8 @@ func (r *NodeRouter) Target(affinity, conversation string, tokens int, subagent 
 			rec.HomeHub = next
 		}
 		rec.OwnerHub = next
+		rec.PlacementWanted = true
+		rec.MoveReason = "owner hub unreachable"
 		rec.Epoch++
 		epoch = rec.Epoch
 		rec.LastSeen = time.Now()
@@ -831,6 +920,7 @@ func (r *NodeRouter) Failover(ctx context.Context, session, conversation string,
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = next
 		rec.markMoved(conversation)
+		rec.MoveReason = "plan spent"
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
@@ -849,6 +939,10 @@ const legacyRelay = "X-Trinity-Relay"
 func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []byte, peer string) bool {
 	key := r.requestKey(req)
 	conversation := edge.Conversation(req.Header, r.SessionHeader)
+	session := req.Header.Get(r.SessionHeader)
+	if session == "" {
+		session = conversation
+	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		// A canceled caller is gone. Retrying on its context cannot succeed,
@@ -875,10 +969,18 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		for _, h := range []string{
 			edge.HeaderOwner, edge.HeaderEpoch, edge.HeaderHome, edge.HeaderServedBy,
 			edge.HeaderHop, edge.HeaderFrom, edge.HeaderWantServedBy, edge.HeaderNewConversation,
+			edge.HeaderPlacement, edge.HeaderWantPlacement,
 		} {
 			out.Header.Del(h)
 		}
 		rec, hasRec := r.snapshot(key)
+		prevServing := ""
+		if hasRec {
+			prevServing = rec.Served[conversation]
+			if prevServing == "" && conversation == "" {
+				prevServing = rec.ServingKey
+			}
+		}
 		if hasRec {
 			out.Header.Set(edge.HeaderOwner, rec.OwnerHub)
 			out.Header.Set(edge.HeaderEpoch, fmt.Sprintf("%s-%d", rec.Boot, rec.Epoch))
@@ -899,6 +1001,9 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			}
 			if !rec.MovedAll && !rec.moved(conversation) && rec.Served[conversation] == "" && !rec.Sent[conversation] {
 				out.Header.Set(edge.HeaderNewConversation, "1")
+			}
+			if wantsPlacement(rec, conversation) {
+				out.Header.Set(edge.HeaderWantPlacement, "1")
 			}
 		}
 		out.Header.Set(edge.HeaderWantServedBy, "1")
@@ -922,13 +1027,16 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		notServed := false
 		poolFull := false
 		compactionUnavailable := false
+		placementHdr := ""
 		if resp != nil {
 			notServed = resp.Header.Get(edge.HeaderNotServed) == "1"
 			poolFull = resp.Header.Get(edge.HeaderPoolFull) == "1"
 			compactionUnavailable = resp.Header.Get(edge.HeaderCompactionUnavailable) == "1"
+			placementHdr = resp.Header.Get(edge.HeaderPlacement)
 			resp.Header.Del(edge.HeaderNotServed)
 			resp.Header.Del(edge.HeaderPoolFull)
 			resp.Header.Del(edge.HeaderCompactionUnavailable)
+			resp.Header.Del(edge.HeaderPlacement)
 		}
 		if resp != nil && resp.Header.Get(edge.HeaderServeLocal) == "1" {
 			// The hub's weighted draw picked this entry node: serve the
@@ -954,7 +1062,12 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				rec.Served[conversation] = r.Local
 				rec.LastSeen = time.Now()
 			})
-			log.Printf("router: %s hub placed this node; serving locally", sessionFields(key, conversation))
+			if placementHdr == "" {
+				log.Printf("router: %s hub placed this node; serving locally", sessionFields(key, conversation))
+			} else {
+				r.logPlacement(key, session, conversation, placementHdr, prevServing)
+			}
+			r.settlePlacement(key)
 			return false
 		}
 		if notServed {
@@ -1024,6 +1137,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		// would only repeat the same refusal there, so this is terminal for the
 		// request rather than a move to fail over.
 		if compactionUnavailable {
+			r.logPlacement(key, session, conversation, placementHdr, prevServing)
+			r.settlePlacement(key)
 			writeResponse(w, resp)
 			return true
 		}
@@ -1041,6 +1156,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				orig := resp.Body
 				resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
 				if poolFull || edge.ShortTermLimit(peek) {
+					r.logPlacement(key, session, conversation, placementHdr, prevServing)
+					r.settlePlacement(key)
 					writeResponse(w, resp)
 					return true
 				}
@@ -1070,6 +1187,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				continue
 			}
 		}
+		r.logPlacement(key, session, conversation, placementHdr, prevServing)
+		r.settlePlacement(key)
 		writeResponse(w, resp)
 		return true
 	}
@@ -1106,6 +1225,8 @@ func (r *NodeRouter) failoverTo(ctx context.Context, key, from, conversation, re
 			rec.HomeHub = next
 		}
 		rec.OwnerHub = next
+		rec.PlacementWanted = true
+		rec.MoveReason = reason
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
@@ -1127,6 +1248,7 @@ func (r *NodeRouter) failoverToMoved(ctx context.Context, key, from, conversatio
 		rec.HomeHub = from
 		rec.OwnerHub = next
 		rec.markMoved(conversation)
+		rec.MoveReason = "request may have reached the hub"
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})

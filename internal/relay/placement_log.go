@@ -1,0 +1,159 @@
+package relay
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/saltyduckegg/fluffled-go/internal/health"
+)
+
+// Placement kinds carried in a placement summary. A hub reports what kind of
+// placement it made so the entry node can tell a first placement from a move.
+const (
+	placementKindFirst    = "first"
+	placementKindLocal    = "local"
+	placementKindMove     = "move"
+	placementKindFallback = "fallback"
+)
+
+// placementNode is one account in a placement summary. The metric pointers are
+// nil when the hub had no status for the account, so a candidate with no
+// metrics is never rendered with fabricated zeros.
+type placementNode struct {
+	ID       string   `json:"id"`
+	Month    *int     `json:"month,omitempty"`
+	Reset    *string  `json:"reset,omitempty"`
+	Pace     *float64 `json:"pace,omitempty"`
+	Headroom *float64 `json:"headroom,omitempty"`
+	Usable   *bool    `json:"usable,omitempty"`
+	Reason   string   `json:"reason,omitempty"`
+}
+
+// placementSummary is the owner hub's placement result, carried to the entry
+// node in an internal response header and printed there as one router: place
+// line. It holds only fields the hub already read for its own placement.
+type placementSummary struct {
+	Owner      string          `json:"owner"`
+	Kind       string          `json:"kind"`
+	Candidates []placementNode `json:"candidates,omitempty"`
+	Selected   placementNode   `json:"selected"`
+	Reason     string          `json:"reason"`
+	Old        string          `json:"old,omitempty"`
+	New        string          `json:"new,omitempty"`
+	OldPace    *float64        `json:"oldPace,omitempty"`
+	NewPace    *float64        `json:"newPace,omitempty"`
+	MoveReason string          `json:"moveReason,omitempty"`
+}
+
+// placementNodeMetrics builds a candidate from a status the hub already read.
+func placementNodeMetrics(name string, e statusEntry, pace float64, reason string) placementNode {
+	month := int(e.s.MonthlyPct * 100)
+	reset := e.s.ResetAt.Format("2006-01-02")
+	headroom := e.s.Headroom
+	usable := health.Usable(e.s, 0.02)
+	n := placementNode{
+		ID:       name,
+		Month:    &month,
+		Reset:    &reset,
+		Pace:     &pace,
+		Headroom: &headroom,
+		Usable:   &usable,
+		Reason:   reason,
+	}
+	return n
+}
+
+func (n placementNode) String() string {
+	if n.Month == nil || n.Reset == nil || n.Pace == nil || n.Headroom == nil {
+		if n.Reason == "" {
+			return n.ID
+		}
+		return n.ID + " reason=" + n.Reason
+	}
+	out := fmt.Sprintf("%s month=%d%% reset=%s pace=%.4f headroom=%.2f usable=%t",
+		n.ID, *n.Month, *n.Reset, *n.Pace, *n.Headroom, *n.Usable)
+	if n.Reason != "" {
+		out += " reason=" + n.Reason
+	}
+	return out
+}
+
+func isMoveKind(kind string) bool {
+	return kind == placementKindMove || kind == placementKindFallback
+}
+
+func displayName(name, fallback string) string {
+	if name == "" || name == "unknown" {
+		if fallback != "" {
+			return fallback
+		}
+		return "unknown"
+	}
+	return name
+}
+
+func pacePtr(p *float64) string {
+	if p == nil || *p < 0 {
+		return "unknown"
+	}
+	return fmt.Sprintf("%.4f", *p)
+}
+
+// line renders the summary as the single greppable router: place line body.
+// The caller prefixes it with router: place and the session fields.
+func (s placementSummary) line() string {
+	var b strings.Builder
+	b.WriteString("owner=")
+	b.WriteString(s.Owner)
+	if isMoveKind(s.Kind) {
+		b.WriteString(" move ")
+		b.WriteString(displayName(s.Old, "unknown"))
+		b.WriteString(" -> ")
+		b.WriteString(displayName(s.New, s.Selected.ID))
+		b.WriteString(" old_pace=")
+		b.WriteString(pacePtr(s.OldPace))
+		b.WriteString(" new_pace=")
+		b.WriteString(pacePtr(s.NewPace))
+		b.WriteString(" reason=")
+		b.WriteString(s.MoveReason)
+		b.WriteString(";")
+	}
+	b.WriteString(" candidates=[")
+	for i, c := range s.Candidates {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(c.String())
+	}
+	b.WriteString("] selected=")
+	b.WriteString(s.Selected.String())
+	b.WriteString(" reason=")
+	b.WriteString(s.Reason)
+	return b.String()
+}
+
+// encode renders the summary for the internal response header. The value is a
+// compact JSON object with no newline; the entry is its only reader.
+func (s placementSummary) encode() string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// decodePlacement reads a placement summary from the internal response header.
+func decodePlacement(raw string) (placementSummary, bool) {
+	if raw == "" {
+		return placementSummary{}, false
+	}
+	var s placementSummary
+	if err := json.Unmarshal([]byte(raw), &s); err != nil {
+		return placementSummary{}, false
+	}
+	if s.Owner == "" || s.Kind == "" {
+		return placementSummary{}, false
+	}
+	return s, true
+}
