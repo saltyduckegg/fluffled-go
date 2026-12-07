@@ -59,6 +59,14 @@ func (s *Store) Get() (meter.Snapshot, bool) {
 	return s.snap, s.ok
 }
 
+// LastFailure reports when the most recent usage fetch failed. A later Set
+// keeps the time, so a reader can tell a recovered snapshot from a clean one.
+func (s *Store) LastFailure() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastFail
+}
+
 // AddReport folds one request's usage into the running spend.
 func (s *Store) AddReport(r meter.Report) {
 	s.mu.Lock()
@@ -71,6 +79,15 @@ func (s *Store) AddReport(r meter.Report) {
 	s.spend.Reasoning += r.Reasoning
 	s.spend.CacheRead += r.CacheRead
 	s.spend.LastAt = time.Now().Format(time.RFC3339)
+}
+
+// Compact is the last compaction chain outcome. A hub with no compactor omits
+// it from the view.
+type Compact struct {
+	LastProvider string `json:"lastProvider"`
+	Fallback     bool   `json:"fallback"`
+	LastError    string `json:"lastError"`
+	LastAt       string `json:"lastAt"`
 }
 
 // egressView is the local upstream health, always present so a reader can tell
@@ -100,6 +117,7 @@ type view struct {
 	Egress      egressView     `json:"egress"`
 	Windows     meter.Snapshot `json:"windows"`
 	Spend       Spend          `json:"spend"`
+	Compact     *Compact       `json:"compact,omitempty"`
 }
 
 // Options adds this process's identity to the status view. KeyID stays the
@@ -113,6 +131,8 @@ type Options struct {
 	MaxAge   time.Duration
 	Now      func() time.Time
 	Egress   func() egress.Snapshot
+	// Compact reports the last compaction chain outcome. Nil omits the object.
+	Compact func() *Compact
 }
 
 // Handler returns the status endpoint.
@@ -166,6 +186,10 @@ func HandlerWithOptions(opts Options, keyID string, st *Store) http.HandlerFunc 
 		}
 		v.Spend = st.spend
 		st.mu.RUnlock()
+
+		if opts.Compact != nil {
+			v.Compact = opts.Compact()
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)

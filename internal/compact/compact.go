@@ -16,7 +16,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,11 +27,18 @@ import (
 )
 
 var (
-	// ErrQuota means the token plan is too low to spend on a summary.
+	// ErrQuota means the token plan is too low to spend on a summary. It is
+	// kept for compatibility; the chain now reports ErrUnavailable when every
+	// provider and the fallback have failed.
 	ErrQuota = errors.New("compaction skipped: token plan is low")
+	// ErrUnavailable means no provider in the chain and no fallback produced a
+	// summary. A moved request must be refused rather than forwarded whole.
+	ErrUnavailable = errors.New("compaction unavailable")
 	// ErrBadRequest means the body could not be parsed as a chat request.
 	ErrBadRequest = errors.New("malformed request body")
 )
+
+const defaultMaxInputTokens = 500_000
 
 const instruction = `Compress the conversation above into a handoff brief for a coding agent that will continue the work.
 Keep, and do not omit:
@@ -129,7 +138,13 @@ func (c *Client) Summarize(ctx context.Context, text string) (string, error) {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return "", fmt.Errorf("summarize: %d %s", resp.StatusCode, string(msg))
 	}
+	return readSummary(resp)
+}
 
+// readSummary parses an OpenAI-compatible chat response, preferring content
+// and falling back to reasoning_content. Both the MiniMax-shaped client and the
+// hub's Go fallback use it.
+func readSummary(resp *http.Response) (string, error) {
 	var out struct {
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
@@ -156,12 +171,9 @@ func (c *Client) Summarize(ctx context.Context, text string) (string, error) {
 	return "", fmt.Errorf("summarize: empty content (finish_reason %q)", out.Choices[0].FinishReason)
 }
 
-// Config tunes the manager.
+// Config tunes the manager. Provider limits and quota floors live on each
+// Provider, so two providers can be tuned independently.
 type Config struct {
-	// QuotaFloor is the lowest five-hour percentage worth compacting at.
-	QuotaFloor float64
-	// MaxInputTokens caps one summarization call; longer text is split.
-	MaxInputTokens int
 	// KeepRecent is how many trailing messages stay verbatim.
 	KeepRecent int
 	// CacheSize is how many conversation summaries are kept before the oldest goes.
@@ -169,18 +181,30 @@ type Config struct {
 }
 
 func (c *Config) defaults() {
-	if c.QuotaFloor <= 0 {
-		c.QuotaFloor = 0.20
-	}
-	if c.MaxInputTokens <= 0 {
-		c.MaxInputTokens = 500_000
-	}
 	if c.KeepRecent <= 0 {
 		c.KeepRecent = 8
 	}
 	if c.CacheSize <= 0 {
 		c.CacheSize = 256
 	}
+}
+
+// Provider is one summariser in the ordered chain. QuotaFloor 0 skips the
+// quota probe; MaxInputTokens <= 0 defaults to 500000.
+type Provider struct {
+	Name           string
+	Client         *Client
+	QuotaFloor     float64
+	MaxInputTokens int
+}
+
+// Status is the last chain outcome, exposed through /status. It changes only
+// when the chain runs, never on cache reuse or an unmoved request.
+type Status struct {
+	LastProvider string
+	Fallback     bool
+	LastError    string
+	LastAt       time.Time
 }
 
 // Manager keeps summaries per conversation.
@@ -192,14 +216,25 @@ func (c *Config) defaults() {
 // serializes summaries for one conversation so concurrent turns do not pay for
 // the same summary twice. Entries are evicted oldest-first once CacheSize
 // conversations are stored, so memory stays bounded.
+//
+// Summaries come from the first provider in Providers whose quota allows it
+// and whose call succeeds, then from Fallback, then nowhere: Prepare returns
+// ErrUnavailable so the hub refuses a moved request instead of forwarding the
+// original prefix.
 type Manager struct {
-	cfg    Config
-	client *Client
+	cfg       Config
+	providers []Provider
+	fallback  *Fallback
+
+	// secrets and bases are redacted from status and logs.
+	secrets []string
+	bases   []string
 
 	mu     sync.Mutex
 	cached map[string]*bucket
 	order  *list.List // conversation ids, most recently used first
 	locks  map[string]*keyLock
+	status Status // guarded by mu
 }
 
 // maxPrefixesPerConversation bounds the prefixes kept for one conversation:
@@ -223,15 +258,128 @@ type keyLock struct {
 	refs int
 }
 
-func NewManager(cfg Config, c *Client) *Manager {
+func NewManager(cfg Config, providers []Provider, fallback *Fallback) *Manager {
 	cfg.defaults()
-	return &Manager{
-		cfg:    cfg,
-		client: c,
-		cached: map[string]*bucket{},
-		order:  list.New(),
-		locks:  map[string]*keyLock{},
+	m := &Manager{
+		cfg:       cfg,
+		providers: make([]Provider, len(providers)),
+		fallback:  fallback,
+		cached:    map[string]*bucket{},
+		order:     list.New(),
+		locks:     map[string]*keyLock{},
 	}
+	copy(m.providers, providers)
+	for i := range m.providers {
+		p := &m.providers[i]
+		if p.MaxInputTokens <= 0 {
+			p.MaxInputTokens = defaultMaxInputTokens
+		}
+		if p.Client != nil {
+			if p.Client.Key != "" {
+				m.secrets = append(m.secrets, p.Client.Key)
+			}
+			if p.Client.Base != "" {
+				m.bases = append(m.bases, p.Client.Base)
+			}
+		}
+	}
+	if fallback != nil {
+		if fallback.MaxInputTokens <= 0 {
+			fallback.MaxInputTokens = defaultMaxInputTokens
+		}
+		if fallback.AuthValue != "" {
+			m.secrets = append(m.secrets, fallback.AuthValue)
+		}
+		if fallback.Base != "" {
+			m.bases = append(m.bases, fallback.Base)
+		}
+	}
+	return m
+}
+
+// Status returns the last chain outcome.
+func (m *Manager) Status() Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.status
+}
+
+// setStatus records a chain outcome.
+func (m *Manager) setStatus(provider string, fallback bool, lastError string, at time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.status = Status{
+		LastProvider: provider,
+		Fallback:     fallback,
+		LastError:    m.sanitize(lastError),
+		LastAt:       at,
+	}
+}
+
+// sanitize redacts every configured key and provider base, then bounds the
+// length so a status line cannot grow without limit.
+func (m *Manager) sanitize(s string) string {
+	for _, secret := range m.secrets {
+		s = strings.ReplaceAll(s, secret, "[redacted]")
+	}
+	for _, base := range m.bases {
+		s = strings.ReplaceAll(s, base, "[redacted]")
+	}
+	const limit = 200
+	if len(s) > limit {
+		s = s[:limit]
+	}
+	return s
+}
+
+// fallbackLabel names what the chain tries after provider i: the next
+// configured provider, the Go fallback, or nothing left.
+func (m *Manager) fallbackLabel(i int) string {
+	if i+1 < len(m.providers) {
+		return m.providers[i+1].Name
+	}
+	if m.fallback != nil {
+		return "go:" + m.fallback.Model
+	}
+	return "no provider or fallback left"
+}
+
+// failureClass turns a provider error into the short category status and logs
+// carry. The raw error can contain a URL or response body, so it never leaves
+// this function unclassified.
+func failureClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "timeout"
+	}
+	msg := err.Error()
+	if rest, ok := strings.CutPrefix(msg, "summarize: "); ok {
+		code, _, _ := strings.Cut(rest, " ")
+		if _, parseErr := strconv.Atoi(code); parseErr == nil {
+			return "http " + code
+		}
+		switch {
+		case strings.HasPrefix(rest, "empty content"):
+			return "empty content"
+		case strings.HasPrefix(rest, "empty response"):
+			return "empty response"
+		}
+		return "failed"
+	}
+	var syn *json.SyntaxError
+	if errors.As(err, &syn) {
+		return "malformed response"
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return "malformed response"
+	}
+	return "unavailable"
 }
 
 // thinkingMode returns the value the configured model accepts. MiniMax-M3
@@ -283,25 +431,68 @@ func (m *Manager) Prepare(ctx context.Context, conversation string, body []byte,
 		return out, nil
 	}
 
-	q, err := m.client.Quota(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if float64(q.Percent)/100 < m.cfg.QuotaFloor {
-		return nil, ErrQuota
+	text := p.TextFor(cut)
+	last := ""
+	for i, prov := range m.providers {
+		next := m.fallbackLabel(i)
+		if prov.Client == nil {
+			last = prov.Name + ": unavailable"
+			log.Printf("WARN compact: %s unavailable: no client; falling back to %s", prov.Name, next)
+			continue
+		}
+		if prov.QuotaFloor > 0 {
+			qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			q, err := prov.Client.Quota(qctx)
+			cancel()
+			if err != nil {
+				last = prov.Name + ": unavailable"
+				log.Printf("WARN compact: %s unavailable: %s; falling back to %s", prov.Name, failureClass(err), next)
+				continue
+			}
+			if float64(q.Percent)/100 < prov.QuotaFloor {
+				last = fmt.Sprintf("%s quota %d%% below %.0f%%", prov.Name, q.Percent, prov.QuotaFloor*100)
+				log.Printf("WARN compact: %s; falling back to %s", last, next)
+				continue
+			}
+		}
+		summary, err := summarizeSplit(ctx, text, prov.MaxInputTokens, prov.Client.Summarize)
+		if err != nil {
+			last = prov.Name + ": " + failureClass(err)
+			log.Printf("WARN compact: %s failed: %s; falling back to %s", prov.Name, failureClass(err), next)
+			continue
+		}
+		out, err := p.Rewrite(summary, cut)
+		if err != nil {
+			return nil, err
+		}
+		m.store(conversation, cut, p.Messages[:cut], summary)
+		m.setStatus(prov.Name, false, "", time.Now())
+		log.Printf("compact: %s summarized %d messages via %s, %d -> %d bytes", short(conversation), cut, prov.Name, len(body), len(out))
+		return out, nil
 	}
 
-	summary, err := m.summarizeSplit(ctx, p.TextFor(cut))
-	if err != nil {
-		return nil, err
+	if m.fallback != nil {
+		summary, err := summarizeSplit(ctx, text, m.fallback.MaxInputTokens, m.fallback.Summarize)
+		if err == nil {
+			out, err := p.Rewrite(summary, cut)
+			if err != nil {
+				return nil, err
+			}
+			m.store(conversation, cut, p.Messages[:cut], summary)
+			m.setStatus("go:"+m.fallback.Model, true, "", time.Now())
+			log.Printf("WARN compact: all providers failed; used Go fallback %s; the original conversation was sent to this hub's Go account", m.fallback.Model)
+			return out, nil
+		}
+		last = "go:" + m.fallback.Model + ": " + failureClass(err)
 	}
-	out, err := p.Rewrite(summary, cut)
-	if err != nil {
-		return nil, err
+
+	if last == "" {
+		last = "no provider or fallback available"
 	}
-	m.store(conversation, cut, p.Messages[:cut], summary)
-	log.Printf("compact: %s summarized %d messages, %d -> %d bytes", short(conversation), cut, len(body), len(out))
-	return out, nil
+	last = m.sanitize(last)
+	m.setStatus("", false, last, time.Now())
+	log.Printf("WARN compact: no provider or fallback available; refusing the original (503)")
+	return nil, fmt.Errorf("%w: %s", ErrUnavailable, last)
 }
 
 // reuse returns the stored rewrite when one of the conversation's known
@@ -425,16 +616,20 @@ func short(s string) string {
 }
 
 // summarizeSplit keeps each call under the long-context surcharge by cutting
-// the text into pieces, then joining the pieces' summaries.
-func (m *Manager) summarizeSplit(ctx context.Context, text string) (string, error) {
-	if EstimateTokens(text) <= m.cfg.MaxInputTokens {
-		return m.client.Summarize(ctx, text)
+// the text into pieces, then joining the pieces' summaries. maxInput comes from
+// the provider (or fallback), so providers can be tuned independently.
+func summarizeSplit(ctx context.Context, text string, maxInput int, call func(context.Context, string) (string, error)) (string, error) {
+	if maxInput <= 0 {
+		maxInput = defaultMaxInputTokens
+	}
+	if EstimateTokens(text) <= maxInput {
+		return call(ctx, text)
 	}
 
-	parts := splitEven(text, m.cfg.MaxInputTokens)
+	parts := splitEven(text, maxInput)
 	out := make([]string, 0, len(parts))
 	for i, part := range parts {
-		s, err := m.client.Summarize(ctx, fmt.Sprintf("Part %d of %d.\n\n%s", i+1, len(parts), part))
+		s, err := call(ctx, fmt.Sprintf("Part %d of %d.\n\n%s", i+1, len(parts), part))
 		if err != nil {
 			return "", err
 		}
