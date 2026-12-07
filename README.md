@@ -82,9 +82,13 @@ reuse it instead of calling the summariser again. A subagent has its own
 conversation id even though it shares its parent's affinity id, so its short
 prompt neither replaces the parent's summary nor looks like a compaction. Move
 state is per conversation: a moved parent stays summarized, while a new subagent
-conversation is a first placement. Placement is per conversation too: a subagent
-has its own owner and epoch, can run on a different node or hub from its parent,
-and does not follow the parent when it moves. A served subagent stays on its
+conversation is a first placement. That first placement holds only while the
+affinity's main record is live in this process; after a node restart or a
+session-table eviction the persisted set still knows the affinity, so a brand-new
+child is treated as moved (summarized, or refused with `503`) rather than
+first-placed raw. Placement is per conversation too: a subagent has its own owner
+and epoch, can run on a different node or hub from its parent, and does not follow
+the parent when it moves. A served subagent stays on its
 account; if that account is gone and the conversation cannot be summarized, it
 is refused instead of being sent raw to a new account, and the parent can start a
 new subagent. A legacy client without a conversation id falls back to the session

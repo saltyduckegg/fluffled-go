@@ -538,9 +538,13 @@ and a hub-peer egress are never summarized.
   long as that prefix is byte-identical; only a different prefix (a client-side
   compaction) of a conversation that already moved pays for a new summary. A
   subagent shares its parent's affinity id but has its own conversation id, so
-  its short prompt neither replaces the parent's summary nor triggers a move. It
-  also has its own owner and epoch, so it can run on a different node or hub from
-  its parent and does not follow the parent when the parent moves.
+  its short prompt neither replaces the parent's summary nor triggers a move.
+  That first placement holds only while the affinity's main record is live in
+  this process; after a node restart or a session-table eviction the persisted
+  set still knows the affinity, so a brand-new child is treated as moved
+  (summarized, or refused with `503`). A subagent also has its own owner and
+  epoch, so it can run on a different node or hub from its parent and does not
+  follow the parent when the parent moves.
 - The rewrite stays on for a conversation that moved: the node marks its later
   turns and the hub reuses or rebuilds the summary, so the original prefix does
   not come back even after the cache evicts it. Move and placement state are per
