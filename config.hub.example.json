@@ -49,11 +49,29 @@
     }
   ],
   "compact": {
-    "base": "https://summariser.example.com/v1",
-    "model": "summariser-model",
-    "key_file": "summariser.txt",
-    "quota_floor": 0.2,
-    "max_input_tokens": 500000,
+    "providers": [
+      {
+        "name": "minimax",
+        "base": "https://api.minimaxi.com/v1",
+        "model": "MiniMax-M3.1-Flash",
+        "key_file": "minimax.txt",
+        "quota_floor": 0.2,
+        "max_input_tokens": 500000
+      },
+      {
+        "name": "future",
+        "base": "https://future.example.com/v1",
+        "model": "future-model",
+        "key_file": "future.txt",
+        "quota_floor": 0.2,
+        "max_input_tokens": 500000
+      }
+    ],
+    "go_fallback": {
+      "enabled": true,
+      "model": "hy4-flash",
+      "max_input_tokens": 500000
+    },
     "keep_recent": 8,
     "cache_size": 256
   }
