@@ -53,6 +53,11 @@ const HeaderWantServedBy = "X-Fluffle-Want-Served-By"
 // the response reaches the client.
 const HeaderServedBy = "X-Fluffle-Served-By"
 
+// HeaderServeLocal tells the entry node that the hub's weighted draw picked
+// the entry node itself: it must serve the request with its own key instead of
+// the hub relaying it back.
+const HeaderServeLocal = "X-Fluffle-Serve-Local"
+
 // HeaderOwner names the hub that owns a session. A hub only serves a request
 // whose owner is itself; the peer-hub egress path is the exception.
 const HeaderOwner = "X-Fluffle-Owner"

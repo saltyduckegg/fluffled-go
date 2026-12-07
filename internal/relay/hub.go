@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -60,6 +61,9 @@ type Hub struct {
 	cached     map[string]statusEntry
 	draining   bool
 	compactor  *compact.Manager
+	// Rnd is uniform in [0,1), injectable for tests. A nil value is
+	// deterministic and picks the heaviest candidate.
+	Rnd func() float64
 	// Status answers a node's request for this hub's headroom.
 	Status http.Handler
 }
@@ -72,11 +76,12 @@ const (
 )
 
 type statusEntry struct {
-	s        health.Status
-	key      string
-	role     string
-	draining bool
-	at       time.Time
+	s          health.Status
+	key        string
+	role       string
+	draining   bool
+	serveLocal bool
+	at         time.Time
 }
 
 type epochRecord struct {
@@ -122,6 +127,7 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(c
 		epochs:     map[string]epochRecord{},
 		cached:     map[string]statusEntry{},
 		compactor:  compactor,
+		Rnd:        rand.Float64,
 	}
 	for _, p := range peers {
 		h.tokens[p.Token] = p.ID
@@ -205,6 +211,8 @@ func (h *Hub) statusOf(ctx context.Context, id string) (health.Status, bool) {
 }
 
 func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	h.mu.Lock()
 	l := h.links[id]
 	h.mu.Unlock()
@@ -226,13 +234,14 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 	defer resp.Body.Close()
 
 	var v struct {
-		ID       string  `json:"id"`
-		Role     string  `json:"role"`
-		Key      string  `json:"key"`
-		OK       bool    `json:"ok"`
-		Draining bool    `json:"draining"`
-		Headroom float64 `json:"headroom"`
-		Windows  struct {
+		ID         string  `json:"id"`
+		Role       string  `json:"role"`
+		Key        string  `json:"key"`
+		OK         bool    `json:"ok"`
+		Draining   bool    `json:"draining"`
+		Headroom   float64 `json:"headroom"`
+		ServeLocal bool    `json:"serveLocal"`
+		Windows    struct {
 			Monthly struct {
 				Percent  int       `json:"percent"`
 				ResetsAt time.Time `json:"resetsAt"`
@@ -258,10 +267,11 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 			ResetAt:    v.Windows.Monthly.ResetsAt,
 			Headroom:   v.Headroom,
 		},
-		key:      v.Key,
-		role:     role,
-		draining: v.Draining,
-		at:       time.Now(),
+		key:        v.Key,
+		role:       role,
+		draining:   v.Draining,
+		serveLocal: v.ServeLocal,
+		at:         time.Now(),
 	}, true
 }
 
@@ -331,13 +341,15 @@ type placement struct {
 	Node     string
 	Entry    statusEntry
 	Pace     float64
+	Weight   float64
+	Share    float64
 	Skip     string
 	Self     statusEntry
 	SelfOK   bool
 	SelfPace float64
 }
 
-// bestNode picks the node that most needs traffic, the hub included.
+// bestNode draws a node by pace weight, the hub included.
 func (h *Hub) bestNode(ctx context.Context, session, conversation string) (string, bool) {
 	return h.bestNodeExcept(ctx, "", session, conversation)
 }
@@ -362,7 +374,6 @@ func (h *Hub) bestNodePlacementExcept(ctx context.Context, skip, session, conver
 // session never reaches it, so the candidate list is not dumped per request.
 func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string) (placement, bool) {
 	now := time.Now()
-	bestPace := -1.0
 	best := placement{Skip: skip}
 	var self statusEntry
 	selfOK := false
@@ -373,6 +384,8 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 	h.mu.Unlock()
 
 	fields := sessionFields(session, conversation)
+	var cands []placementCandidate
+	entries := make(map[string]statusEntry, len(ids))
 	for _, id := range ids {
 		name := id
 		if name == "" {
@@ -410,12 +423,10 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		if reason != "" {
 			continue
 		}
-		if p > bestPace {
-			best = placement{Node: id, Entry: e, Pace: p, Skip: skip}
-			bestPace = p
-		}
+		cands = append(cands, placementCandidate{ID: id, Status: e.s, Known: true})
+		entries[id] = e
 	}
-	if bestPace < 0 {
+	if len(cands) == 0 {
 		return placement{Skip: skip, Self: self, SelfOK: selfOK, SelfPace: selfPace}, false
 	}
 	if ctx.Err() != nil {
@@ -423,12 +434,31 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		// would only be a placement nobody asked for.
 		return placement{Skip: skip, Self: self, SelfOK: selfOK, SelfPace: selfPace}, false
 	}
+
+	assignPlacementWeights(cands, h.targetPct, now)
+	c := cands[pickPlacement(cands, h.rnd())]
+	total := 0.0
+	for _, x := range cands {
+		total += x.Weight
+	}
+	share := 0.0
+	if total > 0 {
+		share = c.Weight / total
+	}
+	best = placement{
+		Node:   c.ID,
+		Entry:  entries[c.ID],
+		Pace:   health.Pace(c.Status, h.targetPct, now),
+		Weight: c.Weight,
+		Share:  share,
+		Skip:   skip,
+	}
 	best.Self, best.SelfOK, best.SelfPace = self, selfOK, selfPace
 	bestName := best.Node
 	if bestName == "" {
 		bestName = h.SelfID()
 	}
-	reason := fmt.Sprintf("highest usable pace %.4f", best.Pace)
+	reason := fmt.Sprintf("weighted pace %.4f weight=%.4f share=%.0f%%", best.Pace, best.Weight, best.Share*100)
 	if skip != "" {
 		reason += fmt.Sprintf("; skipped source %s", skip)
 	}
@@ -436,6 +466,14 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		bestName, best.Entry.s.MonthlyPct*100, best.Entry.s.ResetAt.Format("2006-01-02"),
 		best.Pace, best.Entry.s.Headroom, fields, reason)
 	return best, true
+}
+
+// rnd is the draw source. A hub built without NewHub (tests) is deterministic.
+func (h *Hub) rnd() float64 {
+	if h.Rnd != nil {
+		return h.Rnd()
+	}
+	return 0
 }
 
 // cachedEntry returns a peer's cached status without fetching it.
@@ -513,9 +551,9 @@ func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldP
 	return oldName, oldPace
 }
 
-// targetFor keeps a session where it is while that node has room, and places a
-// new one on the node with the highest pace. skip is the request's source, which
-// must not be selected; passing it here keeps selection and its log single-pass.
+// targetFor keeps a session where it is while that node has room, and draws a
+// new one by pace weight. skip is the request's source, which must not be
+// selected; passing it here keeps selection and its log single-pass.
 func (h *Hub) targetFor(ctx context.Context, session, conversation, skip string) (string, bool) {
 	p, ok := h.targetPlacementFor(ctx, placementKey(session, conversation, false), session, conversation, skip)
 	return p.Node, ok
@@ -1064,10 +1102,32 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		return
 	}
 
-	p, ok := h.bestNodePlacementExcept(r.Context(), source, session, conversation)
+	// A new session may be placed on the entry node itself: the hub's pool
+	// includes its source. The node then serves it locally instead of the hub
+	// relaying it back. A moved request never reaches this block; placeMoved
+	// skips the source there.
+	p, ok := h.bestNodePlacementExcept(r.Context(), "", session, conversation)
 	if !ok {
 		poolFull(w)
 		return
+	}
+	if source != "" && p.Node == source {
+		if p.Entry.serveLocal {
+			h.remember(placement, p.Node)
+			log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=source node; serving locally",
+				source, p.Entry.s.MonthlyPct*100, p.Entry.s.ResetAt.Format("2006-01-02"), p.Pace, p.Entry.s.Headroom,
+				sessionFields(session, conversation))
+			w.Header().Set(edge.HeaderServeLocal, "1")
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		// An older source does not understand the serve-local signal; keep it
+		// out of the draw, as before, so a rolling upgrade stays compatible.
+		p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation)
+		if !ok {
+			poolFull(w)
+			return
+		}
 	}
 	fromName, fromPace := h.oldSide("", false, -1, p)
 	h.serveTarget(w, r, session, conversation, body, p.Node, moved, true, p.Self, p.SelfOK, fromName, fromPace)

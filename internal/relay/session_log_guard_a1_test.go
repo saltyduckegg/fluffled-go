@@ -82,7 +82,7 @@ func TestSessionStateLinesCarryTheFullSession(t *testing.T) {
 		r.Rnd = func() float64 { return 0 }
 		key := full + "-moved"
 		r.sessions[key] = &sessionRecord{OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1}
-		if next := r.failoverToMoved(key, "hub-a", "conv"); next == "" {
+		if next := r.failoverToMoved(context.Background(), key, "hub-a", "conv"); next == "" {
 			t.Fatal("no failover target")
 		}
 		want := "router: session=" + key + " conversation=conv moves \"hub-a\" -> \"hub-b\""

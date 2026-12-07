@@ -18,17 +18,20 @@ node-c ──TLS──▶ hub A
 hub A ◀──── hub link (TLS pin + per-pair token) ────▶ hub B
 ```
 
-Two hubs may peer. Every node connects to both when it can; a new session picks
-a reachable, non-draining hub uniformly at random as its **owner**. The owner
-places the request by pace in its pool (itself, every node connected to it, and
-the peer hub's own key), and the peer hub is just another account. A hub link is
-terminal: the receiving hub serves with its own key and never routes again.
+Two hubs may peer. Every node connects to both when it can. A new session draws
+a reachable, non-draining hub as its **owner**, weighted by deadline pressure
+(the highest-pace hub gets double weight). The owner draws the serving account
+from its pool (itself, every node connected to it, and the peer hub's own key),
+weighted by pace with the highest-pace account doubled; the entry node is in
+that pool. When the draw picks the entry node, the hub tells it to serve locally
+with its own key instead of relaying the request back. If no hub is reachable,
+the node serves locally.
 
 ## How it behaves
 
 | Moment | What happens |
 |---|---|
-| New session | picks a reachable, non-draining hub uniformly at random as owner; the owner places it on the account with the highest deadline pressure |
+| New session | draws a non-draining hub as owner by pace (highest pace ×2); the owner draws its pool by pace (highest pace ×2), including the entry node, and the entry node serves locally when drawn |
 | Same session later | sticks to its owner hub; only a cold point or a plan-spent `429` moves it |
 | Context collapses (>50%) | that conversation compacted, so the session may move |
 | A plan is spent (`429`) | the session may move to another account, or once to the other hub |
@@ -145,7 +148,7 @@ internal/meter/   allowance parsing and the three windows
 internal/usage/   /v1/usage client
 internal/tunnel/  yamux link, HTTP over streams
 internal/relay/   hub routing, node-side placement, affinity
-internal/health/  pace, usability, the move policy
+internal/health/  pace, usability, legacy move policy
 internal/compact/ summariser and its cache
 internal/secret/  AES-GCM credential files
 internal/tlsutil/ self-signed certificate and fingerprint pinning
@@ -184,11 +187,17 @@ On the wire, a relayed request is identified by the authenticated tunnel rather
 than by a synthetic header. Internal headers are `X-Fluffle-Moved` (a quota
 move), `X-Fluffle-Owner`/`Epoch`/`Home` (the session's owner and its failover
 generation), `X-Fluffle-Served-By`/`Want-Served-By` (the account that really
-served it), and `X-Fluffle-Hop`/`From` on a hub-peer egress. They are stripped
-before anything reaches an upstream or a client, and a client cannot forge one
-to steer routing. The old `X-Trinity-*` names are still read and written while
-older nodes are connected. Remove the legacy names once every node runs this
-build.
+served it), `X-Fluffle-Serve-Local` (the hub asks the entry node to serve this
+request itself), and `X-Fluffle-Hop`/`From` on a hub-peer egress. They are
+stripped before anything reaches an upstream or a client, and a client cannot
+forge one to steer routing. The old `X-Trinity-*` names are still read and
+written while older nodes are connected. Remove the legacy names once every
+node runs this build.
+
+`GET /status` advertises `serveLocal` on a node that understands the hand-back.
+A hub only sends `X-Fluffle-Serve-Local` to a source that advertises it; when an
+older source is drawn, it is left out of the re-draw, so a rolling upgrade never
+receives a header it cannot interpret.
 
 The `provider` block is a clean break from the old top-level `upstream` and
 `path_prefix`. Update the binary and every config together: an old binary

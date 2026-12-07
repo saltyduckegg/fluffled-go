@@ -33,12 +33,13 @@ func identityStatusHandler(id, role, key string, pct, headroom float64, draining
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":       id,
-			"role":     role,
-			"key":      key,
-			"ok":       true,
-			"draining": draining != nil && draining(),
-			"headroom": headroom,
+			"id":         id,
+			"role":       role,
+			"key":        key,
+			"ok":         true,
+			"draining":   draining != nil && draining(),
+			"headroom":   headroom,
+			"serveLocal": true,
 			"windows": map[string]any{
 				"monthly": map[string]any{
 					"percent":  int(pct * 100),
@@ -65,6 +66,7 @@ func newHubRig(t *testing.T, id string, pct, headroom float64, peers []config.Pe
 	up := newUpstream(http.StatusOK)
 	e := newEdge(t, id, up.srv.URL)
 	hub := NewHub(e, peers, 0.15, hubStatus(pct, headroom), 0.90, compactor)
+	hub.Rnd = func() float64 { return 0 } // deterministic placements in tests
 	hub.ID = id
 	hub.KeyID = id
 	hub.ClusterID = testCluster
@@ -266,8 +268,9 @@ func TestAllNodesConnectToBothHubsAndPoolsAreFull(t *testing.T) {
 	}
 }
 
-// AC2: a new session picks a hub uniformly, independent of pace.
-func TestNewSessionPicksOwnerUniformly(t *testing.T) {
+// A new session's owner is a weighted draw over the reachable hubs: pace
+// decides the share, and the entry node's own account is not an owner candidate.
+func TestNewSessionOwnerIsWeighted(t *testing.T) {
 	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return statusResponse(5, 0.9), nil
 	})}
@@ -277,44 +280,137 @@ func TestNewSessionPicksOwnerUniformly(t *testing.T) {
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
+	r.Cache.Put("hub-a", statusAt(0.05, 0.90))
+	r.Cache.Put("hub-b", statusAt(0.50, 0.05))
 	i := 0
 	r.Rnd = func() float64 {
 		i++
-		if i%2 == 0 {
-			return 0.1
-		}
-		return 0.9
+		return float64(i%1000) / 1000
 	}
 	counts := map[string]int{}
-	for i := 0; i < 1000; i++ {
-		owner, _, _ := r.Target(fmt.Sprintf("s%d", i), fmt.Sprintf("s%d", i), 100, false)
+	for n := 0; n < 1000; n++ {
+		owner, _, _ := r.Target(fmt.Sprintf("s%d", n), fmt.Sprintf("s%d", n), 100, false)
 		counts[owner]++
 	}
-	if counts["hub-a"] < 400 || counts["hub-a"] > 600 || counts["hub-b"] < 400 || counts["hub-b"] > 600 {
-		t.Fatalf("owner distribution = %v; want about 50/50", counts)
+	if counts["hub-a"] < 750 || counts["hub-a"] > 850 {
+		t.Fatalf("owner distribution = %v; hub-a should get the pace-weighted majority", counts)
+	}
+	if counts["hub-b"] < 150 || counts["hub-b"] > 250 {
+		t.Fatalf("owner distribution = %v; hub-b should keep its pace share", counts)
+	}
+	if counts[""] != 0 {
+		t.Fatalf("owner distribution = %v; the local account is not in the hub draw", counts)
+	}
+}
+
+// AC6: a compaction draw that picks the local account keeps the session and
+// serves the client's already-compacted body, without a summary call.
+func TestCompactionKeepsLocalAndServesCompactedBody(t *testing.T) {
+	buf := captureLog(t)
+	var calls int32
+	comp := countingCompactor(t, &calls)
+	a := newHubRig(t, "hub-a", 0.50, 0.90, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "la"},
+	}, comp)
+	laptop := newNodeRig(t, "laptop", 0.05, 0.90, hubConn{a, "la"})
+	laptop.router.Rnd = func() float64 { return 0.01 } // inside the local share
+
+	const session = "ses_local_compaction_0011223344"
+	laptop.router.store(session, &sessionRecord{
+		OwnerHub: "", ServingKey: "laptop", Served: map[string]string{session: "laptop"},
+		ServedOrder: []string{session}, Boot: laptop.router.boot, Epoch: 1, LastSeen: time.Now(),
+	})
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"C1"},{"role":"user","content":"C2"},` +
+		`{"role":"user","content":"C3"}]}`
+
+	laptop.router.mu.Lock()
+	laptop.router.lastTokens[session] = 1_000_000
+	laptop.router.mu.Unlock()
+	peer, moved, blocked := laptop.router.Target(session, session, len(body)/4, false)
+	if peer != "" || moved || blocked {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want the local account", peer, moved, blocked)
 	}
 
-	// Alternating dice still sees both hubs, and pace plays no part in it.
-	r2 := NewNodeRouter("laptop", []*HubLink{
-		{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return statusResponse(99, 0.01), nil })},
-		{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return statusResponse(1, 0.99), nil })},
-	}, 0.90, health.DefaultPolicy(), func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
-	r2.SessionHeader = "X-Opencode-Session"
-	j := 0
-	r2.Rnd = func() float64 {
-		j++
-		if j%2 == 0 {
-			return 0.1
+	laptop.router.mu.Lock()
+	laptop.router.lastTokens[session] = 1_000_000
+	laptop.router.mu.Unlock()
+	rec := laptop.do(session, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %q; want the local account to serve", rec.Code, rec.Body.String())
+	}
+	select {
+	case got := <-laptop.up.bodies:
+		if string(got) != body {
+			t.Fatalf("local upstream body = %q; want the client's compacted body", got)
 		}
-		return 0.9
+	case <-time.After(2 * time.Second):
+		t.Fatal("the local upstream did not serve the request")
 	}
-	seen := map[string]bool{}
-	for n := 0; n < 10; n++ {
-		owner, _, _ := r2.Target(fmt.Sprintf("n%d", n), fmt.Sprintf("n%d", n), 100, false)
-		seen[owner] = true
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor calls = %d; a local win must not summarize", got)
 	}
-	if !seen["hub-a"] || !seen["hub-b"] {
-		t.Fatalf("owners = %v; both hubs should be selected", seen)
+	if !strings.Contains(buf.String(), "kept locally by weighted draw") {
+		t.Fatalf("log = %q; want the local win to be logged", buf.String())
+	}
+	select {
+	case got := <-a.up.bodies:
+		t.Fatalf("hub upstream served %q; the session stayed local", got)
+	default:
+	}
+	if rec, _ := laptop.router.snapshot(session); rec.OwnerHub != "" || rec.Epoch != 1 {
+		t.Fatalf("record = %+v; the session moved off the local account", rec)
+	}
+}
+
+// AC6: a compaction draw that picks a remote account summarizes once and sends
+// the summary to that account. The local account is usable but loses the draw.
+func TestCompactionMovesAndSummarizesToRemote(t *testing.T) {
+	var calls int32
+	comp := countingCompactor(t, &calls)
+	a := newHubRig(t, "hub-a", 0.50, 0.90, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "la"},
+		{ID: "node-c", Kind: config.KindNode, Token: "nca"},
+	}, comp)
+	a.hub.Rnd = func() float64 { return 0 } // node-c has the highest pace
+	laptop := newNodeRig(t, "laptop", 0.85, 0.50, hubConn{a, "la"})
+	laptop.router.Rnd = func() float64 { return 0.5 } // the usable local account loses to the hub
+	nodeC := newNodeRig(t, "node-c", 0.10, 0.90, hubConn{a, "nca"})
+
+	const session = "ses_remote_compaction_0011223344"
+	laptop.router.store(session, &sessionRecord{
+		OwnerHub: "", ServingKey: "laptop", Served: map[string]string{session: "laptop"},
+		ServedOrder: []string{session}, Boot: laptop.router.boot, Epoch: 1, LastSeen: time.Now(),
+	})
+	laptop.router.mu.Lock()
+	laptop.router.lastTokens[session] = 1_000_000
+	laptop.router.mu.Unlock()
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"tail-1"},` +
+		`{"role":"user","content":"tail-2"}]}`
+
+	rec := laptop.do(session, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %q; want the moved session to serve", rec.Code, rec.Body.String())
+	}
+	select {
+	case got := <-nodeC.up.bodies:
+		if strings.Contains(string(got), "PREFIX-") || !strings.Contains(string(got), "THE SUMMARY") {
+			t.Fatalf("remote upstream body = %q; want a summary without the original prefix", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the remote upstream did not serve the moved session")
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("compactor calls = %d; want one summary for the move", got)
+	}
+	if rec, _ := laptop.router.snapshot(session); rec.OwnerHub != "hub-a" || !rec.moved(session) {
+		t.Fatalf("record = %+v; want the session moved to hub-a", rec)
+	}
+	select {
+	case got := <-laptop.up.bodies:
+		t.Fatalf("local upstream served %q; the session moved", got)
+	default:
 	}
 }
 
@@ -327,7 +423,7 @@ func TestOwnerPlacesByPaceOnPeerHubKey(t *testing.T) {
 		nil, nil, 0.99, 0.01,
 	)
 	laptop := newNodeRig(t, "laptop", 0.5, 0.5, hubConn{a, "la"}, hubConn{b, "lb"})
-	laptop.router.Rnd = func() float64 { return 0 } // owner A
+	laptop.router.Rnd = func() float64 { return 0.999999 } // owner A
 	rec := laptop.do("s1", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -357,7 +453,7 @@ func TestNodeRouterFailsOverAndNeverReclaims(t *testing.T) {
 		return statusResponse(50, 0.5), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 
@@ -730,7 +826,7 @@ func TestDrainMovesNewSessions(t *testing.T) {
 		return statusResponse(50, 0.5), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	if owner, _, _ := r.Target("fresh", "fresh", 100, false); owner != "hub-b" {
@@ -741,6 +837,9 @@ func TestDrainMovesNewSessions(t *testing.T) {
 // AC13: a legacy hello without role/key/cluster is still accepted as a node.
 func TestLegacyHelloIsAccepted(t *testing.T) {
 	h := newHubRig(t, "hub-a", 0.2, 0.8, []config.Peer{{ID: "laptop", Token: "la"}}, nil)
+	h.hub.mu.Lock()
+	h.hub.cached["laptop"] = statusEntry{s: statusAt(0.95, 0.05), at: time.Now()}
+	h.hub.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	sess, _, err := Join(ctx, h.addr, h.fp, h.id, HelloInfo{ID: "laptop", Token: "la"})
@@ -806,7 +905,7 @@ func TestDraining503RetriesAsFirstPlacement(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 
@@ -1109,7 +1208,7 @@ func TestPerConversationServingAfterMove(t *testing.T) {
 
 	link := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
 	router := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = "X-Opencode-Session"
 	sess, err := router.JoinLink(context.Background(), link, HelloInfo{
 		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
@@ -1192,7 +1291,7 @@ func TestCompaction503RetriesAsMove(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", Boot: r.boot, Epoch: 1}
@@ -1232,9 +1331,11 @@ func TestBurst429PassesThrough(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
+	r.Cache.Put("hub-a", statusAt(0.05, 0.90))
+	r.Cache.Put("hub-b", statusAt(0.95, 0.05))
 
 	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
@@ -1275,7 +1376,7 @@ func TestBurst429ClosesBody(t *testing.T) {
 		}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	owner, _, _ := r.Target("s1", "s1", 100, false)
@@ -1371,7 +1472,7 @@ func TestLegacyHubIdFromHelloIsAuthoritative(t *testing.T) {
 		t.Fatal("test link already has the authoritative id")
 	}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	sess, err := r.JoinLink(context.Background(), link, HelloInfo{
 		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
@@ -1439,7 +1540,7 @@ func TestLegacyHubEchoDoesNotBecomeOwnerID(t *testing.T) {
 
 	link := &HubLink{ID: hubs[0].ID, Addr: hubs[0].Addr, Token: hubs[0].Token, Fingerprint: hubs[0].Fingerprint}
 	router := NewNodeRouter(cfg.ID, []*HubLink{link}, cfg.Target, cfg.Policy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = cfg.Provider.SessionHeader
 	sess, err := router.JoinLink(context.Background(), link, HelloInfo{
 		ID: cfg.ID, Role: config.KindNode, KeyID: cfg.KeyID, ClusterID: cfg.ClusterID,
@@ -1764,7 +1865,7 @@ func TestRemoteServingSessionBlocksLocalFallback(t *testing.T) {
 		return statusResponse(50, 0.5), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.sessions["remote"] = &sessionRecord{
 		OwnerHub: "hub-a", ServingKey: "node-c",
@@ -1798,7 +1899,7 @@ func TestHealthPollMarksHungHubUnhealthy(t *testing.T) {
 		return statusResponse(50, 0.9), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1839,8 +1940,9 @@ func TestConcurrentRequestsForOneAffinity(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
+	r.Cache.Put("hub-a", statusAt(0.05, 0.90))
 
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {
@@ -2052,7 +2154,7 @@ func TestServedMapIsBounded(t *testing.T) {
 		}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.sessions["aff"] = &sessionRecord{OwnerHub: "hub-a", Boot: r.boot, Epoch: 1}
 	for i := 0; i < 20000; i++ {
@@ -2132,7 +2234,7 @@ func TestMovedSessionSurvivesSummaryEviction(t *testing.T) {
 
 	link := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
 	router := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = "X-Opencode-Session"
 	sess, err := router.JoinLink(context.Background(), link, HelloInfo{
 		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
@@ -2258,7 +2360,7 @@ func TestNonBurst429RetriesAsMove(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	owner, _, _ := r.Target("s1", "s1", 100, false)
@@ -2287,7 +2389,7 @@ func TestTransportErrorRetriesAsMove(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	owner, _, _ := r.Target("s1", "s1", 100, false)
@@ -2320,7 +2422,7 @@ func TestClientCancelDoesNotFailOver(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["s1"] = &sessionRecord{
@@ -2362,7 +2464,7 @@ func TestCanceledRequestSkipsHub(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1}
 
@@ -2455,7 +2557,7 @@ func TestOwnerFailoverWithEmptyServingKeyIsMoved(t *testing.T) {
 		return statusResponse(50, 0.5), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["s1"] = &sessionRecord{OwnerHub: "hub-a", Sent: map[string]bool{"s1": true}, Boot: r.boot, Epoch: 1}
@@ -2480,7 +2582,7 @@ func TestNewSessionStillFirstPlacement(t *testing.T) {
 		return statusResponse(50, 0.5), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	owner, moved, blocked := r.Target("fresh", "fresh", 100, false)
@@ -2515,7 +2617,7 @@ func TestNewConversationAfterMoveFirstPlacement(t *testing.T) {
 
 	link := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
 	router := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = "X-Opencode-Session"
 	sess, err := router.JoinLink(context.Background(), link, HelloInfo{
 		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
@@ -2592,7 +2694,7 @@ func TestOwnerFailoverMarksOnlyServedConversations(t *testing.T) {
 		return statusResponse(50, 0.5), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["s1"] = &sessionRecord{
@@ -2630,7 +2732,7 @@ func TestDialFailureShortPromptFirstPlacement(t *testing.T) {
 	})}
 	linkB := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
 	router := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = "X-Opencode-Session"
 	router.Rnd = func() float64 { return 0 }
 	sess, err := router.JoinLink(context.Background(), linkB, HelloInfo{
@@ -2673,9 +2775,11 @@ func TestWrittenTransportErrorShortPromptIs503(t *testing.T) {
 	})}
 	linkB := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
 	router := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = "X-Opencode-Session"
 	router.Rnd = func() float64 { return 0 }
+	router.Cache.Put("hub-a", statusAt(0.01, 0.99))
+	router.Cache.Put("hub-b", statusAt(0.90, 0.50))
 	sess, err := router.JoinLink(context.Background(), linkB, HelloInfo{
 		ID: "laptop", Role: config.KindNode, KeyID: "laptop", ClusterID: testCluster, SaltFP: "salt-laptop",
 	})
@@ -2706,7 +2810,10 @@ func TestWrittenTransportErrorShortPromptIs503(t *testing.T) {
 func TestFinalUnretriedResponseBodyIsIntact(t *testing.T) {
 	body := "compaction unavailable for a move\n"
 	var closed bool
-	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/status" {
+			return statusResponse(1, 0.90), nil
+		}
 		return &http.Response{
 			StatusCode: http.StatusServiceUnavailable,
 			Header:     http.Header{"Content-Length": []string{fmt.Sprintf("%d", len(body))}},
@@ -2714,7 +2821,7 @@ func TestFinalUnretriedResponseBodyIsIntact(t *testing.T) {
 		}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	owner, _, _ := r.Target("s1", "s1", 100, false)
@@ -2781,7 +2888,7 @@ func TestOwnerFailoverSameNodeKeyNoCompaction(t *testing.T) {
 	})}
 	linkB := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
 	router := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = "X-Opencode-Session"
 	router.Rnd = func() float64 { return 0 }
 	router.sessions["s1"] = &sessionRecord{
@@ -2832,7 +2939,7 @@ func TestNewConversationIgnoresSiblingServingKey(t *testing.T) {
 		return statusResponse(50, 0.5), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["s1"] = &sessionRecord{
@@ -2864,7 +2971,7 @@ func TestOwnerFailoverServedByDeadOwnerIsMoved(t *testing.T) {
 		return statusResponse(50, 0.5), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	r.sessions["s1"] = &sessionRecord{
@@ -2890,7 +2997,7 @@ func TestNoHubSentConversationBlocksLocalFallback(t *testing.T) {
 	defer localUp.srv.Close()
 	e := newEdge(t, "laptop", localUp.srv.URL)
 	r := NewNodeRouter("laptop", nil, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.sessions["s1"] = &sessionRecord{
 		OwnerHub: "", ServingKey: "",
@@ -2996,7 +3103,7 @@ func TestForwardMarksNewConversation(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.sessions["s1"] = &sessionRecord{
 		OwnerHub: "hub-a",
@@ -3035,7 +3142,7 @@ func TestNewConversationOmitsSessionHome(t *testing.T) {
 	defer laptopUp.srv.Close()
 	link := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
 	router := NewNodeRouter("laptop", []*HubLink{link}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = "X-Opencode-Session"
 	router.sessions["s1"] = &sessionRecord{
 		OwnerHub:   "hub-b",
@@ -3109,9 +3216,11 @@ func TestPoolFull429PassesThrough(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
+	r.Cache.Put("hub-a", statusAt(0.01, 0.99))
+	r.Cache.Put("hub-b", statusAt(0.90, 0.50))
 	owner, _, _ := r.Target("s1", "s1", 100, false)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Opencode-Session", "s1")
@@ -3210,7 +3319,7 @@ func runProvenFirstShort(t *testing.T, status int, header http.Header) {
 	})}
 	linkB := &HubLink{ID: b.id, Addr: b.addr, Token: "lb", Fingerprint: b.fp}
 	router := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = "X-Opencode-Session"
 	router.Rnd = func() float64 { return 0 }
 	sess, err := router.JoinLink(context.Background(), linkB, HelloInfo{
@@ -3253,7 +3362,7 @@ func TestNotServedMarkerDoesNotSetSent(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	owner, _, _ := r.Target("s1", "s1", 100, false)
@@ -3300,7 +3409,7 @@ func TestUnmarkedFirstRefusalsRetryAsMove(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 			})}
 			r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-				func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+				func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 			r.SessionHeader = "X-Opencode-Session"
 			r.Rnd = func() float64 { return 0 }
 			owner, _, _ := r.Target("s1", "s1", 100, false)
@@ -3449,7 +3558,7 @@ func TestPoolFullMarkerStrippedOnRetry(t *testing.T) {
 		}, nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Rnd = func() float64 { return 0 }
 	owner, _, _ := r.Target("s1", "s1", 100, false)
@@ -3496,7 +3605,7 @@ func TestMarkedFirstRefusalWithPriorSentMoves(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 			})}
 			r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.9, health.DefaultPolicy(),
-				func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
+				func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 			r.SessionHeader = "X-Opencode-Session"
 			r.Rnd = func() float64 { return 0 }
 			r.sessions["s1"] = &sessionRecord{

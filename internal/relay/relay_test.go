@@ -340,7 +340,7 @@ func TestHubPlacesNewSessionOnTheUrgentNode(t *testing.T) {
 	h := &Hub{
 		ID:        "hub",
 		KeyID:     "hub",
-		status:    hubStatus(0.10, 0.90),
+		status:    hubStatus(0.10, 0.60),
 		targetPct: 0.90,
 		affinity:  map[string]string{},
 		cached:    map[string]statusEntry{"peer": {s: statusAt(0.05, 0.80), at: time.Now()}},
@@ -421,8 +421,9 @@ func TestSubagentDoesNotResetTheParentContext(t *testing.T) {
 
 func statusResponse(percent int, headroom float64) *http.Response {
 	body, _ := json.Marshal(map[string]any{
-		"ok":       true,
-		"headroom": headroom,
+		"ok":         true,
+		"headroom":   headroom,
+		"serveLocal": true,
 		"windows": map[string]any{
 			"monthly": map[string]any{
 				"percent":  percent,
@@ -638,7 +639,7 @@ func TestHubPlacementLogsCandidatesAndSelection(t *testing.T) {
 		"hub: place candidate node-c month=42% reset=",
 		"headroom=0.95 usable=true",
 		"hub: place selected node-c",
-		"reason=highest usable pace",
+		"reason=weighted pace",
 		"skipped source laptop",
 		"session=ses_affinity_0011223344 conversation=conv-child",
 	} {
@@ -1297,9 +1298,11 @@ func TestSessionFlowCorrelatesPlacementAndAnswer(t *testing.T) {
 		nil, nil, 0.5, 0.5,
 	)
 	laptop := newNodeRig(t, "laptop", 0.5, 0.5, hubConn{a, "la"}, hubConn{b, "lb"})
+	a.hub.Rnd = func() float64 { return 0 }
+	b.hub.Rnd = func() float64 { return 0 }
 	nodeC := newNodeRig(t, "node-c", 0.01, 0.99, hubConn{a, "nca"}, hubConn{b, "ncb"})
 	_ = nodeC
-	laptop.router.Rnd = func() float64 { return 0 } // owner hub-a
+	laptop.router.Rnd = func() float64 { return 0.5 } // owner hub-a (local and both hubs tie)
 
 	const session = "ses_db48a1b2c3d4e5f6"
 	rec := laptop.do(session, `{"model":"m","messages":[{"role":"user","content":"BODY-SENTINEL"}]}`)
@@ -1311,7 +1314,7 @@ func TestSessionFlowCorrelatesPlacementAndAnswer(t *testing.T) {
 		"router: session=" + session + " starts on owner hub \"hub-a\"",
 		"hub: place candidate node-c",
 		"hub: place selected node-c",
-		"session=" + session + " reason=highest usable pace",
+		"session=" + session + " reason=weighted pace",
 		"router: session=" + session + " laptop -> hub-a -> node-c answered 200",
 	} {
 		if !strings.Contains(log, want) {

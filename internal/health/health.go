@@ -38,7 +38,9 @@ func Pace(s Status, target float64, now time.Time) float64 {
 // Usable reports whether the node can take a request at all.
 func Usable(s Status, minHeadroom float64) bool { return s.Headroom > minHeadroom }
 
-// Policy shapes the probability of a move.
+// Policy describes the legacy probabilistic move decision. Placement now uses
+// the weighted pace draw in the relay package, so a Policy no longer changes
+// routing; the type remains for configuration compatibility.
 type Policy struct {
 	HomeBonus float64
 	StayBonus float64
@@ -51,6 +53,9 @@ func DefaultPolicy() Policy {
 }
 
 // ShouldMove compares the pace of the node in use with one peer.
+//
+// Deprecated: placement uses the weighted pace draw instead; this function has
+// no production caller and is kept for its unit test.
 func ShouldMove(localPace, peerPace float64, peerHome, localHome bool, p Policy, rnd float64) bool {
 	top := math.Max(localPace, peerPace)
 	if top <= 0 {

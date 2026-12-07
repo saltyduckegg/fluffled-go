@@ -67,17 +67,18 @@ func (s *Store) AddReport(r meter.Report) {
 }
 
 type view struct {
-	ID        string         `json:"id,omitempty"`
-	Role      string         `json:"role,omitempty"`
-	Draining  bool           `json:"draining"`
-	Key       string         `json:"key"`
-	OK        bool           `json:"ok"`
-	Error     string         `json:"error,omitempty"`
-	Headroom  float64        `json:"headroom"`
-	Binding   string         `json:"binding"`
-	AgeSecond int64          `json:"ageSeconds"`
-	Windows   meter.Snapshot `json:"windows"`
-	Spend     Spend          `json:"spend"`
+	ID         string         `json:"id,omitempty"`
+	Role       string         `json:"role,omitempty"`
+	Draining   bool           `json:"draining"`
+	Key        string         `json:"key"`
+	OK         bool           `json:"ok"`
+	Error      string         `json:"error,omitempty"`
+	Headroom   float64        `json:"headroom"`
+	Binding    string         `json:"binding"`
+	AgeSecond  int64          `json:"ageSeconds"`
+	ServeLocal bool           `json:"serveLocal,omitempty"`
+	Windows    meter.Snapshot `json:"windows"`
+	Spend      Spend          `json:"spend"`
 }
 
 // Options adds this process's identity to the status view. KeyID stays the
@@ -101,7 +102,7 @@ func HandlerWithOptions(opts Options, keyID string, st *Store) http.HandlerFunc 
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		snap, ok := st.Get()
-		v := view{ID: opts.ID, Role: opts.Role, Draining: draining(), Key: keyID, OK: ok}
+		v := view{ID: opts.ID, Role: opts.Role, Draining: draining(), Key: keyID, OK: ok, ServeLocal: true}
 		if ok {
 			v.Headroom = snap.Headroom()
 			v.Binding = snap.Binding()
