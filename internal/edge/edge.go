@@ -399,6 +399,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, err := e.client.Do(req)
 	if err != nil {
 		log.Printf("upstream: %v", err)
+		// A caller that went away (client abort, tunnel close) says nothing
+		// about the upstream path: it is not a dial/DNS/TLS failure of this
+		// account, so it must neither count toward the cooldown nor be marked
+		// retryable.
+		if req.Context().Err() != nil {
+			http.Error(w, "upstream request failed", http.StatusBadGateway)
+			return
+		}
 		// Only a failure before the write attempt counts toward the egress
 		// cooldown. A post-write failure may have reached the upstream and is
 		// not a health signal about the path.

@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -252,5 +253,45 @@ func TestCooldownSkipsTheUpstream(t *testing.T) {
 	}
 	if s := tr.Snapshot(); !s.OK || s.ConsecutiveFailures != 0 {
 		t.Fatalf("tracker after a successful half-open attempt = %+v", s)
+	}
+}
+
+// A caller that cancels does not make the upstream path look broken: many
+// aborts must not cool a healthy account, while a real dial failure still does.
+func TestCanceledCallerIsNotAnEgressFailure(t *testing.T) {
+	e, tr := newEgressEdge(t, "http://"+closedLoopback(t))
+
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		req = req.WithContext(tunnel.WithRelayed(ctx))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("attempt %d status = %d; want an unmarked 502", i+1, rec.Code)
+		}
+		for _, h := range []string{HeaderNotServed, HeaderEgressFailed} {
+			if got := rec.Header().Get(h); got != "" {
+				t.Fatalf("attempt %d carried %s=%q", i+1, h, got)
+			}
+		}
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 0 || !s.OK {
+		t.Fatalf("tracker after canceled callers = %+v; want healthy", s)
+	}
+
+	// A genuine pre-connect failure on the same tracker still counts.
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("real dial status = %d; want 503", rec.Code)
+	}
+	if rec.Header().Get(HeaderEgressFailed) != "1" || rec.Header().Get(HeaderNotServed) != "1" {
+		t.Fatalf("real dial markers missing: %v", rec.Header())
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 1 {
+		t.Fatalf("tracker after a real dial failure = %+v; want one failure", s)
 	}
 }

@@ -652,6 +652,150 @@ func TestPeerNotServedWithoutEgressMarkerFallsBack(t *testing.T) {
 }
 
 // stale or egress-failed, and selectNode skips it.
+// A stale self Served-By hint is not served; it falls through to re-placement
+// and is refused with the stale reason when no other account exists.
+func TestStaleSelfHintIsNotServed(t *testing.T) {
+	buf := captureLog(t)
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	stale := health.Status{MonthlyPct: 0.50, Headroom: 0.90, Stale: true}
+	h := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{{ID: "laptop", Token: "la"}}, 0.15,
+		func(context.Context) (health.Status, bool) { return stale, true }, 0.90, nil)
+	h.ID = "hub"
+	h.KeyID = "hub"
+	sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+	defer sess.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("X-Opencode-Session", "sess")
+	req.Header.Set(edge.HeaderOwner, "hub")
+	req.Header.Set(edge.HeaderServedBy, "hub")
+	resp, err := sess.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503, not a stale self serve", resp.StatusCode)
+	}
+	if resp.Header.Get(edge.HeaderNotServed) != "1" || resp.Header.Get(edge.HeaderEgressFailed) != "1" {
+		t.Fatalf("markers = %v; want Not-Served and Egress-Failed", resp.Header)
+	}
+	select {
+	case got := <-up.auth:
+		t.Fatalf("the stale self hint served with %q", got)
+	default:
+	}
+	if log := buf.String(); !strings.Contains(log, "not kept hub reason=stale") {
+		t.Fatalf("log = %q; want the stale hint reason", log)
+	}
+}
+
+// A stale peer Served-By hint is skipped and a fresh account is drawn.
+func TestStalePeerHintIsReplaced(t *testing.T) {
+	buf := captureLog(t)
+	hubUp := newUpstream(http.StatusOK)
+	defer hubUp.srv.Close()
+	var staleCalls, freshCalls int32
+	var compactCalls int32
+	h := NewHub(newEdge(t, "hub", hubUp.srv.URL), []config.Peer{
+		{ID: "laptop", Token: "la"},
+		{ID: "oldpeer", Token: "op"},
+		{ID: "peer", Token: "p"},
+	}, 0.15, hubStatus(0.99, 0.01), 0.90, countingCompactor(t, &compactCalls))
+	h.ID = "hub"
+	h.KeyID = "hub"
+	h.cached["oldpeer"] = statusEntry{s: health.Status{MonthlyPct: 0.10, Headroom: 0.90, Stale: true}, key: "oldpeer", role: config.KindNode, at: time.Now()}
+	h.cached["peer"] = statusEntry{s: statusAt(0.20, 0.80), key: "peer", role: config.KindNode, at: time.Now()}
+	h.links["oldpeer"] = &link{kind: config.KindNode, tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		atomic.AddInt32(&staleCalls, 1)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("stale"))}, nil
+	})}
+	h.links["peer"] = &link{kind: config.KindNode, tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		atomic.AddInt32(&freshCalls, 1)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("data: hello\n\n"))}, nil
+	})}
+	sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+	defer sess.Close()
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "sess")
+	req.Header.Set(edge.HeaderOwner, "hub")
+	req.Header.Set(edge.HeaderServedBy, "oldpeer")
+	resp, err := sess.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want 200 from the fresh peer", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&staleCalls); got != 0 {
+		t.Fatalf("stale peer attempts = %d; want none", got)
+	}
+	if got := atomic.LoadInt32(&freshCalls); got != 1 {
+		t.Fatalf("fresh peer attempts = %d; want 1", got)
+	}
+	if log := buf.String(); !strings.Contains(log, "not kept oldpeer reason=stale") {
+		t.Fatalf("log = %q; want the stale hint reason", log)
+	}
+}
+
+// A hinted peer that answers a marked 503 is called once; the redraw excludes
+// it and another account serves the same client request.
+func TestMarkedHintPeerIsNotDrawnTwice(t *testing.T) {
+	hubUp := newUpstream(http.StatusOK)
+	defer hubUp.srv.Close()
+	var failedCalls, otherCalls int32
+	var compactCalls int32
+	h := NewHub(newEdge(t, "hub", hubUp.srv.URL), []config.Peer{
+		{ID: "laptop", Token: "la"},
+		{ID: "peer", Token: "p"},
+		{ID: "other", Token: "o"},
+	}, 0.15, hubStatus(0.99, 0.01), 0.90, countingCompactor(t, &compactCalls))
+	h.ID = "hub"
+	h.KeyID = "hub"
+	h.cached["peer"] = statusEntry{s: statusAt(0.05, 0.95), key: "peer", role: config.KindNode, at: time.Now()}
+	h.cached["other"] = statusEntry{s: statusAt(0.20, 0.80), key: "other", role: config.KindNode, at: time.Now()}
+	h.links["peer"] = &link{kind: config.KindNode, tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		atomic.AddInt32(&failedCalls, 1)
+		return markedEgress503(), nil
+	})}
+	h.links["other"] = &link{kind: config.KindNode, tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		atomic.AddInt32(&otherCalls, 1)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("data: hello\n\n"))}, nil
+	})}
+	sess := startHubSession(t, h, "laptop", "la", http.NotFoundHandler())
+	defer sess.Close()
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "sess")
+	req.Header.Set(edge.HeaderOwner, "hub")
+	req.Header.Set(edge.HeaderServedBy, "peer")
+	resp, err := sess.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want 200 from the redraw", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&failedCalls); got != 1 {
+		t.Fatalf("failed hint attempts = %d; want exactly one", got)
+	}
+	if got := atomic.LoadInt32(&otherCalls); got != 1 {
+		t.Fatalf("other account attempts = %d; want exactly one", got)
+	}
+}
+
 func TestPeerStatusHandlerStaleIsSkipped(t *testing.T) {
 	var calls int32
 	h := hubWithPeerStatus(t, statusJSON(boolPtr(false), boolPtr(true), boolPtr(true)), &calls)

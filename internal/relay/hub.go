@@ -434,7 +434,7 @@ func (h *Hub) bestNodePlacementExcept(ctx context.Context, skip, session, conver
 // selectNode logs one line per candidate and one line for the chosen node,
 // then returns it. It runs only on placement, a move or a failover; a sticky
 // session never reaches it, so the candidate list is not dumped per request.
-func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string) (placement, bool) {
+func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string, exclude ...string) (placement, bool) {
 	now := time.Now()
 	best := placement{Skip: skip}
 	var self statusEntry
@@ -454,6 +454,13 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		name := id
 		if name == "" {
 			name = h.SelfID()
+		}
+		// An account that just failed to serve a request is not drawn again
+		// for the same one: its status can still say usable until its cooldown
+		// threshold is reached, so a second draw would retry the failing
+		// account instead of moving the session.
+		if excludedID(exclude, id) {
+			continue
 		}
 		if skip != "" && id == skip {
 			if e, ok := h.cachedEntry(id); ok {
@@ -544,6 +551,34 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		bestName, best.Entry.s.MonthlyPct*100, best.Entry.s.ResetAt.Format("2006-01-02"),
 		best.Pace, best.Entry.s.Headroom, fields, reason)
 	return best, true
+}
+
+// excludedID reports whether id is one of the accounts a placement must not
+// draw again.
+func excludedID(exclude []string, id string) bool {
+	for _, x := range exclude {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
+// hintUnusableReason says why a hinted serving account must not be served, or
+// "" when it is usable. It applies the same health.Usable gate as placement so
+// a stale or egress-failed hint falls through to a re-placement instead of
+// keeping a session on it.
+func hintUnusableReason(e statusEntry) string {
+	switch {
+	case e.s.Stale || e.stale:
+		return "stale"
+	case e.s.EgressFailed || e.egressFailed:
+		return "egress failed"
+	case !health.Usable(e.s, 0.02):
+		return "unusable"
+	default:
+		return ""
+	}
 }
 
 // rnd is the draw source. A hub built without NewHub (tests) is deterministic.
@@ -1206,36 +1241,66 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 
 	if hint != "" {
 		oldPace := -1.0
+		excludedHint := ""
 		if hint == h.SelfID() {
-			served, why := h.serveHere(w, r, session, conversation, body, moved, nil)
-			if served {
-				h.remember(placement, "")
-			} else {
-				log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), h.SelfID(), why)
-			}
-			return
-		}
-		if e, ok := h.entryOf(r.Context(), hint); ok && hint != source {
-			handled, sent, _ := h.servePeer(w, r, session, conversation, body, hint, moved, e.role == config.KindHub, nil)
-			if handled {
-				if sent {
-					h.remember(placement, hint)
+			// A stale or egress-failed snapshot must not keep a session on
+			// this account: fall through to the re-placement below, which
+			// draws a fresh account (or refuses with the reason).
+			if e, ok := h.entryOf(r.Context(), hint); ok {
+				if reason := hintUnusableReason(e); reason != "" {
+					log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), h.SelfID(), reason)
 				} else {
-					h.markMoved(session, conversation)
+					served, why := h.serveHere(w, r, session, conversation, body, moved, nil)
+					if served {
+						h.remember(placement, "")
+					} else {
+						log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), h.SelfID(), why)
+					}
+					return
+				}
+			} else {
+				// An unknown status is not proof of a bad account; keep the
+				// old hint behavior.
+				served, why := h.serveHere(w, r, session, conversation, body, moved, nil)
+				if served {
 					h.remember(placement, "")
+				} else {
+					log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), h.SelfID(), why)
 				}
 				return
 			}
-			// The hinted account was there a moment ago but the link just
-			// failed. Treat it as a move: invalidate the cached status and
-			// summarize before another account sees the prefix. Its old pace
-			// is captured first so the move line does not lose it.
-			oldPace = h.cachedPace(hint)
-			h.mu.Lock()
-			delete(h.cached, hint)
-			h.mu.Unlock()
+		} else if e, ok := h.entryOf(r.Context(), hint); ok && hint != source {
+			if reason := hintUnusableReason(e); reason != "" {
+				// Keep the cached entry so the re-placement skips it with the
+				// same reason instead of serving a session on an account
+				// nothing knows enough about.
+				log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hint, reason)
+			} else {
+				handled, sent, why := h.servePeer(w, r, session, conversation, body, hint, moved, e.role == config.KindHub, nil)
+				if handled {
+					if sent {
+						h.remember(placement, hint)
+					} else {
+						h.markMoved(session, conversation)
+						h.remember(placement, "")
+					}
+					return
+				}
+				// The hinted account did not serve. Treat it as a move:
+				// invalidate the cached status, summarize before another
+				// account sees the prefix, and exclude it from the redraw so
+				// one client request cannot try it twice. Its old pace is
+				// captured first so the move line does not lose it.
+				oldPace = h.cachedPace(hint)
+				h.mu.Lock()
+				delete(h.cached, hint)
+				h.mu.Unlock()
+				excludedHint = hint
+				log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), hint, why)
+			}
 		}
-		// The serving account is gone: summarize before another key sees it.
+		// The serving account is gone or unusable: summarize before another
+		// key sees the prefix.
 		if r.Context().Err() != nil {
 			// The caller left during the lookup: an unreachable status is not
 			// proof that the account is gone, so keep its affinity.
@@ -1243,7 +1308,11 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		}
 		h.markMoved(session, conversation)
 		h.forget(placement)
-		h.placeMoved(w, r, session, conversation, body, source, hint, true, oldPace)
+		var exclude []string
+		if excludedHint != "" {
+			exclude = append(exclude, excludedHint)
+		}
+		h.placeMoved(w, r, session, conversation, body, source, hint, true, oldPace, exclude...)
 		return
 	}
 
@@ -1352,8 +1421,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 
 // placeMoved places an existing session that must leave its previous account.
 // The prefix is summarized first; if that is impossible the request is refused.
-// oldKnown is false when the previous serving account is not known.
-func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source, old string, oldKnown bool, oldPace float64) {
+// oldKnown is false when the previous serving account is not known. exclude
+// names accounts that must not be drawn (an account that just failed to serve).
+func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source, old string, oldKnown bool, oldPace float64, exclude ...string) {
 	if r.Context().Err() != nil {
 		// The caller is gone; do not record a move it did not ask for.
 		return
@@ -1361,7 +1431,7 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 	// Mark first: once the session is committed to leaving its account every
 	// later turn must be summarized, even if this caller cancels mid-placement.
 	h.markMoved(session, conversation)
-	p, ok := h.selectNode(r.Context(), source, session, conversation)
+	p, ok := h.selectNode(r.Context(), source, session, conversation, exclude...)
 	if !ok {
 		refuseUnavailable(w, p)
 		return
