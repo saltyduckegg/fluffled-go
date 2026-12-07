@@ -508,3 +508,23 @@ func TestClientCertificatePairIsAccepted(t *testing.T) {
 		t.Fatalf("client certificate pair rejected: %v", err)
 	}
 }
+
+func TestNetworkFamilyDefaultsAndValidation(t *testing.T) {
+	c := baseClusterConfig(t)
+	c.applyDefaults()
+	if c.Network.Family != DefaultNetworkFamily {
+		t.Fatalf("network.family = %q, want %q", c.Network.Family, DefaultNetworkFamily)
+	}
+
+	for _, family := range []string{"auto", "ipv4", "ipv6"} {
+		c.Network.Family = family
+		if err := c.validate(); err != nil {
+			t.Fatalf("network.family %q rejected: %v", family, err)
+		}
+	}
+
+	c.Network.Family = "ipx"
+	if err := c.validate(); err == nil {
+		t.Fatal("network.family ipx was accepted")
+	}
+}

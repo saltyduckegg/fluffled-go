@@ -23,6 +23,7 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/clientidentity"
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/meter"
+	"github.com/saltyduckegg/fluffled-go/internal/netdial"
 	"github.com/saltyduckegg/fluffled-go/internal/session"
 	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
@@ -200,11 +201,13 @@ func New(cfg *config.Config, key string) (*Edge, error) {
 		salt:     salt,
 		identity: clientidentity.New(cfg.ClientIdentity, clientidentity.Deps{}),
 		client: &http.Client{
-			Transport: &http.Transport{
-				Proxy:               http.ProxyFromEnvironment,
-				MaxIdleConnsPerHost: 32,
-				IdleConnTimeout:     90 * time.Second,
-			},
+			Transport: func() *http.Transport {
+				tr := netdial.Transport(http.ProxyFromEnvironment)
+				// The edge has always spoken HTTP/1.1 upstream.
+				tr.ForceAttemptHTTP2 = false
+				tr.MaxIdleConnsPerHost = 32
+				return tr
+			}(),
 		},
 	}, nil
 }
