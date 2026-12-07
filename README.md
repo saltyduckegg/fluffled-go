@@ -52,9 +52,21 @@ really served it, so the entry node logs the full session and the hop chain, e.g
 `router: session=ses_db48... laptop -> hub-a -> node-c answered 200`, rather than
 naming the gateway that only forwarded it. The owner hub logs each placement
 candidate and the selected node with its `month`, `reset`, `pace` and `headroom`,
-so a session's target and the reason for it can be read next to that answer. An
-older hub returns its usual status for the pool query, and the node falls back to
-comparing the gateway alone.
+so a session's target and the reason for it can be read next to that answer. The
+owner hub also reports its placement result over the same response, when the
+entry node asks for it, so the entry's own log carries the same picture:
+
+```text
+router: place session=ses_db48... owner=hub-a candidates=[hub-a month=3% reset=2027-01-01 pace=0.0346 headroom=0.97 usable=true; laptop reason=source; status unavailable; node-c month=73% reset=2026-12-12 pace=0.0321 headroom=0.27 usable=true] selected=node-c month=73% reset=2026-12-12 pace=0.0321 headroom=0.27 usable=true reason=weighted pace 0.0321 weight=0.0642 share=72%; skipped source laptop
+```
+
+A move adds the serving-node pair and both paces before the candidates, e.g.
+`router: place session=ses_db48... owner=hub-a move node-c -> node-b old_pace=0.0321 new_pace=0.0297 reason=serving account moved; candidates=[...] selected=node-b ...`.
+Every forwarded request asks for the result, so a sticky turn is reported too
+when the hub actually moves it; only a sticky turn the hub keeps and an older
+hub that does not report its result add no such line. An older hub returns its
+usual status for the pool query, and the node falls back to comparing the
+gateway alone.
 
 When the owner hub is unreachable, unhealthy or draining, the node fails over to
 the other hub and raises the owner epoch. If the session was served by a still
@@ -187,8 +199,10 @@ On the wire, a relayed request is identified by the authenticated tunnel rather
 than by a synthetic header. Internal headers are `X-Fluffle-Moved` (a quota
 move), `X-Fluffle-Owner`/`Epoch`/`Home` (the session's owner and its failover
 generation), `X-Fluffle-Served-By`/`Want-Served-By` (the account that really
-served it), `X-Fluffle-Serve-Local` (the hub asks the entry node to serve this
-request itself), and `X-Fluffle-Hop`/`From` on a hub-peer egress. They are
+served it), `X-Fluffle-Placement`/`Want-Placement` (the owner hub's placement
+result, sent only when the entry node asks for it), `X-Fluffle-Serve-Local` (the
+hub asks the entry node to serve this request itself), and `X-Fluffle-Hop`/`From`
+on a hub-peer egress. They are
 stripped before anything reaches an upstream or a client, and a client cannot
 forge one to steer routing. The old `X-Trinity-*` names are still read and
 written while older nodes are connected. Remove the legacy names once every
