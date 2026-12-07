@@ -7,8 +7,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/saltyduckegg/fluffled-go/internal/egress"
 	"github.com/saltyduckegg/fluffled-go/internal/meter"
 )
+
+// DefaultMaxAge is how long a usage snapshot stays usable when no explicit
+// freshness limit is configured. It matches the configuration default.
+const DefaultMaxAge = 300 * time.Second
 
 // Spend is what this process has counted since it started, from the per-request
 // usage objects. It complements the polled snapshot with second-level detail.
@@ -25,11 +30,12 @@ type Spend struct {
 
 // Store holds the latest polled snapshot, the running spend and the last error.
 type Store struct {
-	mu      sync.RWMutex
-	snap    meter.Snapshot
-	ok      bool
-	lastErr string
-	spend   Spend
+	mu       sync.RWMutex
+	snap     meter.Snapshot
+	ok       bool
+	lastErr  string
+	lastFail time.Time
+	spend    Spend
 }
 
 func (s *Store) Set(snap meter.Snapshot) {
@@ -43,6 +49,7 @@ func (s *Store) Fail(err error) {
 	defer s.mu.Unlock()
 	if err != nil {
 		s.lastErr = err.Error()
+		s.lastFail = time.Now()
 	}
 }
 
@@ -66,27 +73,46 @@ func (s *Store) AddReport(r meter.Report) {
 	s.spend.LastAt = time.Now().Format(time.RFC3339)
 }
 
+// egressView is the local upstream health, always present so a reader can tell
+// "healthy" from "an older node that did not report it".
+type egressView struct {
+	OK                  bool   `json:"ok"`
+	ConsecutiveFailures int    `json:"consecutiveFailures"`
+	Cooling             bool   `json:"cooling"`
+	LastSuccessAt       string `json:"lastSuccessAt,omitempty"`
+	LastFailureAt       string `json:"lastFailureAt,omitempty"`
+	CooldownUntil       string `json:"cooldownUntil,omitempty"`
+}
+
 type view struct {
-	ID         string         `json:"id,omitempty"`
-	Role       string         `json:"role,omitempty"`
-	Draining   bool           `json:"draining"`
-	Key        string         `json:"key"`
-	OK         bool           `json:"ok"`
-	Error      string         `json:"error,omitempty"`
-	Headroom   float64        `json:"headroom"`
-	Binding    string         `json:"binding"`
-	AgeSecond  int64          `json:"ageSeconds"`
-	ServeLocal bool           `json:"serveLocal,omitempty"`
-	Windows    meter.Snapshot `json:"windows"`
-	Spend      Spend          `json:"spend"`
+	ID          string         `json:"id,omitempty"`
+	Role        string         `json:"role,omitempty"`
+	Draining    bool           `json:"draining"`
+	Key         string         `json:"key"`
+	OK          bool           `json:"ok"`
+	Fresh       bool           `json:"fresh"`
+	Error       string         `json:"error,omitempty"`
+	LastErrorAt string         `json:"lastErrorAt,omitempty"`
+	Headroom    float64        `json:"headroom"`
+	Binding     string         `json:"binding"`
+	AgeSecond   int64          `json:"ageSeconds"`
+	ServeLocal  bool           `json:"serveLocal"`
+	Egress      egressView     `json:"egress"`
+	Windows     meter.Snapshot `json:"windows"`
+	Spend       Spend          `json:"spend"`
 }
 
 // Options adds this process's identity to the status view. KeyID stays the
-// credential name used by session derivation; ID names the node or hub.
+// credential name used by session derivation; ID names the node or hub. MaxAge
+// is the freshness limit for the usage snapshot; zero uses DefaultMaxAge. Now
+// is injectable for tests, and Egress supplies the local upstream health.
 type Options struct {
 	ID       string
 	Role     string
 	Draining func() bool
+	MaxAge   time.Duration
+	Now      func() time.Time
+	Egress   func() egress.Snapshot
 }
 
 // Handler returns the status endpoint.
@@ -100,22 +126,68 @@ func HandlerWithOptions(opts Options, keyID string, st *Store) http.HandlerFunc 
 	if draining == nil {
 		draining = func() bool { return false }
 	}
+	maxAge := opts.MaxAge
+	if maxAge <= 0 {
+		maxAge = DefaultMaxAge
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	egressSnapshot := opts.Egress
+	if egressSnapshot == nil {
+		egressSnapshot = func() egress.Snapshot { return egress.Snapshot{OK: true} }
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		snap, ok := st.Get()
-		v := view{ID: opts.ID, Role: opts.Role, Draining: draining(), Key: keyID, OK: ok, ServeLocal: true}
+		at := now()
+		eg := egressSnapshot()
+		v := view{
+			ID:         opts.ID,
+			Role:       opts.Role,
+			Draining:   draining(),
+			Key:        keyID,
+			OK:         ok,
+			ServeLocal: eg.OK,
+			Egress:     egressFrom(eg),
+		}
 		if ok {
+			v.Fresh = at.Sub(snap.FetchedAt) <= maxAge
 			v.Headroom = snap.Headroom()
 			v.Binding = snap.Binding()
-			v.AgeSecond = int64(time.Since(snap.FetchedAt).Seconds())
+			v.AgeSecond = int64(at.Sub(snap.FetchedAt).Seconds())
 			v.Windows = snap
 		}
 
 		st.mu.RLock()
 		v.Error = st.lastErr
+		if !st.lastFail.IsZero() {
+			v.LastErrorAt = st.lastFail.Format(time.RFC3339)
+		}
 		v.Spend = st.spend
 		st.mu.RUnlock()
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)
 	}
+}
+
+// egressFrom converts the tracker's snapshot to the wire shape. Empty
+// timestamps are omitted, so a fresh process does not report a bogus year 1.
+func egressFrom(s egress.Snapshot) egressView {
+	v := egressView{
+		OK:                  s.OK,
+		ConsecutiveFailures: s.ConsecutiveFailures,
+		Cooling:             s.Cooling,
+	}
+	if !s.LastSuccessAt.IsZero() {
+		v.LastSuccessAt = s.LastSuccessAt.Format(time.RFC3339)
+	}
+	if !s.LastFailureAt.IsZero() {
+		v.LastFailureAt = s.LastFailureAt.Format(time.RFC3339)
+	}
+	if s.Cooling && !s.CooldownUntil.IsZero() {
+		v.CooldownUntil = s.CooldownUntil.Format(time.RFC3339)
+	}
+	return v
 }
