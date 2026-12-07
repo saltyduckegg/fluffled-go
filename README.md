@@ -18,20 +18,20 @@ node-c ──TLS──▶ hub A
 hub A ◀──── hub link (TLS pin + per-pair token) ────▶ hub B
 ```
 
-Two hubs may peer. Every node connects to both when it can. A new session is
-placed by a weighted draw over the accounts it can reach: the entry node itself
-and the hubs, weighted by deadline pressure, with the account that has the
-highest pace getting double weight. A session that draws its own node is served
-locally; otherwise the **owner** hub repeats the draw over its pool (itself,
-every node connected to it, and the peer hub's own key), skipping the source.
-The peer hub is just another account. A hub link is terminal: the receiving hub
-serves with its own key and never routes again.
+Two hubs may peer. Every node connects to both when it can. A new session draws
+a reachable, non-draining hub as its **owner**, weighted by deadline pressure
+(the highest-pace hub gets double weight). The owner draws the serving account
+from its pool (itself, every node connected to it, and the peer hub's own key),
+weighted by pace with the highest-pace account doubled; the entry node is in
+that pool. When the draw picks the entry node, the hub tells it to serve locally
+with its own key instead of relaying the request back. If no hub is reachable,
+the node serves locally.
 
 ## How it behaves
 
 | Moment | What happens |
 |---|---|
-| New session | weighted draw by deadline pressure (highest pace ×2) over the entry node and hubs; the owner hub repeats the draw over its pool |
+| New session | draws a non-draining hub as owner by pace (highest pace ×2); the owner draws its pool by pace (highest pace ×2), including the entry node, and the entry node serves locally when drawn |
 | Same session later | sticks to its owner hub; only a cold point or a plan-spent `429` moves it |
 | Context collapses (>50%) | that conversation compacted, so the session may move |
 | A plan is spent (`429`) | the session may move to another account, or once to the other hub |

@@ -76,11 +76,12 @@ const (
 )
 
 type statusEntry struct {
-	s        health.Status
-	key      string
-	role     string
-	draining bool
-	at       time.Time
+	s          health.Status
+	key        string
+	role       string
+	draining   bool
+	serveLocal bool
+	at         time.Time
 }
 
 type epochRecord struct {
@@ -210,6 +211,8 @@ func (h *Hub) statusOf(ctx context.Context, id string) (health.Status, bool) {
 }
 
 func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	h.mu.Lock()
 	l := h.links[id]
 	h.mu.Unlock()
@@ -231,13 +234,14 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 	defer resp.Body.Close()
 
 	var v struct {
-		ID       string  `json:"id"`
-		Role     string  `json:"role"`
-		Key      string  `json:"key"`
-		OK       bool    `json:"ok"`
-		Draining bool    `json:"draining"`
-		Headroom float64 `json:"headroom"`
-		Windows  struct {
+		ID         string  `json:"id"`
+		Role       string  `json:"role"`
+		Key        string  `json:"key"`
+		OK         bool    `json:"ok"`
+		Draining   bool    `json:"draining"`
+		Headroom   float64 `json:"headroom"`
+		ServeLocal bool    `json:"serveLocal"`
+		Windows    struct {
 			Monthly struct {
 				Percent  int       `json:"percent"`
 				ResetsAt time.Time `json:"resetsAt"`
@@ -263,10 +267,11 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 			ResetAt:    v.Windows.Monthly.ResetsAt,
 			Headroom:   v.Headroom,
 		},
-		key:      v.Key,
-		role:     role,
-		draining: v.Draining,
-		at:       time.Now(),
+		key:        v.Key,
+		role:       role,
+		draining:   v.Draining,
+		serveLocal: v.ServeLocal,
+		at:         time.Now(),
 	}, true
 }
 
@@ -1094,10 +1099,36 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		return
 	}
 
-	p, ok := h.bestNodePlacementExcept(r.Context(), source, session, conversation)
+	// A new session may be placed on the entry node itself: the hub's pool
+	// includes its source. The node then serves it locally instead of the hub
+	// relaying it back. A moved request keeps skipping the source, because
+	// serving it there would hand a second account the raw prefix.
+	skip := source
+	if !moved {
+		skip = ""
+	}
+	p, ok := h.bestNodePlacementExcept(r.Context(), skip, session, conversation)
 	if !ok {
 		poolFull(w)
 		return
+	}
+	if !moved && source != "" && p.Node == source {
+		if p.Entry.serveLocal {
+			h.remember(placement, p.Node)
+			log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=source node; serving locally",
+				source, p.Entry.s.MonthlyPct*100, p.Entry.s.ResetAt.Format("2006-01-02"), p.Pace, p.Entry.s.Headroom,
+				sessionFields(session, conversation))
+			w.Header().Set(edge.HeaderServeLocal, "1")
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		// An older source does not understand the serve-local signal; keep it
+		// out of the draw, as before, so a rolling upgrade stays compatible.
+		p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation)
+		if !ok {
+			poolFull(w)
+			return
+		}
 	}
 	fromName, fromPace := h.oldSide("", false, -1, p)
 	h.serveTarget(w, r, session, conversation, body, p.Node, moved, true, p.Self, p.SelfOK, fromName, fromPace)

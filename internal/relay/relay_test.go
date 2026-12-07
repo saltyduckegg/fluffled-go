@@ -421,8 +421,9 @@ func TestSubagentDoesNotResetTheParentContext(t *testing.T) {
 
 func statusResponse(percent int, headroom float64) *http.Response {
 	body, _ := json.Marshal(map[string]any{
-		"ok":       true,
-		"headroom": headroom,
+		"ok":         true,
+		"headroom":   headroom,
+		"serveLocal": true,
 		"windows": map[string]any{
 			"monthly": map[string]any{
 				"percent":  percent,

@@ -360,11 +360,15 @@ func (r *NodeRouter) availableIDs(except string) []string {
 	return out
 }
 
-// pickOwner picks the account that owns a new session: this node or a healthy
-// hub, weighted by deadline pressure. The local account is a real candidate, so
-// a new session can stay here and serve locally instead of a hub round trip.
+// pickOwner picks the hub that owns a new session: a weighted draw over the
+// reachable hubs by deadline pressure. The local account is not in this draw;
+// it participates in the owner hub's pool and serves locally when that draw
+// picks it.
 func (r *NodeRouter) pickOwner(ctx context.Context) (string, bool) {
-	ids := append([]string{r.Local}, r.availableIDs("")...)
+	ids := r.availableIDs("")
+	if len(ids) == 0 {
+		return "", false
+	}
 	now := time.Now()
 	// A status probe must not delay a new session for the whole placement
 	// budget; a link that does not answer in time is simply weighted low.
@@ -373,20 +377,10 @@ func (r *NodeRouter) pickOwner(ctx context.Context) (string, bool) {
 	var cands []placementCandidate
 	for _, id := range ids {
 		s, ok := r.statusOf(probeCtx, id)
-		if id == r.Local && ok && !health.Usable(s, 0.02) {
-			continue
-		}
 		cands = append(cands, placementCandidate{ID: id, Status: s, Known: ok})
 	}
-	if len(cands) == 0 {
-		return "", false
-	}
 	assignPlacementWeights(cands, r.TargetPct, now)
-	c := cands[pickPlacement(cands, r.rnd())]
-	if c.ID == r.Local {
-		return "", true
-	}
-	return c.ID, true
+	return cands[pickPlacement(cands, r.rnd())].ID, true
 }
 
 // rnd is the draw source. A router built without NewNodeRouter (tests) is
@@ -947,6 +941,33 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			resp.Header.Del(edge.HeaderNotServed)
 			resp.Header.Del(edge.HeaderPoolFull)
 			resp.Header.Del(edge.HeaderCompactionUnavailable)
+		}
+		if resp != nil && resp.Header.Get(edge.HeaderServeLocal) == "1" {
+			// The hub's weighted draw picked this entry node: serve the
+			// request here with this node's key, without a hub round trip.
+			resp.Header.Del(edge.HeaderServeLocal)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			r.update(key, func(rec *sessionRecord) {
+				rec.OwnerHub = ""
+				rec.HomeHub = ""
+				rec.ServingKey = r.Local
+				if rec.Served == nil {
+					rec.Served = map[string]string{}
+				}
+				if _, ok := rec.Served[conversation]; !ok {
+					rec.ServedOrder = append(rec.ServedOrder, conversation)
+					if len(rec.ServedOrder) > servedCap {
+						oldest := rec.ServedOrder[0]
+						rec.ServedOrder = rec.ServedOrder[1:]
+						delete(rec.Served, oldest)
+					}
+				}
+				rec.Served[conversation] = r.Local
+				rec.LastSeen = time.Now()
+			})
+			log.Printf("router: %s hub placed this node; serving locally", sessionFields(key, conversation))
+			return false
 		}
 		if notServed {
 			// The hub refused before routing; nothing was served. Do not let

@@ -2,11 +2,15 @@ package relay
 
 import (
 	"context"
+	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/saltyduckegg/fluffled-go/internal/edge"
 	"github.com/saltyduckegg/fluffled-go/internal/health"
 )
 
@@ -62,25 +66,71 @@ func TestPickPlacementFollowsWeights(t *testing.T) {
 	}
 }
 
-func TestPickOwnerKeepsLocalInTheDraw(t *testing.T) {
+func TestPickOwnerDrawsOnlyHubs(t *testing.T) {
 	local := health.Status{MonthlyPct: 0.01, ResetAt: time.Now().Add(time.Hour), Headroom: 0.90}
 	link := &HubLink{ID: "hub", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return statusResponse(85, 0.50), nil
 	})}
 	r := NewNodeRouter("node", []*HubLink{link}, 0.90, health.DefaultPolicy(),
 		func(context.Context) (health.Status, bool) { return local, true })
-
 	r.Rnd = func() float64 { return 0 }
-	if owner, ok := r.pickOwner(context.Background()); !ok || owner != "" {
-		t.Fatalf("owner = %q, %v; want the local account", owner, ok)
-	}
-
-	// The hub still wins when the dice land on it.
-	r = NewNodeRouter("node", []*HubLink{link}, 0.90, health.DefaultPolicy(),
-		func(context.Context) (health.Status, bool) { return local, true })
-	r.Rnd = func() float64 { return 0.999999 }
 	if owner, ok := r.pickOwner(context.Background()); !ok || owner != "hub" {
 		t.Fatalf("owner = %q, %v; want the hub", owner, ok)
+	}
+
+	// With no hub the caller keeps the session on this node.
+	r = NewNodeRouter("node", nil, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return local, true })
+	if _, ok := r.pickOwner(context.Background()); ok {
+		t.Fatal("pickOwner chose an owner with no hubs")
+	}
+}
+
+func TestForwardServesLocallyWhenHubPicksSource(t *testing.T) {
+	local := health.Status{MonthlyPct: 0.01, ResetAt: time.Now().Add(time.Hour), Headroom: 0.90}
+	link := &HubLink{ID: "hub", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusConflict,
+			Header:     http.Header{edge.HeaderServeLocal: []string{"1"}},
+			Body:       io.NopCloser(strings.NewReader("local")),
+		}, nil
+	})}
+	r := NewNodeRouter("node", []*HubLink{link}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return local, true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Rnd = func() float64 { return 0 }
+
+	owner, _, _ := r.Target("s", "s", 10, false)
+	if owner != "hub" {
+		t.Fatalf("owner = %q; want hub", owner)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", "s")
+	if r.Forward(httptest.NewRecorder(), req, []byte(`{}`), owner) {
+		t.Fatal("Forward handled a serve-local response; want the edge to serve locally")
+	}
+	rec, ok := r.snapshot("s")
+	if !ok || rec.OwnerHub != "" || rec.ServingKey != "node" {
+		t.Fatalf("record = %+v ok=%v; want local serving", rec, ok)
+	}
+}
+
+func TestHubDrawIncludesSourceWhenNotSkipped(t *testing.T) {
+	now := time.Now()
+	h := &Hub{
+		ID:        "hub",
+		targetPct: 0.90,
+		Rnd:       func() float64 { return 0 },
+		status:    hubStatus(0.99, 0.05),
+		priority:  []string{"laptop", "node-c"},
+		cached: map[string]statusEntry{
+			"laptop": {s: health.Status{MonthlyPct: 0.01, ResetAt: now.Add(30 * 24 * time.Hour), Headroom: 0.99}, serveLocal: true, at: now},
+			"node-c": {s: health.Status{MonthlyPct: 0.90, ResetAt: now.Add(30 * 24 * time.Hour), Headroom: 0.10}, at: now},
+		},
+	}
+	got, ok := h.bestNodeExcept(context.Background(), "", "s", "c")
+	if !ok || got != "laptop" {
+		t.Fatalf("placement = %q, %v; want the source laptop when it is not skipped", got, ok)
 	}
 }
 

@@ -33,12 +33,13 @@ func identityStatusHandler(id, role, key string, pct, headroom float64, draining
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":       id,
-			"role":     role,
-			"key":      key,
-			"ok":       true,
-			"draining": draining != nil && draining(),
-			"headroom": headroom,
+			"id":         id,
+			"role":       role,
+			"key":        key,
+			"ok":         true,
+			"draining":   draining != nil && draining(),
+			"headroom":   headroom,
+			"serveLocal": true,
 			"windows": map[string]any{
 				"monthly": map[string]any{
 					"percent":  int(pct * 100),
@@ -280,7 +281,7 @@ func TestNewSessionOwnerIsWeighted(t *testing.T) {
 		func(context.Context) (health.Status, bool) { return statusAt(0.5, 0.5), true })
 	r.SessionHeader = "X-Opencode-Session"
 	r.Cache.Put("hub-a", statusAt(0.05, 0.90))
-	r.Cache.Put("hub-b", statusAt(0.95, 0.05))
+	r.Cache.Put("hub-b", statusAt(0.50, 0.05))
 	i := 0
 	r.Rnd = func() float64 {
 		i++
@@ -291,14 +292,14 @@ func TestNewSessionOwnerIsWeighted(t *testing.T) {
 		owner, _, _ := r.Target(fmt.Sprintf("s%d", n), fmt.Sprintf("s%d", n), 100, false)
 		counts[owner]++
 	}
-	if counts["hub-a"] < 750 || counts["hub-a"] > 860 {
+	if counts["hub-a"] < 750 || counts["hub-a"] > 850 {
 		t.Fatalf("owner distribution = %v; hub-a should get the pace-weighted majority", counts)
 	}
-	if counts[""] < 140 || counts[""] > 260 {
-		t.Fatalf("owner distribution = %v; the local account should keep a real share", counts)
+	if counts["hub-b"] < 150 || counts["hub-b"] > 250 {
+		t.Fatalf("owner distribution = %v; hub-b should keep its pace share", counts)
 	}
-	if counts["hub-b"] > 20 {
-		t.Fatalf("owner distribution = %v; hub-b is far behind and should stay small", counts)
+	if counts[""] != 0 {
+		t.Fatalf("owner distribution = %v; the local account is not in the hub draw", counts)
 	}
 }
 
@@ -725,6 +726,9 @@ func TestDrainMovesNewSessions(t *testing.T) {
 // AC13: a legacy hello without role/key/cluster is still accepted as a node.
 func TestLegacyHelloIsAccepted(t *testing.T) {
 	h := newHubRig(t, "hub-a", 0.2, 0.8, []config.Peer{{ID: "laptop", Token: "la"}}, nil)
+	h.hub.mu.Lock()
+	h.hub.cached["laptop"] = statusEntry{s: statusAt(0.95, 0.05), at: time.Now()}
+	h.hub.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	sess, _, err := Join(ctx, h.addr, h.fp, h.id, HelloInfo{ID: "laptop", Token: "la"})

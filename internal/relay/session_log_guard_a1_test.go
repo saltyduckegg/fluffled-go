@@ -25,7 +25,7 @@ func TestSessionStateLinesCarryTheFullSession(t *testing.T) {
 		if owner, _, _ := r.Target(full, full, 10, false); owner != "" {
 			t.Fatalf("owner = %q; want local", owner)
 		}
-		if want := "router: session=" + full + " starts locally (weighted pace)"; !strings.Contains(buf.String(), want) {
+		if want := "router: session=" + full + " starts locally (no hub reachable)"; !strings.Contains(buf.String(), want) {
 			t.Fatalf("log = %q; want %q", buf.String(), want)
 		}
 	})
