@@ -1472,6 +1472,59 @@ func TestMaybeServeLocalRequiresSameAccount(t *testing.T) {
 	}
 }
 
+// When the serve-local gate forces a redraw and only the source (with room)
+// remains, the refusal is not headroom exhaustion: it is a not-served 503 so
+// the entry retries the other hub instead of passing a terminal Pool-Full 429.
+func TestMaybeServeLocalRefusalIsNotPoolFull(t *testing.T) {
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	var compactCalls int32
+	nodeHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/status" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, statusJSON(boolPtr(true), boolPtr(true), boolPtr(true)))
+			return
+		}
+		_, _ = io.WriteString(w, "node")
+	})
+	h := NewHub(newEdge(t, "hub", up.srv.URL), []config.Peer{
+		{ID: "laptop", Token: "la"},
+		{ID: "oldpeer", Token: "op"},
+	}, 0.15, hubStatus(0.99, 0.01), 0.90, countingCompactor(t, &compactCalls))
+	h.ID = "hub"
+	h.KeyID = "hub"
+	h.recordMaybeServed("sess", "c1", "oldpeer")
+	sess := startHubSession(t, h, "laptop", "la", nodeHandler)
+	defer sess.Close()
+
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "sess")
+	req.Header.Set("X-Opencode-Session-Id", "c1")
+	req.Header.Set(edge.HeaderOwner, "hub")
+	resp, err := sess.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := readTestBody(t, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 not a Pool-Full 429 (body %q)", resp.StatusCode, got)
+	}
+	if resp.Header.Get(edge.HeaderNotServed) != "1" {
+		t.Fatalf("markers = %v; want Not-Served", resp.Header)
+	}
+	if resp.Header.Get(edge.HeaderEgressFailed) != "" || resp.Header.Get(edge.HeaderPoolFull) != "" {
+		t.Fatalf("markers = %v; a maybe gate refusal must not claim egress failure or pool full", resp.Header)
+	}
+	if strings.TrimSpace(got) == "" {
+		t.Fatal("the refusal body is empty")
+	}
+	if got := atomic.LoadInt32(&compactCalls); got != 0 {
+		t.Fatalf("compaction calls = %d; want none for a serve-local refusal", got)
+	}
+}
+
 // The per-conversation maybe record is bounded like the affinity and moved maps.
 func TestMaybeServedIsBounded(t *testing.T) {
 	h := &Hub{}

@@ -1492,6 +1492,15 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// conversation and another account already may.
 		p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation)
 		if !ok {
+			// The source is usable but may not have this conversation, and no
+			// other account can serve it. A headroom 429 would be false here
+			// (the source has headroom) and the entry passes a Pool-Full 429
+			// through instead of retrying another hub, so refuse as not-served.
+			if maybe != "" && source != maybe {
+				w.Header().Set(edge.HeaderNotServed, "1")
+				http.Error(w, "the conversation may be served by another account", http.StatusServiceUnavailable)
+				return
+			}
 			refuseUnavailable(w, p)
 			return
 		}
