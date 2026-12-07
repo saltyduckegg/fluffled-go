@@ -759,6 +759,146 @@ func TestConcurrentFirstRequestsLogPlacementOnce(t *testing.T) {
 	}
 }
 
+// Two summaries whose only difference is float precision below the printed
+// digits produce one line; a genuinely different placement still logs.
+func TestPlacementDedupesPrecisionOnlyDifference(t *testing.T) {
+	buf := captureLog(t)
+	r := NewNodeRouter("laptop", nil, 0.90, health.DefaultPolicy(), nil)
+	r.SessionHeader = "X-Opencode-Session"
+	const key = "ses_precision_0011223344"
+	r.store(key, &sessionRecord{OwnerHub: "hub", HomeHub: "hub", Boot: r.boot, Epoch: 1})
+
+	first := placementSummary{
+		Owner: "hub", Kind: placementKindFirst, Reason: "weighted pace 0.0346 weight=0.0692 share=100%",
+		Candidates: []placementNode{
+			placementTestNode("node-c", 73, "2026-12-12", 0.034611111, 0.27, true, ""),
+		},
+		Selected: placementTestNode("node-c", 73, "2026-12-12", 0.034611111, 0.27, true, ""),
+	}
+	second := placementSummary{
+		Owner: "hub", Kind: placementKindFirst, Reason: "weighted pace 0.0346 weight=0.0692 share=100%",
+		Candidates: []placementNode{
+			placementTestNode("node-c", 73, "2026-12-12", 0.034611112, 0.27, true, ""),
+		},
+		Selected: placementTestNode("node-c", 73, "2026-12-12", 0.034611112, 0.27, true, ""),
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			raw := first.encode()
+			if i%2 == 1 {
+				raw = second.encode()
+			}
+			r.logPlacement(key, key, key, raw, "")
+		}(i)
+	}
+	wg.Wait()
+	if n := strings.Count(buf.String(), "router: place session="+key); n != 1 {
+		t.Fatalf("placement lines = %d; want 1 for a precision-only difference: %q", n, buf.String())
+	}
+
+	different := placementSummary{
+		Owner: "hub", Kind: placementKindFirst, Reason: "weighted pace 0.0500 weight=0.1000 share=100%",
+		Candidates: []placementNode{
+			placementTestNode("node-b", 42, "2026-12-20", 0.0500, 0.95, true, ""),
+		},
+		Selected: placementTestNode("node-b", 42, "2026-12-20", 0.0500, 0.95, true, ""),
+	}
+	if !r.logPlacement(key, key, key, different.encode(), "") {
+		t.Fatal("a genuinely different placement was suppressed")
+	}
+	if n := strings.Count(buf.String(), "router: place session="+key); n != 2 {
+		t.Fatalf("placement lines = %d; want 2 after a real re-placement: %q", n, buf.String())
+	}
+}
+
+// A failover can reach a hub that has no affinity for the session and reports a
+// first placement; the entry still renders the serving-node move pair.
+func TestEntryLogsFailoverFirstSummaryAsMove(t *testing.T) {
+	buf := captureLog(t)
+	summary := placementSummary{
+		Owner: "hub-b", Kind: placementKindFirst, Reason: "weighted pace 0.0297 weight=0.0594 share=100%",
+		Candidates: []placementNode{
+			placementTestNode("hub-b", 10, "2027-01-01", 0.0500, 0.90, true, ""),
+			placementTestNode("node-b", 73, "2026-12-12", 0.0297, 0.27, true, ""),
+		},
+		Selected: placementTestNode("node-b", 73, "2026-12-12", 0.0297, 0.27, true, ""),
+	}
+	link := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return placementResponse(http.StatusOK, "node-b", summary), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(), nil)
+	r.SessionHeader = "X-Opencode-Session"
+	r.Cache.Put("node-c", statusAt(0.73, 0.27))
+
+	const key = "ses_failover_first_0011223344"
+	r.store(key, &sessionRecord{
+		OwnerHub: "hub-b", HomeHub: "hub-a", ServingKey: "node-c",
+		Served: map[string]string{key: "node-c"}, Sent: map[string]bool{key: true},
+		PlacementWanted: true, MoveReason: "owner hub unreachable",
+		Boot: r.boot, Epoch: 2,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", key)
+	if !r.Forward(httptest.NewRecorder(), req, []byte(`{}`), "hub-b") {
+		t.Fatal("Forward did not handle the request")
+	}
+
+	logs := buf.String()
+	for _, want := range []string{
+		"router: place session=" + key + " owner=hub-b move node-c -> node-b",
+		"old_pace=",
+		"new_pace=0.0297",
+		"reason=owner hub unreachable; candidates=[",
+		"selected=node-b month=73%",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("log = %q; missing %q", logs, want)
+		}
+	}
+	if n := strings.Count(logs, "router: place session="+key); n != 1 {
+		t.Fatalf("placement lines = %d; want 1: %q", n, logs)
+	}
+}
+
+// A failover whose first summary selects the same serving node is not a new
+// placement and adds no line.
+func TestEntryKeepsFailoverWithSameServingNodeLogFree(t *testing.T) {
+	buf := captureLog(t)
+	summary := placementSummary{
+		Owner: "hub-b", Kind: placementKindFirst, Reason: "weighted pace 0.0321 weight=0.0642 share=100%",
+		Selected: placementTestNode("node-c", 73, "2026-12-12", 0.0321, 0.27, true, ""),
+	}
+	link := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return placementResponse(http.StatusOK, "node-c", summary), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(), nil)
+	r.SessionHeader = "X-Opencode-Session"
+
+	const key = "ses_failover_same_0011223344"
+	r.store(key, &sessionRecord{
+		OwnerHub: "hub-b", HomeHub: "hub-a", ServingKey: "node-c",
+		Served: map[string]string{key: "node-c"}, Sent: map[string]bool{key: true},
+		PlacementWanted: true, MoveReason: "owner hub unreachable",
+		Boot: r.boot, Epoch: 2,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session", key)
+	if !r.Forward(httptest.NewRecorder(), req, []byte(`{}`), "hub-b") {
+		t.Fatal("Forward did not handle the request")
+	}
+
+	logs := buf.String()
+	if strings.Contains(logs, "router: place") {
+		t.Fatalf("log = %q; a failover that kept the serving node produced a placement line", logs)
+	}
+	if !strings.Contains(logs, "router: session="+key+" laptop -> hub-b -> node-c answered 200") {
+		t.Fatalf("log = %q; want the hop line", logs)
+	}
+}
+
 // The line carries the full affinity and the true conversation for a subagent,
 // and never the request body.
 func TestPlacementLogFullAffinityAndConversation(t *testing.T) {

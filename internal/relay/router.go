@@ -66,6 +66,10 @@ type sessionRecord struct {
 	// LastPlacement is the fingerprint of the last placement line printed for
 	// this session. Identical concurrent placements are logged once.
 	LastPlacement string
+	// LastPlacementOld is the old side used by the last logged placement. A
+	// repeated raw summary is suppressed even when the entry's serving record
+	// changed, but a new pending move with a different old side still logs.
+	LastPlacementOld string
 }
 
 // markConversation records conv in a bounded per-session set.
@@ -588,43 +592,81 @@ func wantsPlacement(rec sessionRecord, conversation string) bool {
 	return rec.moved(conversation) || rec.MovedAll || rec.PlacementWanted
 }
 
-// claimPlacement records that this placement summary is logged and returns
-// whether this caller should print it, plus the entry's own reason for the
-// pending move. The claim and the fingerprint check happen under the router
-// lock, so identical concurrent placements produce one line.
-func (r *NodeRouter) claimPlacement(key, fingerprint string) (bool, string) {
+// claimPlacementLine renders a placement line with the session's pending move
+// reason and claims it under the router lock. The fingerprint is the summary as
+// it prints, with the entry-side old side blanked, so a repeated raw summary
+// dedupes even when the entry's serving record has advanced, and two summaries
+// whose only difference is float precision below what the line prints dedupe
+// too. A render that returns "" is not a placement line and is not claimed. The
+// claim and the check happen under the lock, so identical concurrent placements
+// produce one line.
+func (r *NodeRouter) claimPlacementLine(key string, render func(moveReason string) (line, fingerprint, old string)) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rec := r.sessions[key]
-	if rec == nil || fingerprint == "" || rec.LastPlacement == fingerprint {
-		return false, ""
+	if rec == nil {
+		return "", false
+	}
+	reason := rec.MoveReason
+	line, fingerprint, old := render(reason)
+	if line == "" || fingerprint == "" {
+		return "", false
+	}
+	if fingerprint == rec.LastPlacement {
+		// The same hub placement repeated. A new pending move for a different
+		// old side is a real second move, not a repeat.
+		if reason == "" || old == "" || old == rec.LastPlacementOld {
+			return "", false
+		}
 	}
 	rec.LastPlacement = fingerprint
-	reason := rec.MoveReason
+	rec.LastPlacementOld = old
 	rec.MoveReason = ""
-	return true, reason
+	return line, true
 }
 
-// settlePlacement clears the one-shot placement markers after a response the
-// client will see.
-func (r *NodeRouter) settlePlacement(key string) {
-	r.update(key, func(rec *sessionRecord) {
-		rec.PlacementWanted = false
-		rec.MoveReason = ""
-	})
-}
-
-// logPlacement prints one router: place line from the hub's summary. The old
-// side of a move falls back to the entry's last serving key when the hub did
-// not know it, and its pace comes from the entry's cache; nothing is fetched.
-func (r *NodeRouter) logPlacement(key, session, conversation, raw, prevServing string) bool {
-	summary, ok := decodePlacement(raw)
-	if !ok {
-		return false
+// placementLine resolves the old side of a move and renders the line. A summary
+// of kind first is still a move when the entry node itself has a pending move
+// reason (an owner failover) and the selected serving node differs from the last
+// one the entry saw: the hub had no affinity for the session and reported a
+// first placement, but the operator needs the old -> new pair. A pending move
+// that selects the same serving node is not a new placement and returns "".
+func (r *NodeRouter) placementLine(summary placementSummary, prevServing, moveReason string) (line, fingerprint, old string) {
+	// The fingerprint is the summary as the hub sent it, with the entry-derived
+	// old side removed. A hub-known old side stays part of it, so a different
+	// hub placement is still a different line.
+	canonical := summary
+	if canonical.Old == "unknown" {
+		canonical.Old = ""
 	}
-	logNow, moveReason := r.claimPlacement(key, raw)
-	if !logNow {
-		return false
+	fingerprint = canonical.line()
+
+	if !isMoveKind(summary.Kind) && moveReason != "" {
+		newName := summary.New
+		if newName == "" {
+			newName = summary.Selected.ID
+		}
+		oldName := prevServing
+		if oldName == "" {
+			oldName = "unknown"
+		}
+		if newName == "" || newName == oldName {
+			return "", fingerprint, oldName
+		}
+		summary.Kind = placementKindMove
+		summary.Old = oldName
+		summary.New = newName
+		if summary.NewPace == nil && summary.Selected.Pace != nil {
+			p := *summary.Selected.Pace
+			summary.NewPace = &p
+		}
+		if oldName != "unknown" && summary.OldPace == nil {
+			if p := r.cachedPace(oldName); p >= 0 {
+				summary.OldPace = &p
+			}
+		}
+		summary.MoveReason = moveReason
+		return summary.line(), fingerprint, oldName
 	}
 	if isMoveKind(summary.Kind) {
 		if summary.Old == "" || summary.Old == "unknown" {
@@ -649,8 +691,35 @@ func (r *NodeRouter) logPlacement(key, session, conversation, raw, prevServing s
 		if moveReason != "" {
 			summary.MoveReason = moveReason
 		}
+		return summary.line(), fingerprint, summary.Old
 	}
-	log.Printf("router: place %s %s", sessionFields(session, conversation), summary.line())
+	return summary.line(), fingerprint, ""
+}
+
+// settlePlacement clears the one-shot placement markers after a response the
+// client will see.
+func (r *NodeRouter) settlePlacement(key string) {
+	r.update(key, func(rec *sessionRecord) {
+		rec.PlacementWanted = false
+		rec.MoveReason = ""
+	})
+}
+
+// logPlacement prints one router: place line from the hub's summary. The old
+// side of a move falls back to the entry's last serving key when the hub did
+// not know it, and its pace comes from the entry's cache; nothing is fetched.
+func (r *NodeRouter) logPlacement(key, session, conversation, raw, prevServing string) bool {
+	summary, ok := decodePlacement(raw)
+	if !ok {
+		return false
+	}
+	line, claimed := r.claimPlacementLine(key, func(moveReason string) (string, string, string) {
+		return r.placementLine(summary, prevServing, moveReason)
+	})
+	if !claimed {
+		return false
+	}
+	log.Printf("router: place %s %s", sessionFields(session, conversation), line)
 	return true
 }
 
