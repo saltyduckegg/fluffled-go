@@ -32,11 +32,11 @@ the node serves locally.
 | Moment | What happens |
 |---|---|
 | New session | draws a non-draining hub as owner by pace (highest pace ×2); the owner draws its pool by pace (highest pace ×2), including the entry node, and the entry node serves locally when drawn |
-| Same session later | sticks to its owner hub; only a cold point or a plan-spent `429` moves it |
-| Context collapses (>50%) | that conversation compacted, so the session may move |
+| Same session later | sticks to its owner hub; only a plan-spent `429` moves it, and a hub-owned session also fails over when its owner hub is unreachable |
+| Context collapses (>50%) | that conversation compacted; the session stays on its account |
 | A plan is spent (`429`) | the session may move to another account, or once to the other hub |
 | Burst rate limit (`rate_limit_error`) | passed through unchanged; waiting clears it |
-| Owner hub down/draining | the node promotes the other hub, advances the epoch, and keeps the `Home`/`Served-By` hint; the old hub never reclaims |
+| Owner hub down/unhealthy | the node promotes the other hub, advances the epoch, and keeps the `Home`/`Served-By` hint; the old hub never reclaims |
 | A session moves | the receiving account gets a summary when one can be made; if the summarizer is low or fails, the request is refused with `503` and the original prefix is never forwarded |
 
 Deadline pressure is `pace = (target − monthly used) / days until reset`. A node

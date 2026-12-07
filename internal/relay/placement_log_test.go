@@ -445,24 +445,14 @@ func TestHubFallbackCarriesPlacementSummary(t *testing.T) {
 	}
 }
 
-// A compaction move from the entry keeps its compacted line and adds exactly
-// one placement line; the next turn repeats neither.
-func TestEntryLogsCompactionMoveOnce(t *testing.T) {
+// A client compaction no longer moves a local session, so it prints no
+// placement line: the account stays and a following turn neither moves nor
+// logs a placement.
+func TestEntryCompactionPrintsNoPlacement(t *testing.T) {
 	buf := captureLog(t)
 	now := time.Now()
 	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return placementResponse(http.StatusOK, "node-c", placementSummary{
-			Owner: "hub-a", Kind: placementKindMove, Reason: "weighted pace 0.1000 weight=0.2000 share=100%",
-			Candidates: []placementNode{
-				placementTestNode("hub-a", 10, "2027-01-01", 0.1000, 0.90, true, ""),
-				placementTestNode("node-c", 42, "2026-12-20", 0.1000, 0.95, true, ""),
-			},
-			Selected:   placementTestNode("node-c", 42, "2026-12-20", 0.1000, 0.95, true, ""),
-			Old:        "unknown",
-			New:        "node-c",
-			NewPace:    floatPtr(0.1000),
-			MoveReason: "serving account moved",
-		}), nil
+		return statusResponse(10, 0.90), nil
 	})}
 	r := NewNodeRouter("laptop", []*HubLink{link}, 0.90, health.DefaultPolicy(),
 		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
@@ -476,45 +466,20 @@ func TestEntryLogsCompactionMoveOnce(t *testing.T) {
 		OwnerHub: "", ServingKey: "laptop", Served: map[string]string{key: "laptop"},
 		ServedOrder: []string{key}, Boot: r.boot, Epoch: 1, LastSeen: now,
 	})
-	r.mu.Lock()
-	r.lastTokens[key] = 1000
-	r.mu.Unlock()
 
-	if owner, moved, blocked := r.Target(key, key, 100, false); owner != "hub-a" || !moved || blocked {
-		t.Fatalf("Target = %q moved=%v blocked=%v; want hub-a, moved", owner, moved, blocked)
-	}
-	newReq := func() *http.Request {
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-		req.Header.Set("X-Opencode-Session", key)
-		return req
-	}
-	if !r.Forward(httptest.NewRecorder(), newReq(), []byte(`{}`), "hub-a") {
-		t.Fatal("Forward did not handle the request")
-	}
-	if !r.Forward(httptest.NewRecorder(), newReq(), []byte(`{}`), "hub-a") {
-		t.Fatal("Forward did not handle the sticky request")
+	for _, tokens := range []int{100, 100, 50} {
+		owner, moved, blocked := r.Target(key, key, tokens, false)
+		if owner != "" || moved || blocked {
+			t.Fatalf("Target(tokens=%d) = %q moved=%v blocked=%v; want the local account", tokens, owner, moved, blocked)
+		}
 	}
 
 	logs := buf.String()
-	if !strings.Contains(logs, "router: session="+key+" compacted, moves to hub \"hub-a\"") {
-		t.Fatalf("log = %q; missing the compaction line", logs)
+	if strings.Contains(logs, "compacted, moves to hub") {
+		t.Fatalf("log = %q; a compaction must not move the session", logs)
 	}
-	for _, want := range []string{
-		"router: place session=" + key + " owner=hub-a move laptop -> node-c",
-		"old_pace=0.0000",
-		"new_pace=0.1000",
-		"reason=local key unusable; candidates=[",
-		"selected=node-c month=42%",
-	} {
-		if !strings.Contains(logs, want) {
-			t.Fatalf("log = %q; missing %q", logs, want)
-		}
-	}
-	if n := strings.Count(logs, "router: place session="+key); n != 1 {
-		t.Fatalf("placement lines = %d; want 1: %q", n, logs)
-	}
-	if n := strings.Count(logs, "answered"); n != 2 {
-		t.Fatalf("answered lines = %d; want 2: %q", n, logs)
+	if n := strings.Count(logs, "router: place session="+key); n != 0 {
+		t.Fatalf("placement lines = %d; want 0: %q", n, logs)
 	}
 }
 
