@@ -90,18 +90,23 @@ is refused instead of being sent raw to a new account, and the parent can start 
 new subagent. A legacy client without a conversation id falls back to the session
 id, so its move and placement state are session-level.
 
-**Known limitation.** The node's per-conversation serving/move hints, the
-session table and the summary cache are in memory. A node restart, or eviction
-after 8192 sessions, loses them; the node then still marks the conversation as
-new (`X-Fluffle-New-Conversation: 1`), so it can be first-placed raw on another
-hub or key. On the same hub the boot check that ignores that marker covers only
-the first request after the node restarts. The "raw prefix never reaches a
-second account" guarantee holds while the serving node's and the owner hub's
-state is live, not across a restart or eviction. A subagent's owner and epoch
-are in memory too: a restarted node may forget which hub served a child, and a
-hub that has no per-conversation affinity for it can treat it as new. For strict
-privacy, do not restart or evict mid-session and wait for the follow-up
-node-side persisted seen-affinity work before relying on it across restarts.
+**Known limitation.** The node persists the affinity ids it has already placed
+in `session_state_file` (`session-state.jsonl` by default, a bounded FIFO of
+16 384 salted hashes), so a node restart or the 8192-session table eviction no
+longer makes a known affinity look new: its next conversation is summarized, or
+refused with `503` when it cannot be summarized, and never first-placed raw on
+another hub or key. A brand-new affinity is still a normal first placement. The
+remaining limits are: the hub's own affinity, moved and summary-cache state is
+still in memory, so a hub restart re-opens the window for sessions it was
+serving; a lost or corrupt state file runs that process degraded (every affinity
+not yet placed is treated as moved) and the affinities it lost stay lost; a
+changed `session_salt` invalidates the file (degraded, as after rotation); and
+the set holds only the newest 16 384 affinities, so an affinity older than that
+is no longer known. A new conversation under an already-placed affinity is
+summarized once after a restart. A subagent's owner and epoch are in memory
+too: a restarted node may forget which hub served a child, but the child's
+affinity is in the persisted set, so its next conversation is moved rather than
+first-placed raw.
 
 A node rejoins each configured hub on its own after a drop, with a backoff, and
 serves locally with its own key while no hub is reachable.
