@@ -304,15 +304,20 @@ func TestSeenAffinityRetriesFailedAppend(t *testing.T) {
 	}
 	s.Observe("a")
 
-	if err := os.Chmod(path, 0o400); err != nil {
+	// Force the append to fail on both platforms and for a root process: a
+	// directory at the state file's path cannot be opened for writing, while
+	// mode bits are ignored by root on Linux.
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	s.Observe("b")
 	if !s.dirty {
 		t.Fatal("a failed append did not mark the set dirty")
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 

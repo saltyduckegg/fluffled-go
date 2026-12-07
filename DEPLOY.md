@@ -545,7 +545,10 @@ and a hub-peer egress are never summarized.
   turns and the hub reuses or rebuilds the summary, so the original prefix does
   not come back even after the cache evicts it. Move and placement state are per
   conversation: a new subagent conversation under the same affinity is a first
-  placement and is not summarized. A served subagent stays on its account; if
+  placement and is not summarized. That holds while the affinity's main record
+  is live in this process; after a node restart or a session-table eviction the
+  child is treated as moved like any restored conversation (summarized, or
+  refused with `503`). A served subagent stays on its account; if
   that account is gone and the conversation cannot be summarized, the request is
   refused and the parent can start a new subagent. A legacy node, or a client
   without a conversation id, falls back to the session id and therefore behaves

@@ -56,9 +56,10 @@ type SeenAffinity struct {
 	order    []string        // hashes, oldest first
 	lines    int             // data lines in the file, for compaction
 	degraded bool
-	// dirty is set when an append failed. The next Observe rewrites the whole
-	// set instead of appending, so a missed hash is caught up and a partial
-	// tail cannot swallow the entry after it.
+	// dirty is set when an append failed or a load-time normalization could
+	// not be written. The next Observe rewrites the whole set instead of
+	// appending, so a missed hash is caught up and a partial tail cannot
+	// swallow the entry after it.
 	dirty bool
 }
 
@@ -178,6 +179,10 @@ func (s *SeenAffinity) load(data []byte) {
 	if skipped > 0 || duplicates > 0 || overCap || unterminated {
 		if err := s.rewriteLocked(); err != nil {
 			log.Printf("session state: compact %s: %v", s.path, err)
+			// The file still holds the damage. Appending would extend an
+			// unterminated line or skip the normalization, so the next
+			// Observe must try a full rewrite instead of an append.
+			s.dirty = true
 		}
 	}
 }
@@ -288,11 +293,13 @@ func (s *SeenAffinity) hash(key string) string {
 }
 
 // appendLocked adds one data line to the file. The caller must hold s.mu. A
-// file that was deleted or truncated while the node runs is rewritten in full,
-// because a bare data line would leave it headerless and unreadable on the next
-// start; rewrote reports that the whole set was written instead of one line.
+// file that was deleted or truncated while the node runs, or whose last line
+// lost its newline (an external truncation, or a load-time normalization that
+// could not be written), is rewritten in full: an append would leave the file
+// headerless or glue two entries onto one line. rewrote reports that the whole
+// set was written instead of one line.
 func (s *SeenAffinity) appendLocked(h string) (rewrote bool, err error) {
-	f, err := os.OpenFile(s.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(s.path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return false, err
 	}
@@ -302,6 +309,18 @@ func (s *SeenAffinity) appendLocked(h string) (rewrote bool, err error) {
 		return false, err
 	}
 	if info.Size() == 0 {
+		_ = f.Close()
+		if err := s.rewriteLocked(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, info.Size()-1); err != nil {
+		_ = f.Close()
+		return false, err
+	}
+	if last[0] != '\n' {
 		_ = f.Close()
 		if err := s.rewriteLocked(); err != nil {
 			return false, err

@@ -108,15 +108,18 @@ refused with `503` when it cannot be summarized, and never first-placed raw on
 another hub or key. A brand-new affinity is still a normal first placement. The
 remaining limits are: the hub's own affinity, moved and summary-cache state is
 still in memory, so a hub restart re-opens the window for sessions it was
-serving; a lost or corrupt state file runs that process degraded (every affinity
-not yet placed is treated as moved) and the affinities it lost stay lost; a
-changed `session_salt` invalidates the file (degraded, as after rotation); and
-the set holds only the newest 16 384 affinities, so an affinity older than that
-is no longer known. A new conversation under an already-placed affinity is
-summarized once after a restart. A subagent's owner and epoch are in memory
-too: a restarted node may forget which hub served a child, but the child's
-affinity is in the persisted set, so its next conversation is moved rather than
-first-placed raw.
+serving; a corrupt, unreadable or oversized state file runs that process
+degraded (every affinity not yet placed is treated as moved), a missing or empty
+file is a fresh set that is not degraded, and the affinities a damaged file lost
+stay lost; a changed `session_salt` invalidates the file (degraded, as after
+rotation); and the set holds only the newest 16 384 affinities, so an affinity
+older than that is no longer known. A new conversation under an already-placed
+affinity is summarized once after a restart. A subagent's owner and epoch are in
+memory too: while the affinity's main record is live in this process a new
+subagent conversation is a first placement, but after a restart or a
+session-table eviction the node forgets which hub served a child and the child
+is treated as moved (summarized, or refused with `503`) rather than first-placed
+raw.
 
 A node rejoins each configured hub on its own after a drop, with a backoff, and
 serves locally with its own key while no hub is reachable.
