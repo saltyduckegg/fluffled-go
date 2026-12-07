@@ -419,7 +419,14 @@ session, transport is the path the request takes to reach it.
   logs every candidate with `month`, `reset`, `pace`, `headroom` and `usable`,
   then the selected node, its weight and the reason. The entry node logs the full
   session and hop chain, for example
-  `router: session=ses_db48... laptop -> hub-a -> node-c answered 200`.
+  `router: session=ses_db48... laptop -> hub-a -> node-c answered 200`, and on a
+  new placement prints one line with the same candidates, the selected node and
+  the reason, for example
+  `router: place session=ses_db48... owner=hub-a candidates=[hub-a month=3% reset=2027-01-01 pace=0.0346 headroom=0.97 usable=true; laptop reason=source; status unavailable; node-c month=73% reset=2026-12-12 pace=0.0321 headroom=0.27 usable=true] selected=node-c month=73% reset=2026-12-12 pace=0.0321 headroom=0.27 usable=true reason=weighted pace 0.0321 ...; skipped source laptop`.
+  A move adds `move node-c -> node-b old_pace=... new_pace=... reason=...` before
+  the candidates. Every forwarded request asks for the result, so a sticky turn
+  is reported too when the hub moves it; only a sticky turn the hub keeps and an
+  older hub that does not report its placement produce no placement line.
 - **Pool.** A hub's pool is itself, every node directly connected to it, and the
   peer hub's own key. It is not recursive: every node is expected to connect to
   both hubs, so there is no need to import the peer's downstream nodes.
@@ -448,9 +455,12 @@ session, transport is the path the request takes to reach it.
   (`Hop >= 2` is refused). `X-Fluffle-Moved` marks a quota move so the hub
   summarizes it. `X-Fluffle-Want-Served-By` asks a relay to report the serving
   node/hub, and `X-Fluffle-Served-By` carries its answer back to the entry node,
-  which logs it and strips it before the response reaches the client. A hub's
-  own pool-full `429` carries `X-Fluffle-Pool-Full` and is passed through, not
-  retried as a moved account.
+  which logs it and strips it before the response reaches the client.
+  `X-Fluffle-Want-Placement` asks the owner hub for its placement result, and
+  `X-Fluffle-Placement` carries the candidates, the selected node and the reason
+  back; the entry node prints it and strips it before the client sees it. A
+  hub's own pool-full `429` carries `X-Fluffle-Pool-Full` and is passed through,
+  not retried as a moved account.
 
 A session that has moved stays where it moved to; only the node serving it can
 move it again, using the same rules.

@@ -53,6 +53,14 @@ const HeaderWantServedBy = "X-Fluffle-Want-Served-By"
 // the response reaches the client.
 const HeaderServedBy = "X-Fluffle-Served-By"
 
+// HeaderWantPlacement asks the owner hub to report the placement it makes. An
+// old hub ignores it, so the entry node falls back to the hop line alone.
+const HeaderWantPlacement = "X-Fluffle-Want-Placement"
+
+// HeaderPlacement carries the owner hub's placement result back to the entry
+// node. It is removed before the response reaches the client.
+const HeaderPlacement = "X-Fluffle-Placement"
+
 // HeaderServeLocal tells the entry node that the hub's weighted draw picked
 // the entry node itself: it must serve the request with its own key instead of
 // the hub relaying it back.

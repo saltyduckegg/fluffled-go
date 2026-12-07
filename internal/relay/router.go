@@ -56,6 +56,16 @@ type sessionRecord struct {
 	Boot        string            // this node process's random boot id
 	Epoch       uint64            // owner changes
 	LastSeen    time.Time
+	// MoveReason is why the pending placement moves; it is printed once on the
+	// placement line and then cleared.
+	MoveReason string
+	// LastPlacement is the fingerprint of the last placement line printed for
+	// this session. Identical concurrent placements are logged once.
+	LastPlacement string
+	// LastPlacementOld is the old side used by the last logged placement. A
+	// repeated raw summary is suppressed even when the entry's serving record
+	// changed, but a new pending move with a different old side still logs.
+	LastPlacementOld string
 }
 
 // markConversation records conv in a bounded per-session set.
@@ -561,6 +571,169 @@ func (r *NodeRouter) cachedPace(id string) float64 {
 	return health.Pace(s, r.TargetPct, time.Now())
 }
 
+// claimPlacementLine renders a placement line with the session's pending move
+// reason and claims it under the router lock. The fingerprint is the summary as
+// it prints, with the entry-side old side blanked, so a repeated raw summary
+// dedupes even when the entry's serving record has advanced, and two summaries
+// whose only difference is float precision below what the line prints dedupe
+// too. A render that returns "" is not a placement line and is not claimed. The
+// claim and the check happen under the lock, so identical concurrent placements
+// produce one line.
+func (r *NodeRouter) claimPlacementLine(key string, render func(moveReason string) (line, fingerprint, old string)) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec := r.sessions[key]
+	if rec == nil {
+		return "", false
+	}
+	reason := rec.MoveReason
+	line, fingerprint, old := render(reason)
+	if line == "" || fingerprint == "" {
+		return "", false
+	}
+	if fingerprint == rec.LastPlacement {
+		// The same hub placement repeated. Only a new pending move whose old
+		// side is known and differs from the last line's move is a real second
+		// move; an absent or unknown old side is not evidence of one.
+		if reason == "" || old == "" || old == "unknown" ||
+			rec.LastPlacementOld == "" || old == rec.LastPlacementOld {
+			return "", false
+		}
+	}
+	rec.LastPlacement = fingerprint
+	rec.LastPlacementOld = old
+	rec.MoveReason = ""
+	return line, true
+}
+
+// placementLine resolves the old side of a move and renders the line. A summary
+// of kind first is still a move when the entry node itself has a pending move
+// reason (an owner failover) and the selected serving node differs from the last
+// one the entry saw: the hub had no affinity for the session and reported a
+// first placement, but the operator needs the old -> new pair. A pending move
+// that selects the same serving node is not a new placement and returns "".
+func (r *NodeRouter) placementLine(summary placementSummary, prevServing, moveReason string) (line, fingerprint, old string) {
+	// The fingerprint is the summary as the hub sent it, with the entry-derived
+	// old side removed. A hub-known old side stays part of it, so a different
+	// hub placement is still a different line.
+	canonical := summary
+	if canonical.Old == "unknown" {
+		canonical.Old = ""
+	}
+	fingerprint = canonical.line()
+
+	if !isMoveKind(summary.Kind) && moveReason != "" {
+		newName := summary.New
+		if newName == "" {
+			newName = summary.Selected.ID
+		}
+		oldName := prevServing
+		if oldName == "" {
+			oldName = "unknown"
+		}
+		if newName == "" || newName == oldName {
+			return "", fingerprint, oldName
+		}
+		summary.Kind = placementKindMove
+		summary.Old = oldName
+		summary.New = newName
+		if summary.NewPace == nil && summary.Selected.Pace != nil {
+			p := *summary.Selected.Pace
+			summary.NewPace = &p
+		}
+		if oldName != "unknown" && summary.OldPace == nil {
+			if p := r.cachedPace(oldName); p >= 0 {
+				summary.OldPace = &p
+			}
+		}
+		summary.MoveReason = moveReason
+		return summary.line(), fingerprint, oldName
+	}
+	if isMoveKind(summary.Kind) {
+		if summary.Old == "" || summary.Old == "unknown" {
+			if prevServing != "" {
+				summary.Old = prevServing
+			} else {
+				summary.Old = "unknown"
+			}
+		}
+		if summary.Old != "unknown" && summary.OldPace == nil {
+			if p := r.cachedPace(summary.Old); p >= 0 {
+				summary.OldPace = &p
+			}
+		}
+		if summary.New == "" {
+			summary.New = summary.Selected.ID
+		}
+		if summary.NewPace == nil && summary.Selected.Pace != nil {
+			p := *summary.Selected.Pace
+			summary.NewPace = &p
+		}
+		if moveReason != "" && (summary.Kind == placementKindMove || summary.MoveReason == "") {
+			// A hub move's selection reason is generic; the entry knows why
+			// this session left its account (compaction, failover). A fallback
+			// has its own, more specific reason and keeps it.
+			summary.MoveReason = moveReason
+		}
+		return summary.line(), fingerprint, summary.Old
+	}
+	return summary.line(), fingerprint, ""
+}
+
+// rememberPlacementServing records the account a hub's placement summary named
+// as served, so a retry on another hub keeps that account. With the hint the
+// second hub forwards to it and carries no summary, instead of placing it again
+// and reporting a second move for one placement. The emitting hub itself and
+// this node are not serving hints.
+func (r *NodeRouter) rememberPlacementServing(key, conversation, raw string) {
+	s, ok := decodePlacement(raw)
+	if !ok || s.Selected.ID == "" || s.Selected.ID == s.Owner || s.Selected.ID == r.Local {
+		return
+	}
+	r.update(key, func(rec *sessionRecord) {
+		if rec.Served == nil {
+			rec.Served = map[string]string{}
+		}
+		if _, ok := rec.Served[conversation]; !ok {
+			rec.ServedOrder = append(rec.ServedOrder, conversation)
+			if len(rec.ServedOrder) > servedCap {
+				oldest := rec.ServedOrder[0]
+				rec.ServedOrder = rec.ServedOrder[1:]
+				delete(rec.Served, oldest)
+			}
+		}
+		rec.Served[conversation] = s.Selected.ID
+		rec.ServingKey = s.Selected.ID
+		rec.LastSeen = time.Now()
+	})
+}
+
+// settlePlacement clears the one-shot placement markers after a response the
+// client will see.
+func (r *NodeRouter) settlePlacement(key string) {
+	r.update(key, func(rec *sessionRecord) {
+		rec.MoveReason = ""
+	})
+}
+
+// logPlacement prints one router: place line from the hub's summary. The old
+// side of a move falls back to the entry's last serving key when the hub did
+// not know it, and its pace comes from the entry's cache; nothing is fetched.
+func (r *NodeRouter) logPlacement(key, session, conversation, raw, prevServing string) bool {
+	summary, ok := decodePlacement(raw)
+	if !ok {
+		return false
+	}
+	line, claimed := r.claimPlacementLine(key, func(moveReason string) (string, string, string) {
+		return r.placementLine(summary, prevServing, moveReason)
+	})
+	if !claimed {
+		return false
+	}
+	log.Printf("router: place %s %s", sessionFields(session, conversation), line)
+	return true
+}
+
 // pickHub draws another reachable, non-draining hub with the same pace weights.
 // It is used when a hub must be left (failure or a spent plan), so the hub being
 // left is not a candidate.
@@ -690,6 +863,7 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 			rec.HomeHub = next
 		}
 		rec.OwnerHub = next
+		rec.MoveReason = "owner hub unreachable"
 		rec.Epoch++
 		epoch = rec.Epoch
 		rec.LastSeen = time.Now()
@@ -730,6 +904,7 @@ func (r *NodeRouter) Failover(ctx context.Context, session, conversation string,
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = next
 		rec.markMoved(conversation)
+		rec.MoveReason = "plan spent"
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
@@ -748,6 +923,10 @@ const legacyRelay = "X-Trinity-Relay"
 func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []byte, peer string) bool {
 	key := r.requestKey(req)
 	conversation := edge.Conversation(req.Header, r.SessionHeader)
+	session := req.Header.Get(r.SessionHeader)
+	if session == "" {
+		session = conversation
+	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		// A canceled caller is gone. Retrying on its context cannot succeed,
@@ -774,10 +953,18 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		for _, h := range []string{
 			edge.HeaderOwner, edge.HeaderEpoch, edge.HeaderHome, edge.HeaderServedBy,
 			edge.HeaderHop, edge.HeaderFrom, edge.HeaderWantServedBy, edge.HeaderNewConversation,
+			edge.HeaderPlacement, edge.HeaderWantPlacement,
 		} {
 			out.Header.Del(h)
 		}
 		rec, hasRec := r.snapshot(key)
+		prevServing := ""
+		if hasRec {
+			prevServing = rec.Served[conversation]
+			if prevServing == "" && conversation == "" {
+				prevServing = rec.ServingKey
+			}
+		}
 		if hasRec {
 			out.Header.Set(edge.HeaderOwner, rec.OwnerHub)
 			out.Header.Set(edge.HeaderEpoch, fmt.Sprintf("%s-%d", rec.Boot, rec.Epoch))
@@ -800,6 +987,10 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				out.Header.Set(edge.HeaderNewConversation, "1")
 			}
 		}
+		// Always ask: the hub alone knows whether this turn places. A sticky
+		// turn can still become a hub move when the serving account is gone or
+		// the hub lost its affinity, and the entry must not lose that report.
+		out.Header.Set(edge.HeaderWantPlacement, "1")
 		out.Header.Set(edge.HeaderWantServedBy, "1")
 		out.Header.Set(legacyRelay, "1")
 		out.Header.Del(edge.LegacyHeaderForwarded)
@@ -821,13 +1012,16 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		notServed := false
 		poolFull := false
 		compactionUnavailable := false
+		placementHdr := ""
 		if resp != nil {
 			notServed = resp.Header.Get(edge.HeaderNotServed) == "1"
 			poolFull = resp.Header.Get(edge.HeaderPoolFull) == "1"
 			compactionUnavailable = resp.Header.Get(edge.HeaderCompactionUnavailable) == "1"
+			placementHdr = resp.Header.Get(edge.HeaderPlacement)
 			resp.Header.Del(edge.HeaderNotServed)
 			resp.Header.Del(edge.HeaderPoolFull)
 			resp.Header.Del(edge.HeaderCompactionUnavailable)
+			resp.Header.Del(edge.HeaderPlacement)
 		}
 		if resp != nil && resp.Header.Get(edge.HeaderServeLocal) == "1" {
 			// The hub's weighted draw picked this entry node: serve the
@@ -853,7 +1047,12 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				rec.Served[conversation] = r.Local
 				rec.LastSeen = time.Now()
 			})
-			log.Printf("router: %s hub placed this node; serving locally", sessionFields(key, conversation))
+			if placementHdr == "" {
+				log.Printf("router: %s hub placed this node; serving locally", sessionFields(key, conversation))
+			} else {
+				r.logPlacement(key, session, conversation, placementHdr, prevServing)
+			}
+			r.settlePlacement(key)
 			return false
 		}
 		if notServed {
@@ -923,6 +1122,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		// would only repeat the same refusal there, so this is terminal for the
 		// request rather than a move to fail over.
 		if compactionUnavailable {
+			r.logPlacement(key, session, conversation, placementHdr, prevServing)
+			r.settlePlacement(key)
 			writeResponse(w, resp)
 			return true
 		}
@@ -940,6 +1141,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				orig := resp.Body
 				resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(peek), orig), closer: orig}
 				if poolFull || edge.ShortTermLimit(peek) {
+					r.logPlacement(key, session, conversation, placementHdr, prevServing)
+					r.settlePlacement(key)
 					writeResponse(w, resp)
 					return true
 				}
@@ -948,6 +1151,13 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			// An unmarked 409 or draining 503 may be an old hub or an upstream
 			// response, so it is treated as possibly served and retried as a
 			// move.
+			//
+			// This hub answered for an account it had already placed, and the
+			// client will be retried elsewhere. A retry that keeps that
+			// account reports no placement of its own, so print this hub's
+			// placement now. When no retry is possible the final path below
+			// prints it and the duplicate is suppressed.
+			r.logPlacement(key, session, conversation, placementHdr, prevServing)
 			first := notServed && (resp.StatusCode == http.StatusConflict ||
 				(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != ""))
 			var next string
@@ -958,6 +1168,11 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				// first placement, a previously sent one is a move.
 				next = r.failoverTo(req.Context(), key, peer, conversation, "hub refused before routing")
 			} else {
+				// The refusal carried the hub's placement: keep the account
+				// it named as the serving hint, so the other hub forwards to
+				// the same account instead of placing it again and reporting
+				// a second move for one placement.
+				r.rememberPlacementServing(key, conversation, placementHdr)
 				next = r.failoverToMoved(req.Context(), key, peer, conversation)
 			}
 			if next != "" {
@@ -969,6 +1184,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				continue
 			}
 		}
+		r.logPlacement(key, session, conversation, placementHdr, prevServing)
+		r.settlePlacement(key)
 		writeResponse(w, resp)
 		return true
 	}
@@ -1005,6 +1222,7 @@ func (r *NodeRouter) failoverTo(ctx context.Context, key, from, conversation, re
 			rec.HomeHub = next
 		}
 		rec.OwnerHub = next
+		rec.MoveReason = reason
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})
@@ -1026,6 +1244,7 @@ func (r *NodeRouter) failoverToMoved(ctx context.Context, key, from, conversatio
 		rec.HomeHub = from
 		rec.OwnerHub = next
 		rec.markMoved(conversation)
+		rec.MoveReason = "request may have reached the hub"
 		rec.Epoch++
 		rec.LastSeen = time.Now()
 	})

@@ -102,7 +102,7 @@ func TestHubFirstPlacementRefusedLogsNoSelfOutcome(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	var calls int32
 	h.compactor = countingCompactor(t, &calls)
-	h.serveTarget(rec, req, "ses_firstself_0011223344", "conv", []byte(`{}`), "", false, true, statusEntry{}, false, "", -1)
+	h.serveTarget(rec, req, "ses_firstself_0011223344", "conv", []byte(`{}`), "", false, true, statusEntry{}, false, "", -1, nil)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d; want 400", rec.Code)
