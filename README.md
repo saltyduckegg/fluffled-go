@@ -36,7 +36,7 @@ the node serves locally.
 | Context collapses (>50%) | that conversation compacted; the session stays on its account |
 | A plan is spent (`429`) | the session may move to another account, or once to the other hub |
 | Burst rate limit (`rate_limit_error`) | passed through unchanged; waiting clears it |
-| Owner hub down/draining | the node promotes the other hub, advances the epoch, and keeps the `Home`/`Served-By` hint; the old hub never reclaims |
+| Owner hub down/unhealthy | the node promotes the other hub, advances the epoch, and keeps the `Home`/`Served-By` hint; the old hub never reclaims |
 | A session moves | the receiving account gets a summary when one can be made; if the summarizer is low or fails, the request is refused with `503` and the original prefix is never forwarded |
 
 Deadline pressure is `pace = (target − monthly used) / days until reset`. A node

@@ -426,7 +426,7 @@ session, transport is the path the request takes to reach it.
   Only a plan-spent `429` (or a failed/unreachable account) moves it; a
   client-side context collapse keeps the same account and only resends the
   conversation it already has.
-- **Failover.** When the owner link is down, unhealthy or draining, the node
+- **Failover.** When the owner link is down or unhealthy, the node
   promotes the other hub and increments the epoch (`<boot>-<counter>`). The
   request carries `Home` (the old owner) and `Served-By` (the account that last
   answered). A still reachable node key continues on that account with no
