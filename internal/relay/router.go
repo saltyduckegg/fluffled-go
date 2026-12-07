@@ -599,9 +599,11 @@ func (r *NodeRouter) claimPlacementLine(key string, render func(moveReason strin
 		return "", false
 	}
 	if fingerprint == rec.LastPlacement {
-		// The same hub placement repeated. A new pending move for a different
-		// old side is a real second move, not a repeat.
-		if reason == "" || old == "" || old == rec.LastPlacementOld {
+		// The same hub placement repeated. Only a new pending move whose old
+		// side is known and differs from the last line's move is a real second
+		// move; an absent or unknown old side is not evidence of one.
+		if reason == "" || old == "" || old == "unknown" ||
+			rec.LastPlacementOld == "" || old == rec.LastPlacementOld {
 			return "", false
 		}
 	}

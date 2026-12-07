@@ -1257,3 +1257,42 @@ func TestFallbackSummaryListsServingHubOnce(t *testing.T) {
 		})
 	}
 }
+
+// A retried first placement served by the same account prints one line even
+// when the target reported no Served-By (an old target node), so the entry
+// cannot name the retry's old side and must not render a second "move".
+func TestRetriedPlacementWithoutServedByLogsOnce(t *testing.T) {
+	buf := captureLog(t)
+	summary := placementSummary{
+		Owner: "hub-a", Kind: placementKindFirst, Reason: "weighted pace 0.0321 weight=0.0652 share=100%",
+		Candidates: []placementNode{
+			placementTestNode("node-c", 73, "2026-12-12", 0.0321, 0.27, true, ""),
+		},
+		Selected: placementTestNode("node-c", 73, "2026-12-12", 0.0321, 0.27, true, ""),
+	}
+	noServedBy := func(status int) *http.Response {
+		h := http.Header{}
+		h.Set(edge.HeaderPlacement, summary.encode())
+		return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader("ok"))}
+	}
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return noServedBy(http.StatusConflict), nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return noServedBy(http.StatusOK), nil
+	})}
+	r := NewNodeRouter("laptop", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(), nil)
+	r.SessionHeader = "X-Opencode-Session"
+	r.Cache.Put("hub-a", statusAt(0.80, 0.20))
+	r.Cache.Put("hub-b", statusAt(0.10, 0.90))
+	const key = "ses_retry_noservedby_00112233"
+	r.store(key, &sessionRecord{OwnerHub: "hub-a", HomeHub: "hub-a", Boot: r.boot, Epoch: 1})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
+	req.Header.Set("X-Opencode-Session", key)
+	if !r.Forward(httptest.NewRecorder(), req, []byte(`{}`), "hub-a") {
+		t.Fatal("Forward did not handle the retry")
+	}
+	if n := strings.Count(buf.String(), "router: place session="+key); n != 1 {
+		t.Fatalf("placement lines = %d; want 1: %q", n, buf.String())
+	}
+}
