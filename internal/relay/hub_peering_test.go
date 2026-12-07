@@ -848,7 +848,7 @@ func TestLegacyHelloIsAccepted(t *testing.T) {
 // summarization work.
 func countingCompactor(t *testing.T, calls *int32) *compact.Manager {
 	t.Helper()
-	return countingCompactorWith(t, calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000})
+	return countingCompactorWith(t, calls, compact.Config{KeepRecent: 2})
 }
 
 func countingCompactorWith(t *testing.T, calls *int32, cfg compact.Config) *compact.Manager {
@@ -865,7 +865,204 @@ func countingCompactorWith(t *testing.T, calls *int32, cfg compact.Config) *comp
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return compact.NewManager(cfg, compact.NewClient(srv.URL, "k", "m"))
+	return compact.NewManager(cfg, []compact.Provider{{
+		Name:           "p1",
+		Client:         compact.NewClient(srv.URL, "k", "m"),
+		QuotaFloor:     0.2,
+		MaxInputTokens: 1_000_000,
+	}}, nil)
+}
+
+// fakeCompactProvider is a MiniMax-shaped summariser whose quota percentage
+// and summary outcome a chain test can choose.
+func fakeCompactProvider(t *testing.T, percent int, fail bool, quotaCalls, summaryCalls *int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			atomic.AddInt32(quotaCalls, 1)
+			fmt.Fprintf(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":%d}]}`, percent)
+		case "/chat/completions":
+			n := atomic.AddInt32(summaryCalls, 1)
+			if fail {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":"THE SUMMARY %d"}}]}`, n)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// AC5: all providers fail and the fallback is disabled, so a moved takeover is
+// refused with 503 and the destination account is never contacted.
+func TestHubRefusesMovedWhenChainAndFallbackFail(t *testing.T) {
+	var quotaCalls, summaryCalls int32
+	srv := fakeCompactProvider(t, 90, true, &quotaCalls, &summaryCalls)
+	comp := compact.NewManager(compact.Config{KeepRecent: 2}, []compact.Provider{{
+		Name:           "p1",
+		Client:         compact.NewClient(srv.URL, "k", "m"),
+		QuotaFloor:     0.2,
+		MaxInputTokens: 1_000_000,
+	}}, nil)
+
+	b := newHubRig(t, "hub-b", 0.2, 0.8, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},` +
+		`{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},` +
+		`{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},` +
+		`{"role":"user","content":"tail-2"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-a")
+	req.Header.Set(edge.HeaderServedBy, "hub-a")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503", resp.StatusCode)
+	}
+	if got := resp.Header.Get(edge.HeaderCompactionUnavailable); got != "1" {
+		t.Fatalf("compaction marker = %q; want 1", got)
+	}
+	select {
+	case got := <-b.up.auth:
+		t.Fatalf("destination upstream was called (%q) after a failed chain", got)
+	default:
+	}
+	select {
+	case got := <-b.up.bodies:
+		t.Fatalf("destination saw a body after a failed chain: %s", got)
+	default:
+	}
+	st := comp.Status()
+	if st.LastProvider != "" || st.Fallback || st.LastError == "" {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+// AC12: a takeover of a dead hub key demotes past a low-quota provider and
+// reaches the destination with a summary.
+func TestFailoverDeadHubKeyUsesSecondProvider(t *testing.T) {
+	var p1Quota, p1Sum, p2Quota, p2Sum int32
+	p1 := fakeCompactProvider(t, 10, false, &p1Quota, &p1Sum)
+	p2 := fakeCompactProvider(t, 90, false, &p2Quota, &p2Sum)
+	comp := compact.NewManager(compact.Config{KeepRecent: 2}, []compact.Provider{
+		{Name: "p1", Client: compact.NewClient(p1.URL, "k", "m"), QuotaFloor: 0.2, MaxInputTokens: 1_000_000},
+		{Name: "p2", Client: compact.NewClient(p2.URL, "k", "m"), QuotaFloor: 0.2, MaxInputTokens: 1_000_000},
+	}, nil)
+
+	b := newHubRig(t, "hub-b", 0.2, 0.8, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},` +
+		`{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},` +
+		`{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},` +
+		`{"role":"user","content":"tail-2"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-a")
+	req.Header.Set(edge.HeaderServedBy, "hub-a")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, readAll(resp))
+	}
+	if got := atomic.LoadInt32(&p1Sum); got != 0 {
+		t.Fatalf("p1 summaries = %d; a low-quota provider must not be called", got)
+	}
+	if got := atomic.LoadInt32(&p2Sum); got != 1 {
+		t.Fatalf("p2 summaries = %d; want 1", got)
+	}
+	if got := string(<-b.up.bodies); strings.Contains(got, "PREFIX") || !strings.Contains(got, "THE SUMMARY") {
+		t.Fatalf("destination body = %q; want a summary without the prefix", got)
+	}
+	if st := comp.Status(); st.LastProvider != "p2" || st.Fallback {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+// AC12: when every provider fails, the takeover uses the hub's Go fallback and
+// the destination still gets a summary.
+func TestFailoverDeadHubKeyUsesGoFallback(t *testing.T) {
+	var quotaCalls, summaryCalls int32
+	provider := fakeCompactProvider(t, 90, true, &quotaCalls, &summaryCalls)
+
+	var (
+		mu       sync.Mutex
+		goBodies []string
+	)
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		goBodies = append(goBodies, string(body))
+		mu.Unlock()
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"GO TAKEOVER SUMMARY"}}]}`)
+	}))
+	defer fallbackSrv.Close()
+
+	fb := compact.NewFallback(fallbackSrv.URL, "", "hy4-flash", "Authorization", "Bearer go", nil, 500_000)
+	comp := compact.NewManager(compact.Config{KeepRecent: 2}, []compact.Provider{{
+		Name:           "p1",
+		Client:         compact.NewClient(provider.URL, "k", "m"),
+		QuotaFloor:     0.2,
+		MaxInputTokens: 1_000_000,
+	}}, fb)
+
+	b := newHubRig(t, "hub-b", 0.2, 0.8, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
+	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
+	defer laptop.Close()
+
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},` +
+		`{"role":"user","content":"PREFIX-2"},` +
+		`{"role":"user","content":"PREFIX-3"},` +
+		`{"role":"user","content":"PREFIX-4"},` +
+		`{"role":"user","content":"tail-1"},` +
+		`{"role":"user","content":"tail-2"}]}`
+	req, _ := http.NewRequest(http.MethodPost, "http://hub-b/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("X-Opencode-Session", "s1")
+	req.Header.Set(edge.HeaderOwner, "hub-b")
+	req.Header.Set(edge.HeaderHome, "hub-a")
+	req.Header.Set(edge.HeaderServedBy, "hub-a")
+	resp, err := laptop.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, readAll(resp))
+	}
+	if got := string(<-b.up.bodies); strings.Contains(got, "PREFIX") || !strings.Contains(got, "GO TAKEOVER SUMMARY") {
+		t.Fatalf("destination body = %q; want the fallback summary", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(goBodies) != 1 || !strings.Contains(goBodies[0], "PREFIX-1") {
+		t.Fatalf("Go fallback bodies = %v; want the original prefix", goBodies)
+	}
+	if st := comp.Status(); st.LastProvider != "go:hy4-flash" || !st.Fallback {
+		t.Fatalf("status = %+v", st)
+	}
 }
 
 // AC12: a draining hub's 503 is retried on the other hub without turning a
@@ -2082,7 +2279,7 @@ func TestMovedFallbackAffinityStaysMove(t *testing.T) {
 // same body as a first placement may be sent raw.
 func TestShortMovedConversationIsRefused(t *testing.T) {
 	var calls int32
-	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 8})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
 	laptop := startHubSession(t, b.hub, "laptop", "lb", http.NotFoundHandler())
 	defer laptop.Close()
@@ -2201,7 +2398,7 @@ func TestHubPeerBurst429KeepsFullBody(t *testing.T) {
 // Finding 5: after a move, an evicted summary does not turn the next turn raw.
 func TestMovedSessionSurvivesSummaryEviction(t *testing.T) {
 	var calls int32
-	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000, CacheSize: 1})
+	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 2, CacheSize: 1})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
 		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
 		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
@@ -2584,7 +2781,7 @@ func TestNewSessionStillFirstPlacement(t *testing.T) {
 // the conversation that actually moved is summarized.
 func TestNewConversationAfterMoveFirstPlacement(t *testing.T) {
 	var calls int32
-	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 8})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
 		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
 		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
@@ -2708,7 +2905,7 @@ func TestOwnerFailoverMarksOnlyServedConversations(t *testing.T) {
 // first placement and must not become a 503.
 func TestDialFailureShortPromptFirstPlacement(t *testing.T) {
 	var calls int32
-	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 8})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
 	laptopUp := newUpstream(http.StatusOK)
 	defer laptopUp.srv.Close()
@@ -2750,7 +2947,7 @@ func TestDialFailureShortPromptFirstPlacement(t *testing.T) {
 // prompt is refused rather than sent raw.
 func TestWrittenTransportErrorShortPromptIs503(t *testing.T) {
 	var calls int32
-	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 8})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
 	laptopUp := newUpstream(http.StatusOK)
 	defer laptopUp.srv.Close()
@@ -2852,7 +3049,7 @@ func (b *closeBreakingBody) Close() error {
 // on that node, with no compaction.
 func TestOwnerFailoverSameNodeKeyNoCompaction(t *testing.T) {
 	var calls int32
-	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000})
+	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 2})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{
 		{ID: "laptop", Kind: config.KindNode, Token: "lb"},
 		{ID: "node-c", Kind: config.KindNode, Token: "ncb"},
@@ -3121,7 +3318,7 @@ func TestForwardMarksNewConversation(t *testing.T) {
 // conversation under the same affinity look moved.
 func TestNewConversationOmitsSessionHome(t *testing.T) {
 	var calls int32
-	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 8})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
 	laptopUp := newUpstream(http.StatusOK)
 	defer laptopUp.srv.Close()
@@ -3285,7 +3482,7 @@ func TestProvenFirstRejectionsStayFirstPlacement(t *testing.T) {
 func runProvenFirstShort(t *testing.T, status int, header http.Header) {
 	t.Helper()
 	var calls int32
-	comp := countingCompactorWith(t, &calls, compact.Config{QuotaFloor: 0.2, KeepRecent: 8, MaxInputTokens: 1_000_000})
+	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 8})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
 	laptopUp := newUpstream(http.StatusOK)
 	defer laptopUp.srv.Close()

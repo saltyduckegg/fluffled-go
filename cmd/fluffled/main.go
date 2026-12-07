@@ -10,9 +10,11 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/compact"
@@ -56,6 +58,32 @@ func main() {
 	}
 	e.StartClientIdentity(context.Background())
 
+	// Build the compaction chain before the status handler, so /status can
+	// report its last outcome. Only a hub compacts.
+	var compactor *compact.Manager
+	if cfg.Role == "hub" && cfg.Compact != nil {
+		compactor, err = newCompactor(cfg, key)
+		if err != nil {
+			log.Fatalf("compact: %v", err)
+		}
+	}
+	var compactStatus func() *status.Compact
+	if compactor != nil {
+		compactStatus = func() *status.Compact {
+			st := compactor.Status()
+			lastAt := ""
+			if !st.LastAt.IsZero() {
+				lastAt = st.LastAt.Format(time.RFC3339)
+			}
+			return &status.Compact{
+				LastProvider: st.LastProvider,
+				Fallback:     st.Fallback,
+				LastError:    st.LastError,
+				LastAt:       lastAt,
+			}
+		}
+	}
+
 	store := &status.Store{}
 	e.OnReport = store.AddReport
 	var hubRef *relay.Hub
@@ -65,6 +93,7 @@ func main() {
 		Draining: func() bool {
 			return hubRef != nil && hubRef.Draining()
 		},
+		Compact: compactStatus,
 	}, cfg.KeyID, store)
 	var uc *usage.Client
 	if endpoint := cfg.Provider.UsageEndpoint(); endpoint != "" {
@@ -108,7 +137,7 @@ func main() {
 	mux.Handle("/", e)
 
 	if cfg.Role == "hub" {
-		runHub(cfg, e, localStatus, mux, statusHandler, func(h *relay.Hub) { hubRef = h })
+		runHub(cfg, e, localStatus, mux, statusHandler, compactor, func(h *relay.Hub) { hubRef = h })
 		return
 	}
 
@@ -187,7 +216,7 @@ func joinHubLoop(ctx context.Context, router *relay.NodeRouter, base relay.Hello
 // pollDraining is now NodeRouter.PollLink: it bounds each probe so a hung hub
 // is marked unhealthy instead of staying a new-session candidate.
 
-func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) (health.Status, bool), mux *http.ServeMux, statusHandler http.Handler, register func(*relay.Hub)) {
+func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) (health.Status, bool), mux *http.ServeMux, statusHandler http.Handler, compactor *compact.Manager, register func(*relay.Hub)) {
 	cert, err := tlsutil.LoadOrCreate(cfg.TLSCert, cfg.TLSKey)
 	if err != nil {
 		log.Fatalf("tls: %v", err)
@@ -196,22 +225,6 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	// Warm the hub's own status so peers can read it immediately.
 	if _, ok := localStatus(context.Background()); !ok {
 		log.Printf("hub status unavailable at startup")
-	}
-
-	var compactor *compact.Manager
-	if cfg.Compact != nil {
-		key, err := config.ReadSecret(cfg.Compact.KeyFile)
-		if err != nil {
-			log.Fatalf("compact key: %v", err)
-		}
-		client := compact.NewClient(cfg.Compact.Base, key, cfg.Compact.Model)
-		compactor = compact.NewManager(compact.Config{
-			QuotaFloor:     cfg.Compact.QuotaFloor,
-			MaxInputTokens: cfg.Compact.MaxInput,
-			KeepRecent:     cfg.Compact.KeepRecent,
-			CacheSize:      cfg.Compact.CacheSize,
-		}, client)
-		log.Printf("compaction via %s %s on a move between accounts (floor %.0f%%)", cfg.Compact.Base, cfg.Compact.Model, cfg.Compact.QuotaFloor*100)
 	}
 
 	hub := relay.NewHub(e, cfg.Peers, cfg.SpillBelow, localStatus, cfg.Target, compactor)
@@ -263,6 +276,64 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	log.Printf("hub %s local %s forward %s (%d peers)", cfg.ID, cfg.Listen, cfg.ForwardListen, len(cfg.Peers))
 	log.Printf("hub certificate fingerprint: %s", tlsutil.Fingerprint(cert))
 	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+}
+
+// newCompactor builds the ordered provider chain and the optional Go fallback
+// from the configuration. Provider keys and the hub's own key are read once at
+// startup; there is no hot reload.
+func newCompactor(cfg *config.Config, hubKey string) (*compact.Manager, error) {
+	c := cfg.Compact
+	providers := c.Resolve()
+	keys, err := c.ProviderKeys()
+	if err != nil {
+		return nil, err
+	}
+
+	chain := make([]compact.Provider, 0, len(providers))
+	labels := make([]string, 0, len(providers))
+	floors := make([]string, 0, len(providers))
+	for i, p := range providers {
+		chain = append(chain, compact.Provider{
+			Name:           p.Name,
+			Client:         compact.NewClient(p.Base, keys[i], p.Model),
+			QuotaFloor:     p.Floor(),
+			MaxInputTokens: p.MaxInput,
+		})
+		labels = append(labels, p.Name+"/"+p.Model)
+		if p.Floor() > 0 {
+			floors = append(floors, fmt.Sprintf("%s %.0f%%", p.Name, p.Floor()*100))
+		}
+	}
+
+	fallbackCfg := c.EffectiveGoFallback()
+	var fallback *compact.Fallback
+	if fallbackCfg.Enabled != nil && *fallbackCfg.Enabled {
+		fallback = compact.NewFallback(
+			cfg.Provider.BaseURL,
+			cfg.Provider.PathPrefix,
+			fallbackCfg.Model,
+			cfg.Provider.AuthHeader,
+			cfg.Provider.AuthValue(hubKey),
+			cfg.Provider.ExtraHeaders,
+			fallbackCfg.MaxInput,
+		)
+		log.Printf("WARN compact: Go fallback is enabled (model %s); when every provider fails the original conversation is sent to this hub's Go account; set go_fallback.enabled=false to disable", fallbackCfg.Model)
+	}
+
+	line := "compaction via " + strings.Join(labels, ", ")
+	if fallback != nil {
+		line += "; Go fallback " + fallbackCfg.Model
+	}
+	line += " on a move between accounts"
+	if len(floors) > 0 {
+		line += " (floor " + strings.Join(floors, ", ") + ")"
+	}
+	log.Print(line)
+
+	return compact.NewManager(compact.Config{
+		KeepRecent: c.KeepRecent,
+		CacheSize:  c.CacheSize,
+	}, chain, fallback), nil
 }
 
 // dialHubLoop keeps the hub-to-hub link up. The link is used in both

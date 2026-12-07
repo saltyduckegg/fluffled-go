@@ -37,7 +37,7 @@ the node serves locally.
 | A plan is spent (`429`) | the session may move to another account, or once to the other hub |
 | Burst rate limit (`rate_limit_error`) | passed through unchanged; waiting clears it |
 | Owner hub down/unhealthy | the node promotes the other hub, advances the epoch, and keeps the `Home`/`Served-By` hint; the old hub never reclaims |
-| A session moves | the receiving account gets a summary when one can be made; if the summarizer is low or fails, the request is refused with `503` and the original prefix is never forwarded |
+| A session moves | the receiving account gets a summary when one can be made; if every provider and the fallback fail, the request is refused with `503` and the original prefix is never forwarded |
 
 Deadline pressure is `pace = (target − monthly used) / days until reset`. A node
 that must spend to reach `target` before its reset attracts traffic; one that is
@@ -89,6 +89,16 @@ account; if that account is gone and the conversation cannot be summarized, it
 is refused instead of being sent raw to a new account, and the parent can start a
 new subagent. A legacy client without a conversation id falls back to the session
 id, so its move and placement state are session-level.
+
+The summariser is an ordered provider chain (`compact.providers` in the hub's
+configuration). Providers are tried in order with their own quota floor and
+input limit, and the first success ends the chain. If every provider fails, the
+hub falls back by default to its own OpenCode Go key and `hy4-flash`; that sends
+the summarized conversation text to the hub's Go account, which the startup and
+request logs warn about and `/status.compact` reports. Set
+`compact.go_fallback.enabled` to `false` to disable it. A moved request whose
+chain and fallback both fail is refused with `503`; the original prefix is never
+forwarded. The previous single-provider `compact` block is still accepted.
 
 **Known limitation.** The node's per-conversation serving/move hints, the
 session table and the summary cache are in memory. A node restart, or eviction

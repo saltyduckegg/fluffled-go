@@ -170,7 +170,7 @@ func TestManagerCompactsThePrefix(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	out, err := m.Prepare(context.Background(), "s1", body("sys", "a", "b", "c", "d"), true)
 	if err != nil {
 		t.Fatal(err)
@@ -193,7 +193,7 @@ func TestManagerLeavesShortConversationAlone(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 4}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 4}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	in := body("sys", "a", "b")
 	out, err := m.Prepare(context.Background(), "s1", in, true)
 	if err != nil {
@@ -213,9 +213,9 @@ func TestManagerRefusesWhenQuotaIsLow(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2}, NewClient(srv.URL, "k", "m"))
-	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d"), true); err != ErrQuota {
-		t.Fatalf("err = %v, want ErrQuota", err)
+	m := testManager(Config{KeepRecent: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
+	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d"), true); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
 	}
 }
 
@@ -269,7 +269,7 @@ func TestManagerReusesSummaryAcrossTurns(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	first := body("a", "b", "c", "d", "e", "f")
 	if _, err := m.Prepare(context.Background(), "s1", first, true); err != nil {
 		t.Fatal(err)
@@ -305,7 +305,7 @@ func TestManagerRecompactsWhenPrefixChanges(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f"), true); err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestManagerEvictsOldestSummary(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000, CacheSize: 2}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 2, CacheSize: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	msg := body("a", "b", "c", "d", "e", "f")
 	for _, s := range []string{"s1", "s2", "s3"} {
 		if _, err := m.Prepare(context.Background(), s, msg, true); err != nil {
@@ -366,7 +366,7 @@ func TestManagerKeepsRewritingAfterTheMove(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f"), true); err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +396,7 @@ func TestManagerKeepsSummariesForEachConversation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	parent := body("p1", "p2", "p3", "p4", "p5", "p6")
 	child := body("c1", "c2", "c3", "c4")
 	if _, err := m.Prepare(context.Background(), "ses_parent", parent, true); err != nil {
@@ -432,7 +432,7 @@ func TestManagerKeepsOldPrefixAfterCompaction(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	oldPrefix := body("a", "b", "c", "d", "e", "f")
 	if _, err := m.Prepare(context.Background(), "s1", oldPrefix, true); err != nil {
 		t.Fatal(err)
@@ -468,7 +468,7 @@ func TestManagerSummarizesOnceUnderConcurrency(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2, MaxInputTokens: 1_000_000}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	in := body("a", "b", "c", "d", "e", "f")
 
 	var wg sync.WaitGroup
@@ -498,7 +498,7 @@ func TestManagerLeavesUnmovedSessionAlone(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(Config{QuotaFloor: 0.2, KeepRecent: 2}, NewClient(srv.URL, "k", "m"))
+	m := testManager(Config{KeepRecent: 2}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	in := body("a", "b", "c", "d", "e", "f")
 	out, err := m.Prepare(context.Background(), "s1", in, false)
 	if err != nil {
@@ -510,4 +510,14 @@ func TestManagerLeavesUnmovedSessionAlone(t *testing.T) {
 	if got := atomic.LoadInt32(&calls); got != 0 {
 		t.Fatalf("summarize called %d times, want 0", got)
 	}
+}
+
+// testManager builds a one-provider chain, the shape most tests need.
+func testManager(cfg Config, c *Client, floor float64, maxInput int) *Manager {
+	return NewManager(cfg, []Provider{{
+		Name:           "p1",
+		Client:         c,
+		QuotaFloor:     floor,
+		MaxInputTokens: maxInput,
+	}}, nil)
 }
