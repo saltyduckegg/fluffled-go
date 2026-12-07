@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/saltyduckegg/fluffled-go/internal/clientidentity"
 	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/egress"
 	"github.com/saltyduckegg/fluffled-go/internal/meter"
 	"github.com/saltyduckegg/fluffled-go/internal/netdial"
 	"github.com/saltyduckegg/fluffled-go/internal/session"
@@ -102,6 +104,11 @@ const HeaderPoolFull = "X-Fluffle-Pool-Full"
 // (wrong owner or draining). The request was written but no account saw it.
 const HeaderNotServed = "X-Fluffle-Not-Served"
 
+// HeaderEgressFailed marks a local pre-connect upstream transport failure: the
+// request was never written, so another hub may retry it. It is written only on
+// a relayed response and stripped before a client sees it.
+const HeaderEgressFailed = "X-Fluffle-Egress-Failed"
+
 // Moved reports whether h carries the move marker, current or legacy.
 func Moved(h http.Header) bool {
 	return h.Get(HeaderMoved) == "1" || h.Get(LegacyHeaderMoved) == "1"
@@ -171,6 +178,9 @@ type Edge struct {
 	salt     []byte
 	client   *http.Client
 	identity *clientidentity.Resolver
+	// egress tracks this process's outbound upstream health. A nil tracker
+	// treats the path as healthy, so tests and older wiring keep working.
+	egress *egress.Tracker
 	// OnReport is called once per request that reported its usage.
 	OnReport func(meter.Report)
 	// Fwd, when set, decides whether this session runs elsewhere and moves it.
@@ -203,6 +213,10 @@ func (e *Edge) ID() string { return e.cfg.ID }
 
 // KeyID names this process's credential.
 func (e *Edge) KeyID() string { return e.cfg.KeyID }
+
+// SetEgress installs the shared outbound health tracker. A nil tracker keeps
+// the path healthy, which is what tests and single-purpose edges use.
+func (e *Edge) SetEgress(t *egress.Tracker) { e.egress = t }
 
 func New(cfg *config.Config, key string) (*Edge, error) {
 	salt, err := session.ParseSalt(cfg.SessionSalt)
@@ -361,11 +375,43 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set(k, v)
 	}
 
+	// A cooldown means this account's upstream path just failed repeatedly.
+	// Refuse before dialing so the failure costs nothing; the response stays
+	// readable and, when relayed, tells the caller another hub may retry.
+	if e.egress != nil && !e.egress.ServeLocal() {
+		log.Printf("upstream: egress cooling down; not dialing")
+		e.writeEgressFailure(w, forwarded)
+		return
+	}
+
+	// The trace tells a failure before the request was written (dial, DNS or
+	// TLS, safe to retry) from one after it (the upstream may have seen it).
+	var wroteRequest bool
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wroteRequest = true
+			}
+		},
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+
 	resp, err := e.client.Do(req)
 	if err != nil {
 		log.Printf("upstream: %v", err)
+		if e.egress != nil {
+			e.egress.Failure()
+		}
+		if retryableEgress(wroteRequest) {
+			e.writeEgressFailure(w, forwarded)
+			return
+		}
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
+	}
+	// Any response, including a 5xx or a 429, proves the provider was reached.
+	if e.egress != nil {
+		e.egress.Success()
 	}
 	defer resp.Body.Close()
 
@@ -605,6 +651,23 @@ func shortTermLimit(body []byte) bool {
 // A router uses it to pass the burst limit back to the client rather than
 // spending another account on the same request.
 func ShortTermLimit(body []byte) bool { return shortTermLimit(body) }
+
+// retryableEgress reports whether a transport error may be retried elsewhere.
+// Only a request that never reached the upstream (no WroteRequest) qualifies:
+// a dial, DNS or TLS handshake failure. Once bytes were written, the upstream
+// may have processed the request, so a retry could duplicate it.
+func retryableEgress(wroteRequest bool) bool { return !wroteRequest }
+
+// writeEgressFailure answers a local upstream transport failure. The response
+// is a readable 503 rather than a bare 502. The internal retry markers are only
+// set on a relayed response; a client-facing local error must not leak them.
+func (e *Edge) writeEgressFailure(w http.ResponseWriter, relayed bool) {
+	if relayed {
+		w.Header().Set(HeaderNotServed, "1")
+		w.Header().Set(HeaderEgressFailed, "1")
+	}
+	http.Error(w, "upstream egress failed: the upstream could not be reached before the request was sent", http.StatusServiceUnavailable)
+}
 
 // stripInternal removes headers that belong to this network, not to the request.
 // Both prefixes go while old nodes are still connected.
