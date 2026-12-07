@@ -178,13 +178,17 @@ type Config struct {
 	SpillBelow float64 `json:"spill_below"`
 	// Target is the monthly share each account should reach before it resets.
 	Target float64 `json:"target"`
-	// StayBonus is subtracted from a peer's advantage, keeping a session put.
+	// StayBonus is parsed for configuration compatibility. It no longer affects
+	// placement or moves: the weighted pace draw replaced the move policy.
 	StayBonus float64 `json:"stay_bonus"`
-	// HomeBonus is added when the peer is the session's home node.
+	// HomeBonus is parsed for configuration compatibility. It no longer affects
+	// placement or moves: the weighted pace draw replaced the move policy.
 	HomeBonus float64 `json:"home_bonus"`
-	// MoveSlope scales how strongly a pace difference becomes a probability.
+	// MoveSlope is parsed for configuration compatibility. It no longer affects
+	// placement or moves: the weighted pace draw replaced the move policy.
 	MoveSlope float64 `json:"move_slope"`
-	// MoveCap is the highest probability a single decision may reach.
+	// MoveCap is parsed for configuration compatibility. It no longer affects
+	// placement or moves: the weighted pace draw replaced the move policy.
 	MoveCap float64 `json:"move_cap"`
 	// Hub is where this node spills to. Nil means never spill.
 	Hub *Hub `json:"hub,omitempty"`
@@ -459,7 +463,11 @@ func (p Provider) UsageEndpoint() string {
 	return strings.TrimRight(p.BaseURL, "/") + "/" + strings.TrimLeft(p.UsageURL, "/")
 }
 
-// Policy builds the move policy from the configuration.
+// Policy builds the legacy move policy from the configuration.
+//
+// Deprecated: placement and moves use the weighted pace draw, so the returned
+// value no longer affects routing. The method remains for configuration
+// compatibility and existing callers.
 func (c *Config) Policy() health.Policy {
 	return health.Policy{
 		HomeBonus: c.HomeBonus,

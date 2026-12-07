@@ -133,7 +133,7 @@ internal/meter/   allowance parsing and the three windows
 internal/usage/   /v1/usage client
 internal/tunnel/  yamux link, HTTP over streams
 internal/relay/   hub routing, node-side placement, affinity
-internal/health/  pace, usability, the move policy
+internal/health/  pace, usability, legacy move policy
 internal/compact/ summariser and its cache
 internal/secret/  AES-GCM credential files
 internal/tlsutil/ self-signed certificate and fingerprint pinning
@@ -172,11 +172,17 @@ On the wire, a relayed request is identified by the authenticated tunnel rather
 than by a synthetic header. Internal headers are `X-Fluffle-Moved` (a quota
 move), `X-Fluffle-Owner`/`Epoch`/`Home` (the session's owner and its failover
 generation), `X-Fluffle-Served-By`/`Want-Served-By` (the account that really
-served it), and `X-Fluffle-Hop`/`From` on a hub-peer egress. They are stripped
-before anything reaches an upstream or a client, and a client cannot forge one
-to steer routing. The old `X-Trinity-*` names are still read and written while
-older nodes are connected. Remove the legacy names once every node runs this
-build.
+served it), `X-Fluffle-Serve-Local` (the hub asks the entry node to serve this
+request itself), and `X-Fluffle-Hop`/`From` on a hub-peer egress. They are
+stripped before anything reaches an upstream or a client, and a client cannot
+forge one to steer routing. The old `X-Trinity-*` names are still read and
+written while older nodes are connected. Remove the legacy names once every
+node runs this build.
+
+`GET /status` advertises `serveLocal` on a node that understands the hand-back.
+A hub only sends `X-Fluffle-Serve-Local` to a source that advertises it; when an
+older source is drawn, it is left out of the re-draw, so a rolling upgrade never
+receives a header it cannot interpret.
 
 The `provider` block is a clean break from the old top-level `upstream` and
 `path_prefix`. Update the binary and every config together: an old binary

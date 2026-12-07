@@ -131,13 +131,16 @@ func (rec *sessionRecord) markAccountChange(conversation, oldOwner string) {
 type NodeRouter struct {
 	Local         string
 	TargetPct     float64
-	Policy        health.Policy
 	Cache         *health.Cache
 	LocalStatus   func(ctx context.Context) (health.Status, bool)
 	Links         []*HubLink
 	SessionHeader string
 	// Rnd is uniform in [0,1), injectable for tests.
 	Rnd func() float64
+	// probeTimeout bounds one hub's status probe while a new session's owner
+	// is drawn. Zero means statusProbeTimeout; tests lower it to keep a
+	// deliberately blocked probe short.
+	probeTimeout time.Duration
 
 	mu         sync.Mutex
 	sessions   map[string]*sessionRecord
@@ -146,6 +149,11 @@ type NodeRouter struct {
 	lastOrder  []string // conversations in the order lastTokens first saw them
 	boot       string
 }
+
+// statusProbeTimeout is how long one hub's status probe may take during a new
+// session's owner draw. Probes run concurrently, so a slow hub cannot starve
+// the others and the whole draw waits at most this long.
+const statusProbeTimeout = 3 * time.Second
 
 // lastTokensCap bounds the per-conversation baseline map. Subagents add one
 // conversation each, so it would otherwise grow for the life of the tunnel.
@@ -161,11 +169,12 @@ const servedCap = 64
 // more conversations than the hint map keeps.
 const stateCap = 256
 
-func NewNodeRouter(local string, links []*HubLink, target float64, policy health.Policy, localStatus func(context.Context) (health.Status, bool)) *NodeRouter {
+// NewNodeRouter builds a router. The policy argument is kept for callers that
+// still pass the legacy move knobs; weighted placement no longer reads it.
+func NewNodeRouter(local string, links []*HubLink, target float64, _ health.Policy, localStatus func(context.Context) (health.Status, bool)) *NodeRouter {
 	return &NodeRouter{
 		Local:       local,
 		TargetPct:   target,
-		Policy:      policy,
 		Cache:       health.NewCache(20 * time.Minute),
 		LocalStatus: localStatus,
 		Links:       links,
@@ -371,15 +380,26 @@ func (r *NodeRouter) pickOwner(ctx context.Context) (string, bool) {
 		return "", false
 	}
 	now := time.Now()
-	// A status probe must not delay a new session for the whole placement
-	// budget; a link that does not answer in time is simply weighted low.
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	var cands []placementCandidate
-	for _, id := range ids {
-		s, ok := r.statusOf(probeCtx, id)
-		cands = append(cands, placementCandidate{ID: id, Status: s, Known: ok})
+	// Probe each hub with its own bound and all at once: a status endpoint
+	// that hangs cannot spend the budget of the hubs after it, and the whole
+	// draw waits for at most one probe timeout.
+	limit := r.probeTimeout
+	if limit <= 0 {
+		limit = statusProbeTimeout
 	}
+	cands := make([]placementCandidate, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		go func(i int, id string) {
+			defer wg.Done()
+			probeCtx, cancel := context.WithTimeout(ctx, limit)
+			defer cancel()
+			s, ok := r.statusOf(probeCtx, id)
+			cands[i] = placementCandidate{ID: id, Status: s, Known: ok}
+		}(i, id)
+	}
+	wg.Wait()
 	assignPlacementWeights(cands, r.TargetPct, now)
 	return cands[pickPlacement(cands, r.rnd())].ID, true
 }

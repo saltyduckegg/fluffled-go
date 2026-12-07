@@ -158,6 +158,86 @@ func TestHubPlacementDoublesHighestPace(t *testing.T) {
 	}
 }
 
+// AC1: a slow status endpoint must not consume the probe budget of the hubs
+// after it; each probe is bounded on its own and they run concurrently.
+func TestPickOwnerProbesHubsIndependently(t *testing.T) {
+	var slowProbes, fastProbes int32
+	slow := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&slowProbes, 1)
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})}
+	fast := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		atomic.AddInt32(&fastProbes, 1)
+		return statusResponse(5, 0.90), nil
+	})}
+	r := NewNodeRouter("node", []*HubLink{slow, fast}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.50, 0.50), true })
+	r.Rnd = func() float64 { return 0 }
+	r.probeTimeout = 100 * time.Millisecond
+
+	start := time.Now()
+	owner, ok := r.pickOwner(context.Background())
+	if !ok || owner != "hub-b" {
+		t.Fatalf("owner = %q, %v; want the fast hub with the highest pace", owner, ok)
+	}
+	if got := atomic.LoadInt32(&slowProbes); got != 1 {
+		t.Fatalf("slow hub probes = %d; want it attempted once", got)
+	}
+	if got := atomic.LoadInt32(&fastProbes); got != 1 {
+		t.Fatalf("fast hub probes = %d; want it attempted once", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("owner draw took %s; a slow hub must not add its timeout per hub", elapsed)
+	}
+}
+
+// AC3: when the hub's draw picks the request source, the hub answers 409 with
+// the serve-local header instead of relaying the request back.
+func TestHubRouteAnswersServeLocalForSource(t *testing.T) {
+	now := time.Now()
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	e := newEdge(t, "hub", up.srv.URL)
+
+	sess := &tunnel.Session{}
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		targetPct: 0.90,
+		status:    hubStatus(0.99, 0.01),
+		Rnd:       func() float64 { return 0 },
+		affinity:  map[string]string{},
+		cached: map[string]statusEntry{
+			"laptop": {s: statusAt(0.05, 0.90), serveLocal: true, at: now},
+		},
+		priority:  []string{"laptop"},
+		bySession: map[*tunnel.Session]string{sess: "laptop"},
+		edge:      e,
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("X-Opencode-Session", "s")
+	rec := httptest.NewRecorder()
+
+	h.route(rec, req, sess)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d body = %q; want 409", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get(edge.HeaderServeLocal); got != "1" {
+		t.Fatalf("%s = %q; want 1", edge.HeaderServeLocal, got)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("body = %q; the hub must not write a body for a local answer", rec.Body.String())
+	}
+	h.mu.Lock()
+	got := h.affinity["s"]
+	h.mu.Unlock()
+	if got != "laptop" {
+		t.Fatalf("affinity = %q; want the source remembered as owner", got)
+	}
+}
+
 // AC5: an older source cannot interpret the serve-local answer, so the hub
 // re-draws without it and serves another account normally.
 func TestHubRedrawsWhenSourceCannotServeLocally(t *testing.T) {

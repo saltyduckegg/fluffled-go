@@ -364,7 +364,7 @@ func TestCompactionKeepsLocalAndServesCompactedBody(t *testing.T) {
 }
 
 // AC6: a compaction draw that picks a remote account summarizes once and sends
-// the summary to that account.
+// the summary to that account. The local account is usable but loses the draw.
 func TestCompactionMovesAndSummarizesToRemote(t *testing.T) {
 	var calls int32
 	comp := countingCompactor(t, &calls)
@@ -373,7 +373,8 @@ func TestCompactionMovesAndSummarizesToRemote(t *testing.T) {
 		{ID: "node-c", Kind: config.KindNode, Token: "nca"},
 	}, comp)
 	a.hub.Rnd = func() float64 { return 0 } // node-c has the highest pace
-	laptop := newNodeRig(t, "laptop", 0.99, 0.01, hubConn{a, "la"})
+	laptop := newNodeRig(t, "laptop", 0.85, 0.50, hubConn{a, "la"})
+	laptop.router.Rnd = func() float64 { return 0.5 } // the usable local account loses to the hub
 	nodeC := newNodeRig(t, "node-c", 0.10, 0.90, hubConn{a, "nca"})
 
 	const session = "ses_remote_compaction_0011223344"

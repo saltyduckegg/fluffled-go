@@ -1101,18 +1101,14 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 
 	// A new session may be placed on the entry node itself: the hub's pool
 	// includes its source. The node then serves it locally instead of the hub
-	// relaying it back. A moved request keeps skipping the source, because
-	// serving it there would hand a second account the raw prefix.
-	skip := source
-	if !moved {
-		skip = ""
-	}
-	p, ok := h.bestNodePlacementExcept(r.Context(), skip, session, conversation)
+	// relaying it back. A moved request never reaches this block; placeMoved
+	// skips the source there.
+	p, ok := h.bestNodePlacementExcept(r.Context(), "", session, conversation)
 	if !ok {
 		poolFull(w)
 		return
 	}
-	if !moved && source != "" && p.Node == source {
+	if source != "" && p.Node == source {
 		if p.Entry.serveLocal {
 			h.remember(placement, p.Node)
 			log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=source node; serving locally",
