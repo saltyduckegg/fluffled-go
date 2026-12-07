@@ -67,7 +67,11 @@ func (f *Fallback) Summarize(ctx context.Context, text string) (string, error) {
 		return "", err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.Base+f.PathPrefix+"/chat/completions", bytes.NewReader(body))
+	// The hub provider's path_prefix precedes the client's API path, and the
+	// OpenAI-compatible client path is /v1/chat/completions. The edge joins the
+	// same three parts (base + path_prefix + request path), so the fallback
+	// must keep the /v1 segment to reach the same endpoint.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.Base+f.PathPrefix+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}

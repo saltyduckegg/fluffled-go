@@ -58,7 +58,7 @@ func TestGoFallbackRequestShape(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("fallback calls = %d, want 1", calls.Load())
 	}
-	if method != http.MethodPost || path != "/edge/chat/completions" {
+	if method != http.MethodPost || path != "/edge/v1/chat/completions" {
 		t.Fatalf("request = %s %s", method, path)
 	}
 	if auth != "Bearer GO-KEY" {
@@ -183,5 +183,25 @@ func TestGoFallbackUsesItsOwnLimit(t *testing.T) {
 		if !strings.Contains(string(out), fmt.Sprintf("GO-%d", i)) {
 			t.Fatalf("joined summary lacks part %d: %s", i, out)
 		}
+	}
+}
+
+// The hub provider's path prefix sits before the client's /v1 API path, exactly
+// as the edge joins it. A deployed prefix such as /inference/go/openai must
+// yield /inference/go/openai/v1/chat/completions, not .../openai/chat/completions.
+func TestGoFallbackKeepsTheV1ChatPath(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"GO"}}]}`)
+	}))
+	defer srv.Close()
+
+	fb := NewFallback(srv.URL, "/inference/go/openai", "hy4-flash", "Authorization", "Bearer go", nil, 500_000)
+	if _, err := fb.Summarize(context.Background(), "text"); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/inference/go/openai/v1/chat/completions" {
+		t.Fatalf("fallback path = %q, want /inference/go/openai/v1/chat/completions", gotPath)
 	}
 }

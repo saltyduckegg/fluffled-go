@@ -560,7 +560,9 @@ and a hub-peer egress are never summarized.
   `"go_fallback": {"enabled": false}` for strict privacy; a moved request is
   then refused with `503` instead of reaching the Go account. The fallback uses
   `go_fallback.max_input_tokens` and the hub `provider` block's base URL, path
-  prefix, auth header/scheme and extra headers.
+  prefix, auth header/scheme and extra headers, and posts to
+  `<base_url><path_prefix>/v1/chat/completions` - the same path the edge uses
+  for a client's `/v1/chat/completions` request.
 - `cache_size` bounds that cache. When it is full the least recently used
   conversation is dropped, so memory does not grow with the number of
   conversations.
