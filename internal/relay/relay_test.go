@@ -436,8 +436,9 @@ func TestHubRefusesMovedWhenQuotaIsLow(t *testing.T) {
 	defer srv.Close()
 
 	h := &Hub{compactor: compact.NewManager(
-		compact.Config{QuotaFloor: 0.2, KeepRecent: 2},
-		compact.NewClient(srv.URL, "k", "m"),
+		compact.Config{KeepRecent: 2},
+		[]compact.Provider{{Name: "p1", Client: compact.NewClient(srv.URL, "k", "m"), QuotaFloor: 0.2}},
+		nil,
 	)}
 	in := []byte(`{"model":"m","messages":[{"role":"user","content":"a"},{"role":"user","content":"b"},{"role":"user","content":"c"},{"role":"user","content":"d"}]}`)
 	rec := httptest.NewRecorder()
@@ -463,8 +464,9 @@ func TestHubRefusesMovedWhenSummaryFails(t *testing.T) {
 	defer srv.Close()
 
 	h := &Hub{compactor: compact.NewManager(
-		compact.Config{QuotaFloor: 0.2, KeepRecent: 2},
-		compact.NewClient(srv.URL, "k", "m"),
+		compact.Config{KeepRecent: 2},
+		[]compact.Provider{{Name: "p1", Client: compact.NewClient(srv.URL, "k", "m"), QuotaFloor: 0.2}},
+		nil,
 	)}
 	in := []byte(`{"model":"m","messages":[{"role":"user","content":"a"},{"role":"user","content":"b"},{"role":"user","content":"c"},{"role":"user","content":"d"}]}`)
 	rec := httptest.NewRecorder()

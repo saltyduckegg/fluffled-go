@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/saltyduckegg/fluffled-go/internal/secret"
@@ -493,7 +494,12 @@ func TestExampleConfigsParse(t *testing.T) {
 			t.Fatal(err)
 		}
 		if c.Compact != nil {
-			c.Compact.KeyFile = key
+			if c.Compact.KeyFile != "" {
+				c.Compact.KeyFile = key
+			}
+			for i := range c.Compact.Providers {
+				c.Compact.Providers[i].KeyFile = key
+			}
 		}
 		c.KeyFile = key
 		c.applyDefaults()
@@ -540,5 +546,170 @@ func TestNetworkFamilyDefaultsAndValidation(t *testing.T) {
 	c.Network.Family = "ipx"
 	if err := c.validate(); err == nil {
 		t.Fatal("network.family ipx was accepted")
+	}
+}
+
+func writeKeyFile(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// AC9: the old single-provider block still resolves, and go_fallback defaults
+// on without changing the legacy values.
+func TestCompactLegacyProvider(t *testing.T) {
+	dir := t.TempDir()
+	key := writeKeyFile(t, dir, "minimax.txt", "legacy-key\n")
+	floor := 0.25
+	c := &Compact{
+		Base:       "https://summariser.example.com/v1",
+		Model:      "legacy-model",
+		KeyFile:    key,
+		QuotaFloor: &floor,
+		MaxInput:   1234,
+		KeepRecent: 4,
+		CacheSize:  8,
+	}
+	c.applyDefaults()
+
+	providers := c.Resolve()
+	if len(providers) != 1 {
+		t.Fatalf("Resolve returned %d providers, want 1", len(providers))
+	}
+	p := providers[0]
+	if p.Name != "default" || p.Base != c.Base || p.Model != c.Model || p.KeyFile != key {
+		t.Fatalf("provider = %+v", p)
+	}
+	if p.Floor() != 0.25 || p.MaxInput != 1234 {
+		t.Fatalf("provider tuning = floor %v, max %d", p.Floor(), p.MaxInput)
+	}
+	g := c.EffectiveGoFallback()
+	if g.Enabled == nil || !*g.Enabled {
+		t.Fatal("omitted go_fallback is not enabled")
+	}
+	if g.Model != "hy4-flash" || g.MaxInput != 500_000 {
+		t.Fatalf("go fallback defaults = %+v", g)
+	}
+
+	disabled := false
+	c.GoFallback = &GoFallback{Enabled: &disabled}
+	c.applyDefaults()
+	if g := c.EffectiveGoFallback(); g.Enabled == nil || *g.Enabled {
+		t.Fatal("explicit enabled:false was not preserved")
+	}
+
+	c.GoFallback = &GoFallback{Model: "other-model"}
+	c.applyDefaults()
+	if g := c.EffectiveGoFallback(); g.Model != "other-model" || g.MaxInput != 500_000 {
+		t.Fatalf("model override = %+v", g)
+	}
+
+	zero := 0.0
+	c.QuotaFloor = &zero
+	if got := c.Resolve()[0].Floor(); got != 0 {
+		t.Fatalf("quota_floor 0 resolved to %v, want 0 (skip probe)", got)
+	}
+
+	var absent Config
+	absent.applyDefaults()
+	if absent.Compact != nil {
+		t.Fatal("an absent compact block became non-nil")
+	}
+}
+
+// AC13: provider validation rejects every ambiguous or incomplete shape and
+// names the offending field.
+func TestCompactProviderValidation(t *testing.T) {
+	dir := t.TempDir()
+	key := writeKeyFile(t, dir, "key.txt", "k\n")
+	missing := filepath.Join(dir, "missing.txt")
+	floor := 0.2
+
+	valid := func() *Compact {
+		return &Compact{Providers: []CompactProvider{{
+			Name: "minimax", Base: "https://api.example.com/v1", Model: "m",
+			KeyFile: key, QuotaFloor: &floor, MaxInput: 500_000,
+		}}}
+	}
+	if err := valid().validate(); err != nil {
+		t.Fatalf("valid provider rejected: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		edit func(*Compact)
+		want string
+	}{
+		{"duplicate name", func(c *Compact) { c.Providers = append(c.Providers, c.Providers[0]) }, "more than once"},
+		{"empty name", func(c *Compact) { c.Providers[0].Name = "" }, "name is required"},
+		{"missing base", func(c *Compact) { c.Providers[0].Base = "" }, "base is required"},
+		{"missing model", func(c *Compact) { c.Providers[0].Model = "" }, "model is required"},
+		{"missing key_file", func(c *Compact) { c.Providers[0].KeyFile = "" }, "key_file is required"},
+		{"nonexistent key", func(c *Compact) { c.Providers[0].KeyFile = missing }, "key_file"},
+		{"negative floor", func(c *Compact) { f := -0.1; c.Providers[0].QuotaFloor = &f }, "quota_floor"},
+		{"floor above one", func(c *Compact) { f := 1.1; c.Providers[0].QuotaFloor = &f }, "quota_floor"},
+		{"negative max input", func(c *Compact) { c.Providers[0].MaxInput = -1 }, "max_input_tokens"},
+		{"providers plus base", func(c *Compact) { c.Base = "https://x.example.com" }, "mutually exclusive"},
+		{"providers plus model", func(c *Compact) { c.Model = "m" }, "mutually exclusive"},
+		{"providers plus key_file", func(c *Compact) { c.KeyFile = key }, "mutually exclusive"},
+		{"providers plus quota_floor", func(c *Compact) { f := 0.1; c.QuotaFloor = &f }, "mutually exclusive"},
+		{"providers plus max_input", func(c *Compact) { c.MaxInput = 1 }, "mutually exclusive"},
+		{"empty compact block", func(c *Compact) { *c = Compact{} }, "providers"},
+		{"negative fallback limit", func(c *Compact) { c.GoFallback = &GoFallback{MaxInput: -1} }, "go_fallback.max_input_tokens"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := valid()
+			tc.edit(c)
+			err := c.validate()
+			if err == nil {
+				t.Fatalf("accepted an invalid config")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not name %q", err, tc.want)
+			}
+		})
+	}
+
+	defaulted := valid()
+	defaulted.Providers[0].MaxInput = 0
+	if err := defaulted.validate(); err != nil {
+		t.Fatalf("max_input_tokens 0 should default: %v", err)
+	}
+	if got := defaulted.Resolve()[0].MaxInput; got != 500_000 {
+		t.Fatalf("max_input_tokens 0 resolved to %d", got)
+	}
+}
+
+// AC14: every provider key is read through ReadSecret, so sealed files work
+// and the result stays in chain order.
+func TestCompactProviderKeysSealed(t *testing.T) {
+	dir := t.TempDir()
+	plain := writeKeyFile(t, dir, "plain.txt", "plain-key\n")
+	sealedBytes, err := secret.Encrypt("sealed-key", "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := writeKeyFile(t, dir, "sealed.txt", string(sealedBytes))
+	c := &Compact{Providers: []CompactProvider{
+		{Name: "plain", Base: "https://a.example.com", Model: "m", KeyFile: plain},
+		{Name: "sealed", Base: "https://b.example.com", Model: "m", KeyFile: sealed},
+	}}
+
+	t.Setenv(PassphraseEnv, "pass")
+	keys, err := c.ProviderKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 || keys[0] != "plain-key" || keys[1] != "sealed-key" {
+		t.Fatalf("keys = %v", keys)
+	}
+
+	t.Setenv(PassphraseEnv, "")
+	if _, err := c.ProviderKeys(); err == nil {
+		t.Fatal("a sealed key without the passphrase was accepted")
 	}
 }

@@ -66,6 +66,15 @@ func (s *Store) AddReport(r meter.Report) {
 	s.spend.LastAt = time.Now().Format(time.RFC3339)
 }
 
+// Compact is the last compaction chain outcome. A hub with no compactor omits
+// it from the view.
+type Compact struct {
+	LastProvider string `json:"lastProvider"`
+	Fallback     bool   `json:"fallback"`
+	LastError    string `json:"lastError"`
+	LastAt       string `json:"lastAt"`
+}
+
 type view struct {
 	ID         string         `json:"id,omitempty"`
 	Role       string         `json:"role,omitempty"`
@@ -79,6 +88,7 @@ type view struct {
 	ServeLocal bool           `json:"serveLocal,omitempty"`
 	Windows    meter.Snapshot `json:"windows"`
 	Spend      Spend          `json:"spend"`
+	Compact    *Compact       `json:"compact,omitempty"`
 }
 
 // Options adds this process's identity to the status view. KeyID stays the
@@ -87,6 +97,8 @@ type Options struct {
 	ID       string
 	Role     string
 	Draining func() bool
+	// Compact reports the last compaction chain outcome. Nil omits the object.
+	Compact func() *Compact
 }
 
 // Handler returns the status endpoint.
@@ -114,6 +126,10 @@ func HandlerWithOptions(opts Options, keyID string, st *Store) http.HandlerFunc 
 		v.Error = st.lastErr
 		v.Spend = st.spend
 		st.mu.RUnlock()
+
+		if opts.Compact != nil {
+			v.Compact = opts.Compact()
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)

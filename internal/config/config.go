@@ -78,17 +78,253 @@ type Hub struct {
 	ClientKey  string `json:"client_key,omitempty"`
 }
 
+// Defaults shared by every configured compaction provider.
+const (
+	DefaultCompactQuotaFloor = 0.20
+	DefaultCompactMaxInput   = 500_000
+	DefaultCompactKeepRecent = 8
+	DefaultCompactCacheSize  = 256
+	// DefaultGoFallbackModel is the model the hub's own Go account serves.
+	DefaultGoFallbackModel = "hy4-flash"
+)
+
+// CompactProvider is one summariser in the ordered chain. The first provider
+// whose quota allows it and whose summary succeeds ends the chain.
+type CompactProvider struct {
+	// Name labels the provider in logs and status. It must be non-empty and
+	// unique within the chain.
+	Name string `json:"name"`
+	// Base is the upstream URL root, without a path.
+	Base string `json:"base"`
+	// Model is the summariser model name.
+	Model string `json:"model"`
+	// KeyFile holds this provider's credential, one line.
+	KeyFile string `json:"key_file"`
+	// QuotaFloor is the lowest five-hour percentage worth using. Omitted
+	// defaults to 0.20; an explicit 0 skips the quota probe.
+	QuotaFloor *float64 `json:"quota_floor,omitempty"`
+	// MaxInput caps one summarisation call; longer text is split. Omitted or
+	// 0 defaults to 500000.
+	MaxInput int `json:"max_input_tokens,omitempty"`
+}
+
+// GoFallback configures the last resort: this hub's own Go key and model.
+type GoFallback struct {
+	// Enabled defaults to true when the field is omitted.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Model defaults to hy4-flash.
+	Model string `json:"model,omitempty"`
+	// MaxInput caps one fallback call; omitted or 0 defaults to 500000.
+	MaxInput int `json:"max_input_tokens,omitempty"`
+}
+
 // Compact configures summarising a conversation that moves to another key.
-// Only the hub needs it.
+// Only the hub needs it. Providers is the ordered chain; the legacy
+// base/model/key_file form still resolves to one provider named "default".
 type Compact struct {
-	Base       string  `json:"base"`
-	Model      string  `json:"model"`
-	KeyFile    string  `json:"key_file"`
-	QuotaFloor float64 `json:"quota_floor"`
-	MaxInput   int     `json:"max_input_tokens"`
-	KeepRecent int     `json:"keep_recent"`
+	Providers  []CompactProvider `json:"providers,omitempty"`
+	GoFallback *GoFallback       `json:"go_fallback,omitempty"`
+
+	// Legacy single-provider form; mutually exclusive with Providers.
+	Base       string   `json:"base,omitempty"`
+	Model      string   `json:"model,omitempty"`
+	KeyFile    string   `json:"key_file,omitempty"`
+	QuotaFloor *float64 `json:"quota_floor,omitempty"`
+	MaxInput   int      `json:"max_input_tokens,omitempty"`
+
+	KeepRecent int `json:"keep_recent,omitempty"`
 	// CacheSize is how many conversation summaries are kept before the oldest goes.
-	CacheSize int `json:"cache_size"`
+	CacheSize int `json:"cache_size,omitempty"`
+}
+
+// Floor is the effective quota floor; an omitted value defaults to 0.20.
+func (p CompactProvider) Floor() float64 {
+	if p.QuotaFloor == nil {
+		return DefaultCompactQuotaFloor
+	}
+	return *p.QuotaFloor
+}
+
+func (p *CompactProvider) applyDefaults() {
+	if p.QuotaFloor == nil {
+		floor := DefaultCompactQuotaFloor
+		p.QuotaFloor = &floor
+	}
+	if p.MaxInput == 0 {
+		p.MaxInput = DefaultCompactMaxInput
+	}
+}
+
+func (g *GoFallback) applyDefaults() {
+	if g.Enabled == nil {
+		enabled := true
+		g.Enabled = &enabled
+	}
+	if g.Model == "" {
+		g.Model = DefaultGoFallbackModel
+	}
+	if g.MaxInput == 0 {
+		g.MaxInput = DefaultCompactMaxInput
+	}
+}
+
+func (c *Compact) applyDefaults() {
+	for i := range c.Providers {
+		c.Providers[i].applyDefaults()
+	}
+	if c.GoFallback == nil {
+		c.GoFallback = &GoFallback{}
+	}
+	c.GoFallback.applyDefaults()
+}
+
+// EffectiveGoFallback returns the fallback with its defaults applied, without
+// mutating the configuration. An omitted block means enabled.
+func (c *Compact) EffectiveGoFallback() GoFallback {
+	var g GoFallback
+	if c != nil && c.GoFallback != nil {
+		g = *c.GoFallback
+	}
+	g.applyDefaults()
+	return g
+}
+
+// legacyFieldsSet reports whether any single-provider field is present. An
+// explicit zero quota_floor and a non-zero max_input_tokens both count.
+func (c *Compact) legacyFieldsSet() bool {
+	return c.Base != "" || c.Model != "" || c.KeyFile != "" ||
+		c.QuotaFloor != nil || c.MaxInput != 0
+}
+
+// Resolve returns the ordered provider chain, applying defaults. The legacy
+// single-provider form yields one provider named "default"; absent providers
+// and legacy fields yield nil.
+func (c *Compact) Resolve() []CompactProvider {
+	if c == nil {
+		return nil
+	}
+	if len(c.Providers) > 0 {
+		out := make([]CompactProvider, len(c.Providers))
+		copy(out, c.Providers)
+		for i := range out {
+			out[i].applyDefaults()
+		}
+		return out
+	}
+	if !c.legacyFieldsSet() {
+		return nil
+	}
+	p := CompactProvider{
+		Name:       "default",
+		Base:       c.Base,
+		Model:      c.Model,
+		KeyFile:    c.KeyFile,
+		QuotaFloor: c.QuotaFloor,
+		MaxInput:   c.MaxInput,
+	}
+	p.applyDefaults()
+	return []CompactProvider{p}
+}
+
+// ProviderKeys reads every provider's credential in chain order. Plain and
+// sealed files are both accepted, so a hub can rotate one provider at a time.
+func (c *Compact) ProviderKeys() ([]string, error) {
+	providers := c.Resolve()
+	keys := make([]string, 0, len(providers))
+	for _, p := range providers {
+		key, err := ReadSecret(p.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("compact.providers %q: %w", p.Name, err)
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
+}
+
+// validate checks the configured chain or the legacy single provider.
+func (c *Compact) validate() error {
+	if c == nil {
+		return nil
+	}
+	if len(c.Providers) > 0 {
+		if c.legacyFieldsSet() {
+			return fmt.Errorf("compact.providers and the legacy compact base/model/key_file/quota_floor/max_input_tokens are mutually exclusive")
+		}
+		seen := make(map[string]bool, len(c.Providers))
+		for i := range c.Providers {
+			p := c.Providers[i]
+			field := fmt.Sprintf("compact.providers[%d]", i)
+			if p.Name == "" {
+				return fmt.Errorf("%s.name is required", field)
+			}
+			if seen[p.Name] {
+				return fmt.Errorf("%s.name %q is configured more than once", field, p.Name)
+			}
+			seen[p.Name] = true
+			if p.Base == "" {
+				return fmt.Errorf("%s.base is required", field)
+			}
+			if err := validateCompactBase(p.Base); err != nil {
+				return fmt.Errorf("%s.base: %w", field, err)
+			}
+			if p.Model == "" {
+				return fmt.Errorf("%s.model is required", field)
+			}
+			if p.KeyFile == "" {
+				return fmt.Errorf("%s.key_file is required", field)
+			}
+			if _, err := os.Stat(p.KeyFile); err != nil {
+				return fmt.Errorf("%s.key_file: %w", field, err)
+			}
+			if floor := p.Floor(); floor < 0 || floor > 1 {
+				return fmt.Errorf("%s.quota_floor must be between 0 and 1, got %v", field, floor)
+			}
+			if p.MaxInput < 0 {
+				return fmt.Errorf("%s.max_input_tokens must not be negative, got %d", field, p.MaxInput)
+			}
+		}
+	} else {
+		if !c.legacyFieldsSet() {
+			return fmt.Errorf("compact needs providers or the legacy base, model and key_file")
+		}
+		if c.Base == "" {
+			return fmt.Errorf("compact.base is required")
+		}
+		if err := validateCompactBase(c.Base); err != nil {
+			return fmt.Errorf("compact.base: %w", err)
+		}
+		if c.Model == "" {
+			return fmt.Errorf("compact.model is required")
+		}
+		if c.KeyFile == "" {
+			return fmt.Errorf("compact.key_file is required")
+		}
+		if _, err := os.Stat(c.KeyFile); err != nil {
+			return fmt.Errorf("compact.key_file: %w", err)
+		}
+		if c.QuotaFloor != nil && (*c.QuotaFloor < 0 || *c.QuotaFloor > 1) {
+			return fmt.Errorf("compact.quota_floor must be between 0 and 1, got %v", *c.QuotaFloor)
+		}
+		if c.MaxInput < 0 {
+			return fmt.Errorf("compact.max_input_tokens must not be negative, got %d", c.MaxInput)
+		}
+	}
+	if c.GoFallback != nil && c.GoFallback.MaxInput < 0 {
+		return fmt.Errorf("compact.go_fallback.max_input_tokens must not be negative, got %d", c.GoFallback.MaxInput)
+	}
+	return nil
+}
+
+// validateCompactBase accepts an absolute http(s) URL with no query or
+// fragment. A path such as /v1 is allowed: a compact provider has no separate
+// path prefix, and legacy configurations already point at .../v1.
+func validateCompactBase(base string) error {
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("must be an absolute http(s) URL with no query or fragment, got %q", base)
+	}
+	return nil
 }
 
 // Provider describes the upstream an OpenAI-compatible client talks to. Every
@@ -306,6 +542,9 @@ func (c *Config) applyDefaults() {
 		c.SessionStateFile = "session-state.jsonl"
 	}
 	c.applyHubDefaults()
+	if c.Compact != nil {
+		c.Compact.applyDefaults()
+	}
 	c.ClientIdentity.applyDefaults()
 	if c.Network.Family == "" {
 		c.Network.Family = DefaultNetworkFamily
@@ -546,13 +785,8 @@ func (c *Config) validate() error {
 			return fmt.Errorf("client_ca: %w", err)
 		}
 	}
-	if c.Compact != nil {
-		if c.Compact.Base == "" || c.Compact.Model == "" || c.Compact.KeyFile == "" {
-			return fmt.Errorf("compact needs base, model and key_file")
-		}
-		if _, err := os.Stat(c.Compact.KeyFile); err != nil {
-			return fmt.Errorf("compact.key_file: %w", err)
-		}
+	if err := c.Compact.validate(); err != nil {
+		return err
 	}
 	if err := c.ClientIdentity.validate(); err != nil {
 		return fmt.Errorf("client_identity: %w", err)
