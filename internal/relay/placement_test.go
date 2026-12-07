@@ -2,16 +2,19 @@ package relay
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/edge"
 	"github.com/saltyduckegg/fluffled-go/internal/health"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
 func TestPlacementWeightsDoubleHighestPace(t *testing.T) {
@@ -152,5 +155,96 @@ func TestHubPlacementDoublesHighestPace(t *testing.T) {
 	got, ok := h.bestNodeExcept(context.Background(), "", "s", "c")
 	if !ok || got != "node-c" {
 		t.Fatalf("placement = %q, %v; want node-c with the highest pace and double weight", got, ok)
+	}
+}
+
+// AC5: an older source cannot interpret the serve-local answer, so the hub
+// re-draws without it and serves another account normally.
+func TestHubRedrawsWhenSourceCannotServeLocally(t *testing.T) {
+	now := time.Now()
+	up := newUpstream(http.StatusOK)
+	defer up.srv.Close()
+	e := newEdge(t, "hub", up.srv.URL)
+
+	var remoteRequests int32
+	sess := &tunnel.Session{}
+	h := &Hub{
+		ID:        "hub",
+		KeyID:     "hub",
+		targetPct: 0.90,
+		status:    hubStatus(0.99, 0.01),
+		Rnd:       func() float64 { return 0 },
+		affinity:  map[string]string{},
+		cached: map[string]statusEntry{
+			"laptop": {s: statusAt(0.05, 0.90), serveLocal: false, at: now},
+			"node-c": {s: statusAt(0.60, 0.50), serveLocal: true, at: now},
+		},
+		priority: []string{"laptop", "node-c"},
+		links: map[string]*link{"node-c": {tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			atomic.AddInt32(&remoteRequests, 1)
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("remote"))}, nil
+		})}},
+		bySession: map[*tunnel.Session]string{sess: "laptop"},
+		edge:      e,
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("X-Opencode-Session", "s")
+	rec := httptest.NewRecorder()
+
+	h.route(rec, req, sess)
+
+	if rec.Code != http.StatusOK || rec.Body.String() != "remote" {
+		t.Fatalf("status = %d body = %q; want the remote account to serve", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get(edge.HeaderServeLocal); got != "" {
+		t.Fatalf("serve-local header = %q; an old source must not receive it", got)
+	}
+	if got := atomic.LoadInt32(&remoteRequests); got != 1 {
+		t.Fatalf("remote requests = %d; want the re-draw to serve node-c", got)
+	}
+}
+
+// AC7: a quota move leaves the spent local account and draws the remaining
+// hubs by pace weight.
+func TestFailoverDrawsHubByWeightAndLeavesLocal(t *testing.T) {
+	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(5, 0.90), nil
+	})}
+	linkB := &HubLink{ID: "hub-b", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return statusResponse(50, 0.05), nil
+	})}
+	r := NewNodeRouter("node", []*HubLink{linkA, linkB}, 0.90, health.DefaultPolicy(),
+		func(context.Context) (health.Status, bool) { return statusAt(0.50, 0.05), true })
+	r.SessionHeader = "X-Opencode-Session"
+	r.Cache.Put("hub-a", statusAt(0.05, 0.90))
+	r.Cache.Put("hub-b", statusAt(0.50, 0.05))
+	i := 0
+	r.Rnd = func() float64 {
+		i++
+		return float64(i%1000) / 1000
+	}
+
+	const draws = 1000
+	counts := map[string]int{}
+	for n := 0; n < draws; n++ {
+		key := fmt.Sprintf("s%d", n)
+		r.store(key, &sessionRecord{OwnerHub: "", Boot: r.boot, Epoch: 1})
+		next := r.Failover(context.Background(), key, key, false)
+		if next != "hub-a" && next != "hub-b" {
+			t.Fatalf("failover target = %q; want a hub other than the spent local account", next)
+		}
+		counts[next]++
+		if rec, _ := r.snapshot(key); rec.OwnerHub != next {
+			t.Fatalf("record owner = %q; want the drawn hub %q", rec.OwnerHub, next)
+		}
+	}
+	if counts["hub-a"] < 730 || counts["hub-a"] > 880 {
+		t.Fatalf("failover distribution = %v; hub-a should keep its pace-weighted share", counts)
+	}
+	if counts["hub-b"] < 120 || counts["hub-b"] > 270 {
+		t.Fatalf("failover distribution = %v; hub-b should keep its pace share", counts)
+	}
+	if counts["node"] != 0 || counts[""] != 0 {
+		t.Fatalf("failover distribution = %v; the spent local account must not be drawn", counts)
 	}
 }

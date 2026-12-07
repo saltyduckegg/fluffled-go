@@ -551,9 +551,9 @@ func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldP
 	return oldName, oldPace
 }
 
-// targetFor keeps a session where it is while that node has room, and places a
-// new one on the node with the highest pace. skip is the request's source, which
-// must not be selected; passing it here keeps selection and its log single-pass.
+// targetFor keeps a session where it is while that node has room, and draws a
+// new one by pace weight. skip is the request's source, which must not be
+// selected; passing it here keeps selection and its log single-pass.
 func (h *Hub) targetFor(ctx context.Context, session, conversation, skip string) (string, bool) {
 	p, ok := h.targetPlacementFor(ctx, placementKey(session, conversation, false), session, conversation, skip)
 	return p.Node, ok

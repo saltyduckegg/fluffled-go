@@ -268,8 +268,8 @@ func TestAllNodesConnectToBothHubsAndPoolsAreFull(t *testing.T) {
 	}
 }
 
-// A new session's owner is a weighted draw over the local account and the
-// hubs: pace decides the share, and the local account can win.
+// A new session's owner is a weighted draw over the reachable hubs: pace
+// decides the share, and the entry node's own account is not an owner candidate.
 func TestNewSessionOwnerIsWeighted(t *testing.T) {
 	linkA := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return statusResponse(5, 0.9), nil
@@ -300,6 +300,116 @@ func TestNewSessionOwnerIsWeighted(t *testing.T) {
 	}
 	if counts[""] != 0 {
 		t.Fatalf("owner distribution = %v; the local account is not in the hub draw", counts)
+	}
+}
+
+// AC6: a compaction draw that picks the local account keeps the session and
+// serves the client's already-compacted body, without a summary call.
+func TestCompactionKeepsLocalAndServesCompactedBody(t *testing.T) {
+	buf := captureLog(t)
+	var calls int32
+	comp := countingCompactor(t, &calls)
+	a := newHubRig(t, "hub-a", 0.50, 0.90, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "la"},
+	}, comp)
+	laptop := newNodeRig(t, "laptop", 0.05, 0.90, hubConn{a, "la"})
+	laptop.router.Rnd = func() float64 { return 0.01 } // inside the local share
+
+	const session = "ses_local_compaction_0011223344"
+	laptop.router.store(session, &sessionRecord{
+		OwnerHub: "", ServingKey: "laptop", Served: map[string]string{session: "laptop"},
+		ServedOrder: []string{session}, Boot: laptop.router.boot, Epoch: 1, LastSeen: time.Now(),
+	})
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"C1"},{"role":"user","content":"C2"},` +
+		`{"role":"user","content":"C3"}]}`
+
+	laptop.router.mu.Lock()
+	laptop.router.lastTokens[session] = 1_000_000
+	laptop.router.mu.Unlock()
+	peer, moved, blocked := laptop.router.Target(session, session, len(body)/4, false)
+	if peer != "" || moved || blocked {
+		t.Fatalf("Target = %q moved=%v blocked=%v; want the local account", peer, moved, blocked)
+	}
+
+	laptop.router.mu.Lock()
+	laptop.router.lastTokens[session] = 1_000_000
+	laptop.router.mu.Unlock()
+	rec := laptop.do(session, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %q; want the local account to serve", rec.Code, rec.Body.String())
+	}
+	select {
+	case got := <-laptop.up.bodies:
+		if string(got) != body {
+			t.Fatalf("local upstream body = %q; want the client's compacted body", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the local upstream did not serve the request")
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor calls = %d; a local win must not summarize", got)
+	}
+	if !strings.Contains(buf.String(), "kept locally by weighted draw") {
+		t.Fatalf("log = %q; want the local win to be logged", buf.String())
+	}
+	select {
+	case got := <-a.up.bodies:
+		t.Fatalf("hub upstream served %q; the session stayed local", got)
+	default:
+	}
+	if rec, _ := laptop.router.snapshot(session); rec.OwnerHub != "" || rec.Epoch != 1 {
+		t.Fatalf("record = %+v; the session moved off the local account", rec)
+	}
+}
+
+// AC6: a compaction draw that picks a remote account summarizes once and sends
+// the summary to that account.
+func TestCompactionMovesAndSummarizesToRemote(t *testing.T) {
+	var calls int32
+	comp := countingCompactor(t, &calls)
+	a := newHubRig(t, "hub-a", 0.50, 0.90, []config.Peer{
+		{ID: "laptop", Kind: config.KindNode, Token: "la"},
+		{ID: "node-c", Kind: config.KindNode, Token: "nca"},
+	}, comp)
+	a.hub.Rnd = func() float64 { return 0 } // node-c has the highest pace
+	laptop := newNodeRig(t, "laptop", 0.99, 0.01, hubConn{a, "la"})
+	nodeC := newNodeRig(t, "node-c", 0.10, 0.90, hubConn{a, "nca"})
+
+	const session = "ses_remote_compaction_0011223344"
+	laptop.router.store(session, &sessionRecord{
+		OwnerHub: "", ServingKey: "laptop", Served: map[string]string{session: "laptop"},
+		ServedOrder: []string{session}, Boot: laptop.router.boot, Epoch: 1, LastSeen: time.Now(),
+	})
+	laptop.router.mu.Lock()
+	laptop.router.lastTokens[session] = 1_000_000
+	laptop.router.mu.Unlock()
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"PREFIX-1"},{"role":"user","content":"tail-1"},` +
+		`{"role":"user","content":"tail-2"}]}`
+
+	rec := laptop.do(session, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %q; want the moved session to serve", rec.Code, rec.Body.String())
+	}
+	select {
+	case got := <-nodeC.up.bodies:
+		if strings.Contains(string(got), "PREFIX-") || !strings.Contains(string(got), "THE SUMMARY") {
+			t.Fatalf("remote upstream body = %q; want a summary without the original prefix", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the remote upstream did not serve the moved session")
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("compactor calls = %d; want one summary for the move", got)
+	}
+	if rec, _ := laptop.router.snapshot(session); rec.OwnerHub != "hub-a" || !rec.moved(session) {
+		t.Fatalf("record = %+v; want the session moved to hub-a", rec)
+	}
+	select {
+	case got := <-laptop.up.bodies:
+		t.Fatalf("local upstream served %q; the session moved", got)
+	default:
 	}
 }
 
