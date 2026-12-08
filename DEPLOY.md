@@ -748,8 +748,8 @@ Hub A config (`hub B` is symmetric):
   mTLS.
 - `POST /admin/drain` on the loopback listener marks a hub as draining. New
   sessions get `503` with `Retry-After`; existing sessions and hub-peer egress
-  continue. Set `admin_token` to require `X-Admin-Token`, or add `?off=1` to
-  clear the drain.
+  continue. Set `admin_token` to require `X-Admin-Token` on all drain commands.
+  `POST /admin/drain?off=1` clears either drain mode and reopens admissions.
 
 Firewall:
 
@@ -785,10 +785,33 @@ key is still shared.
    build**. An old hub would route a hub egress a second time.
 5. Restart B and A, then add B to laptop's `hubs`; after node-c's second tunnel
    exists, add B there too.
-6. For each later update: drain A, restart A, wait for its node and hub links
-   and its pool entry to return → drain B, restart B → update the nodes.
-   Overall availability is preserved but an in-flight request on the restarting
-   process may fail; the client's next request fails over.
+6. For each later update, check hub B is healthy, then drain A and wait for its
+   in-flight requests as described below. Restart A only after it reports
+   `ready`, then wait for its node and hub links and pool entry to return.
+   Repeat for B, then update the nodes.
+
+On a hub that supports waiting for in-flight requests, call
+`POST /admin/drain?quiesce=1&timeout_seconds=30` on loopback. It immediately
+stops admitting inference on the local listener and both kinds of tunnel. A
+request refused before admission can be safely retried by its node or peer.
+Already admitted responses, including streams, can finish using the current
+process. The default timeout is 30 seconds and the allowed range is 1–600
+seconds. Repeating the command preserves the original deadline.
+
+Poll `GET /admin/drain` on the same listener, sending the configured admin
+token when required. It reports `state`, `inFlight`, and the current
+`deadline` if set. `quiescing` means requests are still in flight. `ready`
+means no admitted requests remain and the hub is safe to restart.
+`timed_out` means the deadline elapsed before the hub was ready. The hub
+stays closed to new inference, and any unfinished streams continue. Keep
+waiting for `inFlight` to reach zero, reopen admission with `POST
+/admin/drain?off=1`, or explicitly choose to restart and cut off any remaining
+requests. `accepting` is normal operation and `draining` means the older
+session-steering mode is active.
+
+For the first upgrade of a hub that only supports the older drain endpoint,
+use `POST /admin/drain` and treat its restart as potentially interrupting
+in-flight requests.
 
 Rollback: remove B from each node's `hubs`; change B back to `role: node` with
 `hub` pointing at A; remove the hub-peer entries from A and B; restart. A
