@@ -1259,9 +1259,14 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	hint := r.Header.Get(edge.HeaderServedBy)
 	home := r.Header.Get(edge.HeaderHome)
 	explicitMoved := edge.Moved(r.Header)
+	journalRequiresMove := false
 	sourceAccount := ""
 	if j := h.PlacementJournal; j != nil {
-		if !j.healthy() || session == "" {
+		if session == "" {
+			refuseMoved(w, "hub placement requires a session or conversation identity")
+			return
+		}
+		if !j.healthy() {
 			refuseMoved(w, "hub placement state unavailable")
 			return
 		}
@@ -1276,14 +1281,14 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			if same && (hint == "" || hint == account) && (home == "" || home == h.SelfID()) {
 				hint = account
 			} else {
-				explicitMoved = true
+				journalRequiresMove = true
 			}
 			newConversation = false
 		} else {
 			newConversation = newConversation && validPlacementDigest(sourceAccount) &&
 				hint == "" && home == "" && r.Header.Get(edge.HeaderOwner) == h.SelfID() &&
 				r.Header.Get(edge.HeaderEpoch) != ""
-			explicitMoved = explicitMoved || !newConversation
+			journalRequiresMove = !newConversation
 			if newConversation && !explicitMoved {
 				r = r.WithContext(context.WithValue(r.Context(), firstPlacementContext{}, true))
 			}
@@ -1296,7 +1301,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// summarized again. A cached summary is reused; an evicted one is rebuilt,
 	// so the new account never receives a raw prefix it has not seen. A new
 	// conversation under the same affinity is still a first placement.
-	moved := explicitMoved || h.sessionMoved(session, conversation)
+	previouslyMoved := explicitMoved || h.sessionMoved(session, conversation)
+	// An unavailable proof can become valid when its account reconnects.
+	// Require a summary for this attempt without recording an unsent move.
+	moved := previouslyMoved || journalRequiresMove
 	// maybe names an account that a failed hinted serve may still have reached
 	// for this conversation even though it did not serve. Serving any other
 	// account must summarize first; serving this one may stay raw.
@@ -1449,7 +1457,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		default:
 			oldKnown = false
 		}
-		h.forget(affinityKey)
+		if previouslyMoved || (home != "" && home != h.SelfID()) {
+			h.forget(affinityKey)
+		}
 		h.placeMoved(w, r, session, conversation, body, source, old, oldKnown, -1)
 		return
 	}
@@ -1803,6 +1813,10 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 		conversation := edge.Conversation(r.Header, h.edge.SessionHeader())
 		if session == "" {
 			session = conversation
+		}
+		if session == "" {
+			refuseMoved(w, "hub placement requires a session or conversation identity")
+			return
 		}
 		// The sending hub owns the placement decision. The terminal envelope
 		// cannot prove that a later raw request is safe on this account.

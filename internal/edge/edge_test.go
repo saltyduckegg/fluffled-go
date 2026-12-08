@@ -158,6 +158,51 @@ func TestSpentPlanFailsOver(t *testing.T) {
 	}
 }
 
+func TestSessionlessRequestStaysOnEntryAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"successful inference", http.StatusOK, `{"model":"fixture"}`},
+		{"spent allowance", http.StatusTooManyRequests, `{"error":{"type":"quota_exceeded"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("Authorization"); got != "Bearer local-key" {
+					t.Errorf("upstream authorization = %q, want the local credential", got)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer up.Close()
+
+			e, err := New(&config.Config{
+				KeyID: "entry", SessionSalt: testSalt,
+				Provider: config.Provider{
+					BaseURL: up.URL, SessionHeader: "X-Session-Id",
+					AuthHeader: "Authorization", AuthScheme: "Bearer",
+				},
+			}, "local-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fwd := &recordingFwd{peer: "hub", failoverTo: "other-hub"}
+			e.Fwd = fwd
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"fixture"}`))
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			if rec.Code != tc.status || rec.Body.String() != tc.body {
+				t.Fatalf("anonymous response = %d %q, want %d %q", rec.Code, rec.Body.String(), tc.status, tc.body)
+			}
+			if fwd.called || fwd.failover {
+				t.Fatalf("anonymous request left its entry account: forward=%v failover=%v", fwd.called, fwd.failover)
+			}
+		})
+	}
+}
+
 // The serving node marks a relayed response with its own id, and the request
 // marker that asked for it never reaches the upstream.
 func TestServedByHeaderIsSetAndTheMarkerIsStripped(t *testing.T) {
@@ -664,6 +709,7 @@ func TestForwardReceivesMaskedIdentity(t *testing.T) {
 	e.Fwd = fwd
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session-Id", "forwarded-conversation")
 	req.Header.Set("User-Agent", "opencode/evil/9.9.9/desktop")
 	req.Header.Set("X-Opencode-Client", "desktop")
 	e.ServeHTTP(httptest.NewRecorder(), req)

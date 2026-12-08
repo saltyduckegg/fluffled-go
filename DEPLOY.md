@@ -720,6 +720,9 @@ routing behavior. Mixed-version deployments have the journal's protection on
 owner paths through upgraded Hubs. The journal is local evidence and is never
 copied between Hubs. A new owner uses its own evidence and the entry node's
 migration markers. Loopback inference goes directly to that Hub's account.
+Clients may omit both session and conversation identifiers to use the entry
+node's own account. These requests do not fail over on quota exhaustion.
+Provide a stable session or conversation identifier for cross-account routing.
 
 The journal keeps the latest 16 384 distinct conversations by insertion order.
 An older returning conversation with no retained evidence still needs a summary

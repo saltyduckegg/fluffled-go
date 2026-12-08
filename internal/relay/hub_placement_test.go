@@ -214,8 +214,13 @@ func TestHubPlacementAcrossSequentialHubRestarts(t *testing.T) {
 	_ = entryA.Close()
 	_ = a.ln.Close()
 	a = newHub(a.id, peersA, a, .01)
-	mesh = connect(a, b)
 	entryA = joinPlacementNode(t, a, entryFP, http.NotFoundHandler())
+	// The entry can reconnect before the account that served the conversation.
+	// A refusal in that window must not prevent same-account recovery.
+	turn(entryA, a.id, "parent", "main", "", false, http.StatusServiceUnavailable)
+	requireNoPlacementBody(t, a.up)
+	requireNoPlacementBody(t, b.up)
+	mesh = connect(a, b)
 	turn(entryA, a.id, "parent", "main", "", false, http.StatusOK)
 	requirePlacementBody(t, b.up, true)
 	turn(entryA, a.id, "parent", "fresh-child", "main", true, http.StatusOK)
