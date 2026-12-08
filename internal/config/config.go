@@ -471,6 +471,8 @@ type Config struct {
 	// move instead of a new placement. An empty value is defaulted; the file is
 	// created when missing.
 	SessionStateFile string `json:"session_state_file,omitempty"`
+	// HubPlacementStateFile records potential exposure on this Hub's routes.
+	HubPlacementStateFile string `json:"hub_placement_state_file,omitempty"`
 	// Compact, when set, summarises spilled conversations before routing them.
 	Compact *Compact `json:"compact,omitempty"`
 	// AdminToken, when set, is required by the loopback drain endpoint.
@@ -564,6 +566,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.SessionStateFile == "" {
 		c.SessionStateFile = "session-state.jsonl"
+	}
+	if c.HubPlacementStateFile == "" {
+		c.HubPlacementStateFile = "hub-placement-state.jsonl"
 	}
 	c.applyHubDefaults()
 	if c.Compact != nil {

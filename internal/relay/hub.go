@@ -74,6 +74,8 @@ type Hub struct {
 	// MaxStatusAge bounds how long a peer's status is reused. Zero keeps the
 	// default statusTTL; a smaller configured freshness limit always wins.
 	MaxStatusAge time.Duration
+	// PlacementJournal must be installed before starting the Hub listeners.
+	PlacementJournal *HubPlacementJournal
 }
 
 const (
@@ -100,9 +102,10 @@ type epochRecord struct {
 }
 
 type link struct {
-	sess *tunnel.Session
-	tr   http.RoundTripper
-	kind string
+	sess      *tunnel.Session
+	tr        http.RoundTripper
+	kind      string
+	accountFP string
 }
 
 // poolNode is one account's status in the hub's placement pool.
@@ -1067,17 +1070,8 @@ func (h *Hub) kindOf(sess *tunnel.Session) string {
 	return h.kinds[sess]
 }
 
-type hello struct {
-	ID        string `json:"id"`
-	Token     string `json:"token"`
-	Role      string `json:"role,omitempty"`
-	KeyID     string `json:"key_id,omitempty"`
-	ClusterID string `json:"cluster_id,omitempty"`
-	SaltFP    string `json:"salt_fp,omitempty"`
-}
-
 func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session) {
-	var msg hello
+	var msg HelloInfo
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&msg); err != nil {
 		http.Error(w, "bad hello", http.StatusBadRequest)
 		return
@@ -1155,7 +1149,7 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		delete(h.kinds, old.sess)
 		stale = old.sess
 	}
-	h.links[msg.ID] = &link{sess: sess, tr: sess.Transport(), kind: kind}
+	h.links[msg.ID] = &link{sess: sess, tr: sess.Transport(), kind: kind, accountFP: msg.AccountFP}
 	h.bySession[sess] = msg.ID
 	h.kinds[sess] = kind
 	h.mu.Unlock()
@@ -1171,7 +1165,11 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		log.Printf("hub: node %q connected", msg.ID)
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"id": h.SelfID()})
+	reply := helloReply{ID: h.SelfID()}
+	if kind == config.KindHub && validPlacementDigest(msg.AccountFP) {
+		reply.AccountFP = h.edge.AccountFingerprint()
+	}
+	_ = json.NewEncoder(w).Encode(reply)
 }
 
 // poolFull marks the hub's own out-of-headroom 429 so a node passes it through
@@ -1223,7 +1221,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	if session == "" {
 		session = conversation
 	}
-	placement := placementKey(session, conversation, subagent)
+	affinityKey := placementKey(session, conversation, subagent)
 	source := h.sourceOf(sess)
 
 	// The node names the hub it believes owns this session. A request for
@@ -1241,7 +1239,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	r.Header.Del(edge.HeaderHop)
 	newConversation := r.Header.Get(edge.HeaderNewConversation) == "1"
 	r.Header.Del(edge.HeaderNewConversation)
-	epochOK, malformed, bootChanged := h.acceptEpoch(placement, r.Header.Get(edge.HeaderEpoch))
+	epochOK, malformed, bootChanged := h.acceptEpoch(affinityKey, r.Header.Get(edge.HeaderEpoch))
 	if malformed {
 		http.Error(w, "malformed epoch", http.StatusBadRequest)
 		return
@@ -1261,6 +1259,36 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	hint := r.Header.Get(edge.HeaderServedBy)
 	home := r.Header.Get(edge.HeaderHome)
 	explicitMoved := edge.Moved(r.Header)
+	sourceAccount := ""
+	if j := h.PlacementJournal; j != nil {
+		if !j.healthy() || session == "" {
+			refuseMoved(w, "hub placement state unavailable")
+			return
+		}
+		h.mu.Lock()
+		if l := h.links[source]; l != nil && l.sess == sess {
+			sourceAccount = l.accountFP
+		}
+		h.mu.Unlock()
+		entry, found := j.lookup(movedKey(session, conversation))
+		if found {
+			account, same := h.restoredAccount(entry)
+			if same && (hint == "" || hint == account) && (home == "" || home == h.SelfID()) {
+				hint = account
+			} else {
+				explicitMoved = true
+			}
+			newConversation = false
+		} else {
+			newConversation = newConversation && validPlacementDigest(sourceAccount) &&
+				hint == "" && home == "" && r.Header.Get(edge.HeaderOwner) == h.SelfID() &&
+				r.Header.Get(edge.HeaderEpoch) != ""
+			explicitMoved = explicitMoved || !newConversation
+			if newConversation && !explicitMoved {
+				r = r.WithContext(context.WithValue(r.Context(), firstPlacementContext{}, true))
+			}
+		}
+	}
 	if explicitMoved {
 		h.markMoved(session, conversation)
 	}
@@ -1278,7 +1306,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// new conversation is told to try the other hub. A new subagent under a
 	// known parent is still new, so it does not inherit the parent's placement.
 	h.mu.Lock()
-	_, knownPlacement := h.affinity[placement]
+	_, knownPlacement := h.affinity[affinityKey]
 	h.mu.Unlock()
 	if h.Draining() && !knownPlacement && hint == "" && !moved {
 		w.Header().Set("Retry-After", "30")
@@ -1290,6 +1318,13 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	if hint != "" {
 		oldPace := -1.0
 		excludedHint := ""
+		if h.PlacementJournal != nil && hint == source && !moved && (maybe == "" || maybe == source) {
+			if e, ok := h.entryOf(r.Context(), source); ok && e.serveLocal && hintUnusableReason(e) == "" {
+				p := placement{Node: source, Entry: e, Pace: health.Pace(e.s, h.targetPct, time.Now())}
+				h.grantPlacementLocal(w, r, session, conversation, affinityKey, sourceAccount, p)
+				return
+			}
+		}
 		if hint == h.SelfID() {
 			// A stale or egress-failed snapshot must not keep a session on
 			// this account: fall through to the re-placement below, which
@@ -1305,7 +1340,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 						if selfMoved {
 							h.markMoved(session, conversation)
 						}
-						h.remember(placement, "")
+						h.remember(affinityKey, "")
 					} else {
 						log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), h.SelfID(), why)
 					}
@@ -1319,7 +1354,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 					if selfMoved {
 						h.markMoved(session, conversation)
 					}
-					h.remember(placement, "")
+					h.remember(affinityKey, "")
 				} else {
 					log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), h.SelfID(), why)
 				}
@@ -1339,7 +1374,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 						if hintMoved {
 							h.markMoved(session, conversation)
 						}
-						h.remember(placement, hint)
+						h.remember(affinityKey, hint)
 					} else {
 						// prepare refused: nothing was sent and no account saw
 						// the body. The conversation is still on its old
@@ -1393,7 +1428,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 
 	if moved || (home != "" && home != h.SelfID()) {
 		h.mu.Lock()
-		prev, prevKnown := h.affinity[placement]
+		prev, prevKnown := h.affinity[affinityKey]
 		h.mu.Unlock()
 		// Home names the previous owner hub, not necessarily the serving
 		// account. When it names this hub, the affinity account is still the
@@ -1414,19 +1449,19 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		default:
 			oldKnown = false
 		}
-		h.forget(placement)
+		h.forget(affinityKey)
 		h.placeMoved(w, r, session, conversation, body, source, old, oldKnown, -1)
 		return
 	}
 
 	h.mu.Lock()
-	prev, known := h.affinity[placement]
+	prev, known := h.affinity[affinityKey]
 	h.mu.Unlock()
 	if known && bootChanged {
 		moved = true
 	}
 	if known {
-		p, ok := h.targetPlacementFor(r.Context(), placement, session, conversation, source)
+		p, ok := h.targetPlacementFor(r.Context(), affinityKey, session, conversation, source)
 		if !ok || p.Node == source {
 			if !ok {
 				refuseUnavailable(w, p)
@@ -1477,13 +1512,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// ask it to serve locally: redraw without it (the recorded account may
 		// still be selected) or refuse below.
 		if p.Entry.serveLocal && !(maybe != "" && source != maybe) {
-			h.remember(placement, p.Node)
-			log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=source node; serving locally",
-				source, p.Entry.s.MonthlyPct*100, p.Entry.s.ResetAt.Format("2006-01-02"), p.Pace, p.Entry.s.Headroom,
-				sessionFields(session, conversation))
-			w.Header().Set(edge.HeaderServeLocal, "1")
-			attachPlacement(w, r, h.placementSummaryFor(placementKindLocal, p, "source node; serving locally"))
-			w.WriteHeader(http.StatusConflict)
+			h.grantPlacementLocal(w, r, session, conversation, affinityKey, sourceAccount, p)
 			return
 		}
 		// An older source does not understand the serve-local signal; keep it
@@ -1508,6 +1537,19 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	fromName, fromPace := h.oldSide("", false, -1, p)
 	firstMoved := moved || (maybe != "" && p.Node != maybe)
 	h.serveTarget(w, r, session, conversation, body, p.Node, firstMoved, true, p.Self, p.SelfOK, fromName, fromPace, h.placementSummaryFor(placementKindFirst, p, ""))
+}
+
+func (h *Hub) grantPlacementLocal(w http.ResponseWriter, r *http.Request, session, conversation, placementKey, fingerprint string, p placement) {
+	if _, ok := h.reservePlacement(w, r.Context(), session, conversation, p.Node, fingerprint, false); !ok {
+		return
+	}
+	h.remember(placementKey, p.Node)
+	log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=source node; serving locally",
+		p.Node, p.Entry.s.MonthlyPct*100, p.Entry.s.ResetAt.Format("2006-01-02"), p.Pace, p.Entry.s.Headroom,
+		sessionFields(session, conversation))
+	w.Header().Set(edge.HeaderServeLocal, "1")
+	attachPlacement(w, r, h.placementSummaryFor(placementKindLocal, p, "source node; serving locally"))
+	w.WriteHeader(http.StatusConflict)
 }
 
 // placeMoved places an existing session that must leave its previous account.
@@ -1714,6 +1756,10 @@ func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, convers
 	if !ok {
 		return false, "prepare refused"
 	}
+	undo, allowed := h.reservePlacement(w, r.Context(), session, conversation, h.SelfID(), h.edge.AccountFingerprint(), moved)
+	if !allowed {
+		return false, "placement state refused"
+	}
 	clone := r.Clone(tunnel.WithRelayed(r.Context()))
 	clone.Body = io.NopCloser(bytes.NewReader(next))
 	clone.Header = r.Header.Clone()
@@ -1726,6 +1772,7 @@ func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, convers
 	sw := &serveWriter{ResponseWriter: w, placement: placement}
 	h.edge.ServeHTTP(sw, clone)
 	if sw.failed {
+		undo()
 		return false, "egress failed"
 	}
 	return true, ""
@@ -1750,11 +1797,34 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 			return
 		}
 	}
+	undo := func() {}
+	if h.PlacementJournal != nil && r.URL.Path != "/healthz" {
+		session := r.Header.Get(h.edge.SessionHeader())
+		conversation := edge.Conversation(r.Header, h.edge.SessionHeader())
+		if session == "" {
+			session = conversation
+		}
+		// The sending hub owns the placement decision. The terminal envelope
+		// cannot prove that a later raw request is safe on this account.
+		var ok bool
+		undo, ok = h.reservePlacement(w, r.Context(), session, conversation, "", "", true)
+		if !ok {
+			return
+		}
+	}
 	clone := r.Clone(tunnel.WithRelayed(r.Context()))
 	clone.Header = r.Header.Clone()
 	clone.Header.Del(edge.HeaderMoved)
 	clone.Header.Del(edge.LegacyHeaderMoved)
-	h.edge.ServeHTTP(w, clone)
+	if h.PlacementJournal == nil {
+		h.edge.ServeHTTP(w, clone)
+		return
+	}
+	sw := &serveWriter{ResponseWriter: w}
+	h.edge.ServeHTTP(sw, clone)
+	if sw.failed {
+		undo()
+	}
 }
 
 // servePeer hands the request to another node or peer hub. A moved request is
@@ -1798,6 +1868,10 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 	}
 	edge.StripHopByHop(req.Header)
 
+	undo, ok := h.reservePlacement(w, r.Context(), session, conversation, id, l.accountFP, moved)
+	if !ok {
+		return true, false, "placement state refused"
+	}
 	resp, err := l.tr.RoundTrip(req)
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -1817,12 +1891,16 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 	if resp.StatusCode == http.StatusServiceUnavailable &&
 		(resp.Header.Get(edge.HeaderEgressFailed) == "1" || resp.Header.Get(edge.HeaderNotServed) == "1") {
 		_ = resp.Body.Close()
+		if resp.Header.Get(edge.HeaderNotServed) == "1" {
+			undo()
+		}
 		why := "egress failed"
 		if resp.Header.Get(edge.HeaderEgressFailed) != "1" {
 			why = "peer not served"
 		}
 		log.Printf("hub: %s %s %q did not serve: %s", sessionFields(session, conversation), l.kind, id, why)
-		return false, false, why
+		// A local egress failure can occur after the upstream received bytes.
+		return false, h.PlacementJournal != nil && resp.Header.Get(edge.HeaderNotServed) != "1", why
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))

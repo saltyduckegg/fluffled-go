@@ -17,6 +17,7 @@
   "key_file": "key.txt",
   "key_id": "hub-a-go",
   "session_salt": "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999",
+  "hub_placement_state_file": "hub-placement-state.jsonl",
   "spill_below": 0.15,
   "target": 0.9,
   "status_refresh_seconds": 120,

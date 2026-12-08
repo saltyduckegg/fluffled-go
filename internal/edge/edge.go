@@ -11,6 +11,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log"
@@ -214,6 +217,38 @@ func (e *Edge) ID() string { return e.cfg.ID }
 
 // KeyID names this process's credential.
 func (e *Edge) KeyID() string { return e.cfg.KeyID }
+
+// AccountFingerprint identifies the credential and configured upstream route on
+// an authenticated tunnel, without sending the credential, headers or salt.
+func (e *Edge) AccountFingerprint() string {
+	if e == nil || e.key == "" {
+		return ""
+	}
+	p := e.cfg.Provider
+	// HTTP header names are case-insensitive. The JSON encoder sorts map keys
+	// and frames the names and values, so equivalent configurations match.
+	extra := make(map[string]string, len(p.ExtraHeaders))
+	for name, value := range p.ExtraHeaders {
+		extra[strings.ToLower(name)] = value
+	}
+	fields := struct {
+		BaseURL, PathPrefix, SessionHeader, KeyID, AuthHeader, AuthScheme, Key string
+		ExtraHeaders                                                           map[string]string
+	}{
+		BaseURL:       strings.TrimRight(p.BaseURL, "/"),
+		PathPrefix:    p.PathPrefix,
+		SessionHeader: strings.ToLower(p.SessionHeader),
+		KeyID:         e.cfg.KeyID,
+		AuthHeader:    strings.ToLower(p.AuthHeader),
+		AuthScheme:    p.AuthScheme,
+		Key:           e.key,
+		ExtraHeaders:  extra,
+	}
+	mac := hmac.New(sha256.New, e.salt)
+	_, _ = io.WriteString(mac, "fluffle placement account v2\x00")
+	_ = json.NewEncoder(mac).Encode(fields)
+	return hex.EncodeToString(mac.Sum(nil))
+}
 
 // SetEgress installs the shared outbound health tracker. A nil tracker keeps
 // the path healthy, which is what tests and single-purpose edges use.

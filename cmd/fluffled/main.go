@@ -116,6 +116,13 @@ func main() {
 			return hubRef != nil && hubRef.Draining()
 		},
 		Compact: compactStatus,
+		HubPlacement: func() *status.HubPlacement {
+			if hubRef == nil {
+				return nil
+			}
+			entries, capacity, healthy := hubRef.PlacementJournal.Snapshot()
+			return &status.HubPlacement{Healthy: healthy, Entries: entries, Capacity: capacity}
+		},
 	}, cfg.KeyID, store)
 	var uc *usage.Client
 	if endpoint := cfg.Provider.UsageEndpoint(); endpoint != "" {
@@ -287,6 +294,7 @@ func startNode(cfg *config.Config, e *edge.Edge, handler http.Handler, localStat
 		KeyID:     cfg.KeyID,
 		ClusterID: cfg.ClusterID,
 		SaltFP:    relay.SaltFingerprint(cfg.SessionSalt),
+		AccountFP: e.AccountFingerprint(),
 	}
 	for _, l := range links {
 		go joinHubLoop(context.Background(), router, info, l, handler)
@@ -342,6 +350,7 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	hub.KeyID = cfg.KeyID
 	hub.ClusterID = cfg.ClusterID
 	hub.SaltFP = relay.SaltFingerprint(cfg.SessionSalt)
+	hub.PlacementJournal = relay.OpenHubPlacementJournal(cfg.HubPlacementStateFile, hub.SelfID(), cfg.SessionSalt)
 	hub.MaxStatusAge = statusMaxAge(cfg)
 	hub.Status = hub.StatusHandler(statusHandler)
 	register(hub)
