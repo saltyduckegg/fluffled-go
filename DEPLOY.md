@@ -327,6 +327,7 @@ into the hub peer's `fingerprint` on the other hub.
   "key_file": "key.txt",
   "key_id": "laptop",
   "session_salt": "<hex>",
+  "session_state_file": "session-state.jsonl",
   "spill_below": 0.15,
   "client_identity": {
     "mode": "auto",
@@ -345,6 +346,12 @@ into the hub peer's `fingerprint` on the other hub.
   }
 }
 ```
+
+`session_state_file` is where the node persists the affinity ids it has placed,
+so a restart or an evicted session record still moves a known conversation
+instead of first-placing it raw on another account. It defaults to
+`session-state.jsonl`; the file is created on first start and is ignored by an
+older build.
 
 An empty `fingerprint` still encrypts, but does not authenticate the hub. A
 `hubs` list requires one; only the legacy single `hub` block is allowed to omit
@@ -554,14 +561,21 @@ and a hub-peer egress are never summarized.
   long as that prefix is byte-identical; only a different prefix (a client-side
   compaction) of a conversation that already moved pays for a new summary. A
   subagent shares its parent's affinity id but has its own conversation id, so
-  its short prompt neither replaces the parent's summary nor triggers a move. It
-  also has its own owner and epoch, so it can run on a different node or hub from
-  its parent and does not follow the parent when the parent moves.
+  its short prompt neither replaces the parent's summary nor triggers a move.
+  That first placement holds only while the affinity's main record is live in
+  this process; after a node restart or a session-table eviction the persisted
+  set still knows the affinity, so a brand-new child is treated as moved
+  (summarized, or refused with `503`). A subagent also has its own owner and
+  epoch, so it can run on a different node or hub from its parent and does not
+  follow the parent when the parent moves.
 - The rewrite stays on for a conversation that moved: the node marks its later
   turns and the hub reuses or rebuilds the summary, so the original prefix does
   not come back even after the cache evicts it. Move and placement state are per
   conversation: a new subagent conversation under the same affinity is a first
-  placement and is not summarized. A served subagent stays on its account; if
+  placement and is not summarized. That holds while the affinity's main record
+  is live in this process; after a node restart or a session-table eviction the
+  child is treated as moved like any restored conversation (summarized, or
+  refused with `503`). A served subagent stays on its account; if
   that account is gone and the conversation cannot be summarized, the request is
   refused and the parent can start a new subagent. A legacy node, or a client
   without a conversation id, falls back to the session id and therefore behaves
@@ -609,45 +623,75 @@ Measured on the deployment's summariser endpoint, one percent of the five-hour
 window is about 66k tokens below 512k of context, and about half that above it.
 A 260k-token session therefore costs roughly 4% of the window per compaction.
 
-## Known limitation: in-memory session state
+## Known limitation: session state
 
-Session state is in memory, not durable. The node's session table (affinity
-owner, epoch and the per-conversation `Served`/`Sent`/`Moved` hints) and the
-hub's affinity table and compaction summary cache live in the process. They are
-lost on a node or hub restart and when the 8192-session first-in-first-out cap
-evicts a record.
+The node's session table (affinity owner, epoch and the per-conversation
+`Served`/`Sent`/`Moved` hints) and the hub's affinity table and compaction
+summary cache live in the process. They are lost on a hub restart and when the
+8192-session first-in-first-out cap evicts a record. The node side is covered by
+a persisted set of the affinities it has already placed.
 
-- **Node restart or eviction re-places a conversation raw.** A restarted node
-  rebuilds its session record, picks an owner again, and no longer remembers
-  which conversations it has served or sent. For a conversation in that gap it
-  still sets `X-Fluffle-New-Conversation: 1`, and the node's 8192-record FIFO
-  eviction produces the same marker. The owner hub trusts it and treats the
-  conversation as a first placement, so its raw prefix can reach a different
-  hub or key.
-- **The boot check covers only the recorded conversation.** The hub ignores a
-  node's new-conversation marker only when the epoch names a different boot id
-  than the one it recorded for that placement: the main conversation is keyed by
-  the session, a subagent by its conversation. The first accepted request after
-  the restart records the new boot, and that conversation is re-summarized as a
-  move. A child the hub never saw, or one whose record was evicted, carries no
-  boot change the hub can see, so its marker is trusted. On a hub that restarted
-  too, no recorded epoch survives, so the first request is also placed as new.
-- **The guarantee is only as durable as the state.** "The raw prefix never
-  reaches a second account" holds while the serving node's and the owner hub's
-  state is live. It is not durable across a node restart, a hub restart, or an
-  eviction of the conversation's record.
-- **Strict privacy waits for the follow-up.** Do not restart a node or hub, or
-  let a session record evict, in the middle of a session. For strict privacy,
-  wait for the follow-up node-side persisted seen-affinity work before relying
-  on the guarantee across restarts. Durable or shared session state is out of
-  scope for this change.
+- **The node persists seen affinities.** Each node appends the salted hash of
+  every affinity id it places to `session_state_file`
+  (`session-state.jsonl` by default, next to the working directory, mode 0600).
+  The file is a header line plus one fixed-width `{"h":"..."}` line per affinity,
+  so it names no session; a 4096-byte client id still costs one line. An empty
+  `<path>.enabled` marker beside it (mode 0600, contents never read) records that
+  the feature was enabled, so a file lost after that is not mistaken for a first
+  enable. A node restart or the 8192-session table eviction no longer makes a
+  known affinity look new: its next conversation is treated as moved, so the
+  owner hub summarizes it or refuses with `503` when it cannot. A brand-new
+  affinity is still a first placement with `X-Fluffle-New-Conversation: 1`, and a
+  new conversation under an already-placed affinity is summarized once after a
+  restart. The file is bounded: the newest 16 384 affinities (twice the session
+  table) are kept, oldest first, and a larger file is compacted in place with an
+  atomic rename.
+- **Hub restart re-opens the window.** A hub's affinity, moved and summary-cache
+  state is still in memory. A request that reaches a hub which lost its state can
+  still be placed as new, so the node-side set does not cover a hub restart. The
+  hub's own boot check remains a second guard for the first request of a
+  placement.
+- **A damaged or lost state file degrades the run.** A missing or empty file is
+  created with a fresh header and is not degraded only on first enable, which
+  writes the empty `<path>.enabled` marker. A file lost or emptied after that
+  (the marker is present) is a lost set: the node writes a fresh header, keeps
+  the marker, and runs degraded. A file larger than 8 MiB, or one whose header is
+  missing, unparseable or the wrong version, is preserved beside the state file
+  as `<path>.corrupt-<unix>` and replaced with a fresh header. A file with a
+  malformed data line keeps its valid entries and is compacted, but also
+  degrades the run, because the lost line may have held a known affinity. A
+  marker that cannot be written also degrades the run, since a later lost state
+  file could then be mistaken for a first enable. A runtime write failure — a
+  failed append or rewrite while the node serves — records an empty
+  `<path>.dirty` marker beside the state file, so the next start is degraded too:
+  the file on disk is valid but stale, and every affinity not yet placed is
+  treated as moved until a successful full rewrite persists the current set and
+  removes the marker. A changed
+  `session_salt` also starts a fresh header. In each of those cases the run is
+  degraded: for the rest of that process every affinity not yet placed is treated
+  as moved (summarized, or `503`), so a damaged cache cannot leak a raw prefix;
+  the affinities the file lost stay lost. A file that cannot be read at all (for
+  example a permission error) is left in place, persistence is disabled for the
+  run, and the run stays degraded the same way. An unusable path — a missing
+  parent directory, a permission or stat error, or a directory at the path — also
+  disables persistence and keeps the run degraded, so nothing is first-placed
+  raw. Rotating the salt means draining the node, stopping it, and deleting the
+  state file and its `.enabled` and `.dirty` markers before the restart.
+- **The set is bounded.** After 16 384 placements the oldest affinity is
+  forgotten. A conversation that returns after that many newer affinities is
+  first-placed, the same as a brand-new one.
+- **First enable has a one-time gap.** Sessions already in flight when the state
+  file is first created are not in it; that gap closes with the next restart.
 
-The owner-hub-key failover trade-off is fail-closed: a short conversation can be
-refused with `503`, and a longer one is summarized once, even if the old hub is
-still a live peer. There is no cross-account raw leak in that path.
+The node-side guarantee is therefore: a raw prefix is not first-placed on a
+second account after a node restart or a session-table eviction, provided the
+affinity is among the newest 16 384. The owner-hub-key failover trade-off stays
+fail-closed: a short conversation can be refused with `503`, and a longer one is
+summarized once, even if the old hub is still a live peer. There is no
+cross-account raw leak in that path.
 
-The bounds remain: 64 serving hints and 256 moved/sent entries per session, and
-8192 sessions per hub.
+The bounds remain: 64 serving hints and 256 moved/sent entries per session, 8192
+sessions per hub, and 16 384 persisted seen affinities per node.
 
 ## Two hubs
 

@@ -17,6 +17,7 @@
   "key_file": "key.txt",
   "key_id": "laptop",
   "session_salt": "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+  "session_state_file": "session-state.jsonl",
   "spill_below": 0.15,
   "target": 0.9,
   "status_refresh_seconds": 120,

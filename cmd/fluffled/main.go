@@ -267,6 +267,18 @@ func startNode(cfg *config.Config, e *edge.Edge, handler http.Handler, localStat
 	router := relay.NewNodeRouter(cfg.ID, links, cfg.Target, cfg.Policy(), localStatus)
 	router.SessionHeader = cfg.Provider.SessionHeader
 	router.SetStatusMaxAge(statusMaxAge(cfg))
+	// A node persists the affinities it has placed, so a restart or an evicted
+	// session record still moves a known conversation instead of first-placing
+	// it raw on another account. An unusable path only disables persistence:
+	// routing keeps working, but with an in-memory degraded set so a lost set
+	// never first-places raw.
+	seen, err := relay.OpenSeenAffinity(cfg.SessionStateFile, cfg.SessionSalt)
+	if err != nil {
+		log.Printf("session state: %s: %v; affinity persistence disabled; every affinity not yet placed is treated as moved", cfg.SessionStateFile, err)
+		router.Seen = relay.NewDegradedSeenAffinity()
+	} else {
+		router.Seen = seen
+	}
 	e.SetForwarder(router)
 
 	info := relay.HelloInfo{

@@ -40,6 +40,20 @@ func TestMoveTuningIsKept(t *testing.T) {
 	}
 }
 
+func TestSessionStateFileDefault(t *testing.T) {
+	c := &Config{}
+	c.applyDefaults()
+	if c.SessionStateFile != "session-state.jsonl" {
+		t.Fatalf("session_state_file = %q; want session-state.jsonl", c.SessionStateFile)
+	}
+
+	custom := &Config{SessionStateFile: "state/custom.jsonl"}
+	custom.applyDefaults()
+	if custom.SessionStateFile != "state/custom.jsonl" {
+		t.Fatalf("session_state_file = %q; want the configured path", custom.SessionStateFile)
+	}
+}
+
 func testProvider() Provider {
 	return Provider{
 		BaseURL:       "https://upstream.example.com",
