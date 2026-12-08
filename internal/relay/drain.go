@@ -1,7 +1,10 @@
 package relay
 
 import (
+	"context"
+	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/edge"
@@ -13,6 +16,58 @@ type hubDrain struct {
 	active   int
 	deadline time.Time
 	emptyAt  time.Time
+}
+
+type drainResponseKey struct{}
+
+// An HTTP/1 connection serves one request at a time. Its handler and its
+// post-response state change run on the same server goroutine.
+type drainResponse struct {
+	pending  bool
+	hijacked bool
+}
+
+// TrackDrainResponses keeps admitted HTTP/1 requests in flight until net/http
+// finishes writing the response or the connection fails. Install it before
+// starting the server.
+func (h *Hub) TrackDrainResponses(server *http.Server) {
+	var connections sync.Map // net.Conn -> *drainResponse
+	previousContext, previousState := server.ConnContext, server.ConnState
+	server.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+		if previousContext != nil {
+			ctx = previousContext(ctx, conn)
+		}
+		response := new(drainResponse)
+		connections.Store(conn, response)
+		return context.WithValue(ctx, drainResponseKey{}, response)
+	}
+	server.ConnState = func(conn net.Conn, state http.ConnState) {
+		var value any
+		switch state {
+		case http.StateIdle:
+			value, _ = connections.Load(conn)
+		case http.StateClosed, http.StateHijacked:
+			value, _ = connections.LoadAndDelete(conn)
+		}
+		if response, ok := value.(*drainResponse); ok {
+			response.hijacked = state == http.StateHijacked
+			if response.pending {
+				response.pending = false
+				h.finishInference()
+			}
+		}
+		if previousState != nil {
+			previousState(conn, state)
+		}
+	}
+}
+
+func (h *Hub) finishInferenceResponse(r *http.Request) {
+	if response, ok := r.Context().Value(drainResponseKey{}).(*drainResponse); ok && !response.hijacked {
+		response.pending = true
+		return
+	}
+	h.finishInference()
 }
 
 // DrainStatus describes whether this hub can be restarted without cutting a
@@ -97,7 +152,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !h.admitInference(w, false) {
 			return
 		}
-		defer h.finishInference()
+		defer h.finishInferenceResponse(r)
 	}
 	h.edge.ServeHTTP(w, r)
 }

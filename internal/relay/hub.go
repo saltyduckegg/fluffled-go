@@ -1007,9 +1007,14 @@ func (h *Hub) ServeSession(sess *tunnel.Session) error {
 		}
 		h.mu.Unlock()
 	}()
-	return sess.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.serve(w, r, sess)
-	}))
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.serve(w, r, sess)
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	h.TrackDrainResponses(server)
+	return sess.ServeServer(server)
 }
 
 func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session) {
@@ -1036,7 +1041,7 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		if !h.admitInference(w, true) {
 			return
 		}
-		defer h.finishInference()
+		defer h.finishInferenceResponse(r)
 		if h.kindOf(sess) == config.KindHub {
 			h.serveDirect(w, r, source)
 			return

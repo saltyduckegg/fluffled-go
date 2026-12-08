@@ -372,7 +372,9 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 
 	log.Printf("hub %s local %s forward %s (%d peers)", cfg.ID, cfg.Listen, cfg.ForwardListen, len(cfg.Peers))
 	log.Printf("hub certificate fingerprint: %s", tlsutil.Fingerprint(cert))
-	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+	server := &http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	hub.TrackDrainResponses(server)
+	log.Fatal(server.ListenAndServe())
 }
 
 // newCompactor builds the ordered provider chain and the optional Go fallback
