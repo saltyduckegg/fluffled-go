@@ -188,6 +188,19 @@ func NewNodeRouter(local string, links []*HubLink, target float64, _ health.Poli
 	}
 }
 
+// SetStatusMaxAge bounds the hub status cache by the freshness limit. A
+// configured limit shorter than the default keeps a peer's health re-read
+// within minutes instead of the old fixed twenty.
+func (r *NodeRouter) SetStatusMaxAge(d time.Duration) {
+	ttl := 20 * time.Minute
+	if d > 0 && d < ttl {
+		ttl = d
+	}
+	r.mu.Lock()
+	r.Cache = health.NewCache(ttl)
+	r.mu.Unlock()
+}
+
 func newBoot() string {
 	var b [4]byte
 	if _, err := cryptorand.Read(b[:]); err != nil {
@@ -403,8 +416,28 @@ func (r *NodeRouter) pickOwner(ctx context.Context) (string, bool) {
 		}(i, id)
 	}
 	wg.Wait()
+	cands = freshCandidates(cands)
+	if len(cands) == 0 {
+		// Every hub reported a stale snapshot. The local fallback in Target
+		// applies instead of drawing an owner whose quota data is not usable.
+		return "", false
+	}
 	assignPlacementWeights(cands, r.TargetPct, now)
 	return cands[pickPlacement(cands, r.rnd())].ID, true
+}
+
+// freshCandidates drops candidates that explicitly reported a stale snapshot.
+// An unknown status (a probe failure) stays in the draw with its floor weight,
+// so a transient probe error keeps today's behaviour.
+func freshCandidates(cands []placementCandidate) []placementCandidate {
+	out := cands[:0]
+	for _, c := range cands {
+		if c.Known && c.Status.Stale {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 // rnd is the draw source. A router built without NewNodeRouter (tests) is
@@ -541,6 +574,7 @@ func (r *NodeRouter) statusOf(ctx context.Context, id string) (health.Status, bo
 	var v struct {
 		OK       bool    `json:"ok"`
 		Headroom float64 `json:"headroom"`
+		Fresh    *bool   `json:"fresh"`
 		Windows  struct {
 			Monthly struct {
 				Percent  int       `json:"percent"`
@@ -551,11 +585,15 @@ func (r *NodeRouter) statusOf(ctx context.Context, id string) (health.Status, bo
 	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil || !v.OK {
 		return health.Status{}, false
 	}
+	// A missing fresh field is an older hub and stays usable. An explicit
+	// false marks the status stale: the owner draw drops it below.
+	stale := v.Fresh != nil && !*v.Fresh
 	s := health.Status{
 		MonthlyPct: float64(v.Windows.Monthly.Percent) / 100,
 		ResetAt:    v.Windows.Monthly.ResetsAt,
 		Headroom:   v.Headroom,
 		At:         now,
+		Stale:      stale,
 	}
 	r.Cache.Put(id, s)
 	return s, true
@@ -744,6 +782,7 @@ func (r *NodeRouter) pickHub(ctx context.Context, except string) (string, bool) 
 		s, ok := r.statusOf(ctx, id)
 		cands = append(cands, placementCandidate{ID: id, Status: s, Known: ok})
 	}
+	cands = freshCandidates(cands)
 	if len(cands) == 0 {
 		return "", false
 	}
@@ -940,7 +979,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		}
 		tr := r.transportOf(peer)
 		if tr == nil {
-			http.Error(w, "hub unavailable", http.StatusBadGateway)
+			http.Error(w, "hub unavailable", http.StatusServiceUnavailable)
 			return true
 		}
 		out, err := http.NewRequestWithContext(req.Context(), req.Method, "http://"+peer+req.URL.RequestURI(), bytes.NewReader(body))
@@ -1010,15 +1049,18 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		resp, err := tr.RoundTrip(out)
 		wroteRequest := wrote.Load()
 		notServed := false
+		egressFailed := false
 		poolFull := false
 		compactionUnavailable := false
 		placementHdr := ""
 		if resp != nil {
 			notServed = resp.Header.Get(edge.HeaderNotServed) == "1"
+			egressFailed = resp.Header.Get(edge.HeaderEgressFailed) == "1"
 			poolFull = resp.Header.Get(edge.HeaderPoolFull) == "1"
 			compactionUnavailable = resp.Header.Get(edge.HeaderCompactionUnavailable) == "1"
 			placementHdr = resp.Header.Get(edge.HeaderPlacement)
 			resp.Header.Del(edge.HeaderNotServed)
+			resp.Header.Del(edge.HeaderEgressFailed)
 			resp.Header.Del(edge.HeaderPoolFull)
 			resp.Header.Del(edge.HeaderCompactionUnavailable)
 			resp.Header.Del(edge.HeaderPlacement)
@@ -1085,7 +1127,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				next = r.failoverTo(req.Context(), key, peer, conversation, "hub unreachable")
 			}
 			if next == "" {
-				http.Error(w, "hub unreachable", http.StatusBadGateway)
+				http.Error(w, "hub unreachable", http.StatusServiceUnavailable)
 				return true
 			}
 			peer = next
@@ -1159,7 +1201,8 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			// prints it and the duplicate is suppressed.
 			r.logPlacement(key, session, conversation, placementHdr, prevServing)
 			first := notServed && (resp.StatusCode == http.StatusConflict ||
-				(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != ""))
+				(resp.StatusCode == http.StatusServiceUnavailable &&
+					(resp.Header.Get("Retry-After") != "" || egressFailed)))
 			var next string
 			if first {
 				// The current attempt was refused before routing, but an
@@ -1189,7 +1232,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		writeResponse(w, resp)
 		return true
 	}
-	http.Error(w, "hub unavailable", http.StatusBadGateway)
+	http.Error(w, "hub unavailable", http.StatusServiceUnavailable)
 	return true
 }
 
