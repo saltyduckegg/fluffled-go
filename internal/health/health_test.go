@@ -78,3 +78,24 @@ func TestCacheExpires(t *testing.T) {
 		t.Fatal("entry survived the TTL")
 	}
 }
+
+// A stale snapshot or failed egress excludes an account even with headroom.
+func TestUsableExcludesStaleAndEgressFailed(t *testing.T) {
+	healthy := Status{Headroom: 0.90}
+	if !Usable(healthy, 0.02) {
+		t.Fatal("a healthy account is not usable")
+	}
+	stale := healthy
+	stale.Stale = true
+	if Usable(stale, 0.02) {
+		t.Fatal("a stale account is usable")
+	}
+	failed := healthy
+	failed.EgressFailed = true
+	if Usable(failed, 0.02) {
+		t.Fatal("an egress-failed account is usable")
+	}
+	if Usable(Status{Headroom: 0.01}, 0.02) {
+		t.Fatal("an account without headroom is usable")
+	}
+}

@@ -428,6 +428,18 @@ type Config struct {
 	SpillBelow float64 `json:"spill_below"`
 	// Target is the monthly share each account should reach before it resets.
 	Target float64 `json:"target"`
+	// StatusRefreshSeconds is how often the usage snapshot is refreshed in the
+	// background. Zero means the default (120).
+	StatusRefreshSeconds int `json:"status_refresh_seconds,omitempty"`
+	// StatusMaxAgeSeconds is how old a usage snapshot may be before placement
+	// treats it as stale. Zero means the default (300).
+	StatusMaxAgeSeconds int `json:"status_max_age_seconds,omitempty"`
+	// EgressFailureThreshold is the number of consecutive pre-connect upstream
+	// failures that starts a cooldown. Zero means the default (3).
+	EgressFailureThreshold int `json:"egress_failure_threshold,omitempty"`
+	// EgressCooldownSeconds is how long a cooled-down account answers from
+	// /status as unable to serve locally. Zero means the default (60).
+	EgressCooldownSeconds int `json:"egress_cooldown_seconds,omitempty"`
 	// StayBonus is parsed for configuration compatibility. It no longer affects
 	// placement or moves: the weighted pace draw replaced the move policy.
 	StayBonus float64 `json:"stay_bonus"`
@@ -519,6 +531,18 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Target <= 0 {
 		c.Target = 0.90
+	}
+	if c.StatusRefreshSeconds == 0 {
+		c.StatusRefreshSeconds = 120
+	}
+	if c.StatusMaxAgeSeconds == 0 {
+		c.StatusMaxAgeSeconds = 300
+	}
+	if c.EgressFailureThreshold == 0 {
+		c.EgressFailureThreshold = 3
+	}
+	if c.EgressCooldownSeconds == 0 {
+		c.EgressCooldownSeconds = 60
 	}
 	if c.StayBonus <= 0 {
 		c.StayBonus = 0.15
@@ -767,6 +791,18 @@ func (c *Config) validate() error {
 	}
 	if err := validateClusterID(c.ClusterID); err != nil {
 		return err
+	}
+	if c.StatusRefreshSeconds < 0 {
+		return fmt.Errorf("status_refresh_seconds must not be negative, got %d", c.StatusRefreshSeconds)
+	}
+	if c.StatusMaxAgeSeconds < 0 {
+		return fmt.Errorf("status_max_age_seconds must not be negative, got %d", c.StatusMaxAgeSeconds)
+	}
+	if c.EgressFailureThreshold < 0 {
+		return fmt.Errorf("egress_failure_threshold must not be negative, got %d", c.EgressFailureThreshold)
+	}
+	if c.EgressCooldownSeconds < 0 {
+		return fmt.Errorf("egress_cooldown_seconds must not be negative, got %d", c.EgressCooldownSeconds)
 	}
 	if err := validateLoopbackListen(c.Listen); err != nil {
 		return err

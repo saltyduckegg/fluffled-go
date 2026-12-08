@@ -13,11 +13,17 @@ import (
 )
 
 // Status is what one node reports about itself.
+//
+// Stale and EgressFailed are zero-value healthy, so an existing
+// health.Status{...} literal, and a peer that does not report freshness or
+// egress health, still means a usable account.
 type Status struct {
-	MonthlyPct float64 // 0..1 of the monthly allowance used
-	ResetAt    time.Time
-	Headroom   float64 // 0..1, the tightest of the three windows
-	At         time.Time
+	MonthlyPct   float64 // 0..1 of the monthly allowance used
+	ResetAt      time.Time
+	Headroom     float64 // 0..1, the tightest of the three windows
+	At           time.Time
+	Stale        bool // the usage snapshot is older than the freshness limit
+	EgressFailed bool // this account's upstream is unreachable or cooling down
 }
 
 // Pace is how much of the monthly allowance, as a fraction, this node must
@@ -35,8 +41,12 @@ func Pace(s Status, target float64, now time.Time) float64 {
 	return left / days
 }
 
-// Usable reports whether the node can take a request at all.
-func Usable(s Status, minHeadroom float64) bool { return s.Headroom > minHeadroom }
+// Usable reports whether the node can take a request at all. A stale usage
+// snapshot or a failed upstream egress excludes it even when headroom looks
+// good; both are zero-value healthy.
+func Usable(s Status, minHeadroom float64) bool {
+	return !s.Stale && !s.EgressFailed && s.Headroom > minHeadroom
+}
 
 // Policy describes the legacy probabilistic move decision. Placement now uses
 // the weighted pace draw in the relay package, so a Policy no longer changes

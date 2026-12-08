@@ -1,0 +1,297 @@
+package edge
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/saltyduckegg/fluffled-go/internal/config"
+	"github.com/saltyduckegg/fluffled-go/internal/egress"
+	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// closedLoopback returns an address nothing listens on.
+func closedLoopback(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return addr
+}
+
+func newEgressEdge(t *testing.T, baseURL string) (*Edge, *egress.Tracker) {
+	t.Helper()
+	e, err := New(&config.Config{
+		ID:          "node",
+		KeyID:       "node",
+		Provider:    config.Provider{BaseURL: baseURL, SessionHeader: "X-Opencode-Session"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := egress.New(3, time.Minute)
+	e.SetEgress(tr)
+	return e, tr
+}
+
+func relayedRequest() *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	return req.WithContext(tunnel.WithRelayed(req.Context()))
+}
+
+// A dial/DNS failure before any byte was written is a readable, marked 503, so
+// another hub may retry it.
+func TestPreConnectEgressFailureIsMarked503(t *testing.T) {
+	e, tr := newEgressEdge(t, "http://"+closedLoopback(t))
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 (body %q)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get(HeaderNotServed); got != "1" {
+		t.Fatalf("Not-Served = %q; want 1", got)
+	}
+	if got := rec.Header().Get(HeaderEgressFailed); got != "1" {
+		t.Fatalf("Egress-Failed = %q; want 1", got)
+	}
+	if !strings.Contains(strings.ToLower(rec.Body.String()), "egress") {
+		t.Fatalf("body = %q; want a readable egress failure", rec.Body.String())
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 1 || !s.OK {
+		t.Fatalf("tracker = %+v; want one recorded failure below the threshold", s)
+	}
+}
+
+// A client-facing local error carries the same readable 503 but no internal
+// retry markers.
+func TestLocalEgressFailureDoesNotLeakMarkers(t *testing.T) {
+	e, _ := newEgressEdge(t, "http://"+closedLoopback(t))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503", rec.Code)
+	}
+	for _, h := range []string{HeaderNotServed, HeaderEgressFailed} {
+		if got := rec.Header().Get(h); got != "" {
+			t.Fatalf("client saw internal marker %s=%q", h, got)
+		}
+	}
+	if !strings.Contains(strings.ToLower(rec.Body.String()), "egress") {
+		t.Fatalf("body = %q; want a readable failure", rec.Body.String())
+	}
+}
+
+// An upstream HTTP response is passed through unchanged. It is never marked,
+// even when the upstream forges internal headers, and it counts as an egress
+// success.
+func TestUpstream5xxPassesThroughUnmarked(t *testing.T) {
+	var sawMarkers http.Header
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawMarkers = r.Header.Clone()
+		w.Header().Set(HeaderNotServed, "1")
+		w.Header().Set(HeaderEgressFailed, "1")
+		w.Header().Set(HeaderPoolFull, "1")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "upstream said no")
+	}))
+	defer up.Close()
+
+	e, tr := newEgressEdge(t, up.URL)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d; want the upstream 502", rec.Code)
+	}
+	if got := rec.Body.String(); got != "upstream said no" {
+		t.Fatalf("body = %q; want the upstream body", got)
+	}
+	for _, h := range []string{HeaderNotServed, HeaderEgressFailed, HeaderPoolFull} {
+		if got := rec.Header().Get(h); got != "" {
+			t.Fatalf("upstream forged %s reached the response", h)
+		}
+		if got := sawMarkers.Get(h); got != "" {
+			t.Fatalf("request carried internal marker %s=%q upstream", h, got)
+		}
+	}
+	s := tr.Snapshot()
+	if !s.OK || s.ConsecutiveFailures != 0 {
+		t.Fatalf("tracker = %+v; a 5xx must count as an egress success", s)
+	}
+	if s.LastSuccessAt.IsZero() {
+		t.Fatal("the upstream response did not record a success")
+	}
+}
+
+// A server that reads the request and then drops the connection is a post-write
+// failure: no retry markers, an unmarked 502.
+func TestPostWriteFailureIsNotMarked(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer up.Close()
+
+	e, tr := newEgressEdge(t, up.URL)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d; want 502 (body %q)", rec.Code, rec.Body.String())
+	}
+	for _, h := range []string{HeaderNotServed, HeaderEgressFailed} {
+		if got := rec.Header().Get(h); got != "" {
+			t.Fatalf("post-write failure carried %s=%q", h, got)
+		}
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 0 {
+		t.Fatalf("tracker = %+v; a post-write failure must not count toward the cooldown", s)
+	}
+}
+
+// A WroteRequest with an error still attempted a write, so it is not safely
+// retryable and does not count toward the cooldown.
+func TestWriteErrorIsNotRetryable(t *testing.T) {
+	e, tr := newEgressEdge(t, "http://unused.example")
+	e.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("write failed")})
+		}
+		return nil, errors.New("connection reset after write")
+	})}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d; want 502 (body %q)", rec.Code, rec.Body.String())
+	}
+	for _, h := range []string{HeaderNotServed, HeaderEgressFailed} {
+		if got := rec.Header().Get(h); got != "" {
+			t.Fatalf("write failure carried %s=%q", h, got)
+		}
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 0 {
+		t.Fatalf("tracker = %+v; a write failure must not count toward the cooldown", s)
+	}
+}
+
+func TestRetryableEgressClassification(t *testing.T) {
+	if !retryableEgress(false) {
+		t.Fatal("a dial/DNS failure before the request was written must be retryable")
+	}
+	if retryableEgress(true) {
+		t.Fatal("a failure after the request was written must not be retryable")
+	}
+}
+
+// While the tracker is cooling the edge refuses before dialing and marks the
+// relayed response.
+func TestCooldownSkipsTheUpstream(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	e, tr := newEgressEdge(t, "http://"+closedLoopback(t))
+	tr.Now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		tr.Failure()
+	}
+
+	var calls int
+	e.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 while cooling", rec.Code)
+	}
+	if calls != 0 {
+		t.Fatalf("upstream was dialed %d times while cooling", calls)
+	}
+	if rec.Header().Get(HeaderEgressFailed) != "1" || rec.Header().Get(HeaderNotServed) != "1" {
+		t.Fatalf("cooldown refusal was not marked: %v", rec.Header())
+	}
+
+	// Cooldown expiry is the half-open attempt; a success clears the count and
+	// the account is usable again.
+	now = now.Add(2 * time.Minute)
+	rec = httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("half-open status = %d; want 200", rec.Code)
+	}
+	if calls != 1 {
+		t.Fatalf("upstream calls = %d; want the one half-open attempt", calls)
+	}
+	if s := tr.Snapshot(); !s.OK || s.ConsecutiveFailures != 0 {
+		t.Fatalf("tracker after a successful half-open attempt = %+v", s)
+	}
+}
+
+// A caller that cancels does not make the upstream path look broken: many
+// aborts must not cool a healthy account, while a real dial failure still does.
+func TestCanceledCallerIsNotAnEgressFailure(t *testing.T) {
+	e, tr := newEgressEdge(t, "http://"+closedLoopback(t))
+
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		req = req.WithContext(tunnel.WithRelayed(ctx))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("attempt %d status = %d; want an unmarked 502", i+1, rec.Code)
+		}
+		for _, h := range []string{HeaderNotServed, HeaderEgressFailed} {
+			if got := rec.Header().Get(h); got != "" {
+				t.Fatalf("attempt %d carried %s=%q", i+1, h, got)
+			}
+		}
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 0 || !s.OK {
+		t.Fatalf("tracker after canceled callers = %+v; want healthy", s)
+	}
+
+	// A genuine pre-connect failure on the same tracker still counts.
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("real dial status = %d; want 503", rec.Code)
+	}
+	if rec.Header().Get(HeaderEgressFailed) != "1" || rec.Header().Get(HeaderNotServed) != "1" {
+		t.Fatalf("real dial markers missing: %v", rec.Header())
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 1 {
+		t.Fatalf("tracker after a real dial failure = %+v; want one failure", s)
+	}
+}

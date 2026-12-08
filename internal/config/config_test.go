@@ -549,6 +549,78 @@ func TestNetworkFamilyDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+// The status/egress knobs are additive flat keys with documented defaults, and
+// a negative value is rejected rather than silently clamped.
+func TestStatusEgressConfigDefaultsAndValidation(t *testing.T) {
+	c := &Config{}
+	c.applyDefaults()
+	if c.StatusRefreshSeconds != 120 || c.StatusMaxAgeSeconds != 300 ||
+		c.EgressFailureThreshold != 3 || c.EgressCooldownSeconds != 60 {
+		t.Fatalf("defaults = %d/%d/%d/%d; want 120/300/3/60",
+			c.StatusRefreshSeconds, c.StatusMaxAgeSeconds, c.EgressFailureThreshold, c.EgressCooldownSeconds)
+	}
+
+	c = &Config{
+		StatusRefreshSeconds:   15,
+		StatusMaxAgeSeconds:    45,
+		EgressFailureThreshold: 7,
+		EgressCooldownSeconds:  90,
+	}
+	c.applyDefaults()
+	if c.StatusRefreshSeconds != 15 || c.StatusMaxAgeSeconds != 45 ||
+		c.EgressFailureThreshold != 7 || c.EgressCooldownSeconds != 90 {
+		t.Fatalf("explicit values overwritten: %+v", c)
+	}
+
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+	}{
+		{"refresh", func(c *Config) { c.StatusRefreshSeconds = -1 }},
+		{"max age", func(c *Config) { c.StatusMaxAgeSeconds = -1 }},
+		{"threshold", func(c *Config) { c.EgressFailureThreshold = -1 }},
+		{"cooldown", func(c *Config) { c.EgressCooldownSeconds = -1 }},
+	} {
+		c := baseClusterConfig(t)
+		c.applyDefaults()
+		tc.edit(c)
+		if err := c.validate(); err == nil {
+			t.Fatalf("%s: negative value was accepted", tc.name)
+		}
+	}
+}
+
+// An existing config without the new keys still loads with the defaults.
+func TestOldConfigLoadsWithStatusDefaults(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key.txt")
+	if err := os.WriteFile(key, []byte("k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	body := fmt.Sprintf(`{
+		"id": "laptop",
+		"role": "node",
+		"listen": "127.0.0.1:0",
+		"provider": {"base_url": "https://upstream.example.com", "session_header": "X-Session-Id"},
+		"key_file": %q,
+		"key_id": "laptop",
+		"session_salt": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	}`, key)
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("old config did not load: %v", err)
+	}
+	if c.StatusRefreshSeconds != 120 || c.StatusMaxAgeSeconds != 300 ||
+		c.EgressFailureThreshold != 3 || c.EgressCooldownSeconds != 60 {
+		t.Fatalf("old config defaults = %d/%d/%d/%d",
+			c.StatusRefreshSeconds, c.StatusMaxAgeSeconds, c.EgressFailureThreshold, c.EgressCooldownSeconds)
+	}
+}
+
 func writeKeyFile(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
