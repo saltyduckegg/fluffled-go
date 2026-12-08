@@ -265,7 +265,12 @@ A peer's cached status is reused for the smaller of 20 minutes and
 attempted (dial, DNS or TLS handshake) starts the egress cooldown after
 `egress_failure_threshold` (default 3) consecutive failures; a failure after a
 write attempt is neither retryable nor counted, and the cooldown lasts
-`egress_cooldown_seconds` (default 60). An upstream HTTP response, including a
+`egress_cooldown_seconds` (default 60). Before the cooldown is even involved, a
+pre-connect failure is retried on the same account for up to 45 seconds
+(exponential backoff from 0.5s, capped at 5s, bounded by the request's own
+deadline), because no byte reached the upstream: a recovered retry serves
+without a summary or a move, and only a window that runs out reports the marked
+`503`. An upstream HTTP response, including a
 5xx or 429, counts as an
 egress success and is never marked retryable. A marked local failure answers
 `503` with `X-Fluffle-Not-Served` and `X-Fluffle-Egress-Failed` on a relayed

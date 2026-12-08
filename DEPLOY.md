@@ -125,8 +125,12 @@ needed. A snapshot older than `status_max_age_seconds` is stale: it is shown as
 `fresh:false` and skipped by placement. After `egress_failure_threshold`
 consecutive pre-connect upstream transport failures, the account reports
 `serveLocal:false` and the edge refuses before dialing for
-`egress_cooldown_seconds`; a later success recovers it without a restart. Any
-upstream HTTP response (5xx and 429 included) is an egress success.
+`egress_cooldown_seconds`; a later success recovers it without a restart. A
+pre-connect failure is retried on the same account for up to 45 seconds before
+it counts at all: no byte reached the upstream, so a retry is safe and a
+recovered request is served without a summary or a move. Only a retry window
+that runs out answers with the marked `503` that sends the session elsewhere.
+Any upstream HTTP response (5xx and 429 included) is an egress success.
 
 `stay_bonus`, `home_bonus`, `move_slope` and `move_cap` are still parsed so an
 existing config loads, but they no longer affect placement or moves: the weighted
