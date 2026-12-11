@@ -24,6 +24,12 @@ type HelloInfo struct {
 	KeyID     string `json:"key_id,omitempty"`
 	ClusterID string `json:"cluster_id,omitempty"`
 	SaltFP    string `json:"salt_fp,omitempty"`
+	AccountFP string `json:"account_fp,omitempty"`
+}
+
+type helloReply struct {
+	ID        string `json:"id"`
+	AccountFP string `json:"account_fp,omitempty"`
 }
 
 // SaltFingerprint is a stable fingerprint of a session salt. It lets a hub
@@ -42,45 +48,48 @@ func Join(ctx context.Context, addr, fingerprint, host string, info HelloInfo) (
 // JoinWithConfig is Join with an optional client certificate for an mTLS
 // listener.
 func JoinWithConfig(ctx context.Context, addr, fingerprint, clientCert, clientKey, host string, info HelloInfo) (*tunnel.Session, string, error) {
+	sess, reply, err := joinWithConfig(ctx, addr, fingerprint, clientCert, clientKey, host, info)
+	return sess, reply.ID, err
+}
+
+func joinWithConfig(ctx context.Context, addr, fingerprint, clientCert, clientKey, host string, info HelloInfo) (*tunnel.Session, helloReply, error) {
 	if host == "" {
 		host = "fluffle"
 	}
 	tlsCfg, err := tlsutil.ClientConfigWithCert(fingerprint, clientCert, clientKey)
 	if err != nil {
-		return nil, "", err
+		return nil, helloReply{}, err
 	}
 	sess, err := tunnel.Dial(ctx, addr, tlsCfg)
 	if err != nil {
-		return nil, "", err
+		return nil, helloReply{}, err
 	}
 
 	body, _ := json.Marshal(info)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+host+"/hello", bytes.NewReader(body))
 	if err != nil {
 		_ = sess.Close()
-		return nil, "", err
+		return nil, helloReply{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := sess.Transport().RoundTrip(req)
 	if err != nil {
 		_ = sess.Close()
-		return nil, "", err
+		return nil, helloReply{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		_ = sess.Close()
-		return nil, "", fmt.Errorf("hub refused hello: %d %s", resp.StatusCode, string(msg))
+		return nil, helloReply{}, fmt.Errorf("hub refused hello: %d %s", resp.StatusCode, string(msg))
 	}
-	var out struct {
-		ID string `json:"id"`
-	}
+	var out helloReply
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out); err != nil {
 		_ = sess.Close()
-		return nil, "", fmt.Errorf("hub hello response: %w", err)
+		return nil, helloReply{}, fmt.Errorf("hub hello response: %w", err)
 	}
-	return sess, out.ID, nil
+	return sess, out, nil
 }
 
 // JoinLink dials one configured hub, lets the id it answers with in /hello
@@ -114,11 +123,13 @@ func (h *Hub) DialPeer(ctx context.Context, p config.Peer) (*tunnel.Session, err
 		KeyID:     h.selfKeyID(),
 		ClusterID: h.ClusterID,
 		SaltFP:    h.SaltFP,
+		AccountFP: h.edge.AccountFingerprint(),
 	}
-	sess, peerID, err := JoinWithConfig(ctx, p.Addr, p.Fingerprint, p.ClientCert, p.ClientKey, p.ID, info)
+	sess, reply, err := joinWithConfig(ctx, p.Addr, p.Fingerprint, p.ClientCert, p.ClientKey, p.ID, info)
 	if err != nil {
 		return nil, err
 	}
+	peerID := reply.ID
 	if peerID == "" {
 		peerID = p.ID
 	}
@@ -133,7 +144,7 @@ func (h *Hub) DialPeer(ctx context.Context, p config.Peer) (*tunnel.Session, err
 		delete(h.kinds, old.sess)
 		stale = old.sess
 	}
-	h.links[peerID] = &link{sess: sess, tr: sess.Transport(), kind: config.KindHub}
+	h.links[peerID] = &link{sess: sess, tr: sess.Transport(), kind: config.KindHub, accountFP: reply.AccountFP}
 	h.bySession[sess] = peerID
 	h.kinds[sess] = config.KindHub
 	h.mu.Unlock()

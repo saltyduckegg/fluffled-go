@@ -20,6 +20,50 @@ import (
 
 const testSalt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
+func TestAccountFingerprintTracksEffectiveUpstreamRouting(t *testing.T) {
+	defaults := config.Provider{
+		BaseURL: "https://provider.example", PathPrefix: "/tenant-a",
+		SessionHeader: "X-Session-Id", AuthHeader: "Authorization", AuthScheme: "Bearer",
+		ExtraHeaders: map[string]string{"X-Tenant": "project-a", "X-Region": "east"},
+	}
+	fingerprint := func(p config.Provider) string {
+		t.Helper()
+		e, err := New(&config.Config{Provider: p, KeyID: "same-account", SessionSalt: testSalt}, "same-key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.AccountFingerprint()
+	}
+	original := fingerprint(defaults)
+	equivalent := defaults
+	equivalent.BaseURL += "/"
+	equivalent.AuthHeader = "authorization"
+	equivalent.SessionHeader = "x-session-id"
+	equivalent.ExtraHeaders = map[string]string{"x-region": "east", "x-tenant": "project-a"}
+	if got := fingerprint(equivalent); got != original {
+		t.Fatal("equivalent header spellings and order changed the fingerprint")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*config.Provider)
+	}{
+		{"tenant path", func(p *config.Provider) { p.PathPrefix = "/tenant-b" }},
+		{"tenant header", func(p *config.Provider) {
+			p.ExtraHeaders = map[string]string{"X-Tenant": "project-b", "X-Region": "east"}
+		}},
+		{"auth header", func(p *config.Provider) { p.AuthHeader = "X-Api-Key" }},
+		{"auth scheme", func(p *config.Provider) { p.AuthScheme = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := defaults
+			tc.change(&changed)
+			if got := fingerprint(changed); got == original {
+				t.Fatal("changed upstream route reused the account fingerprint")
+			}
+		})
+	}
+}
+
 type recordingFwd struct {
 	moved        bool
 	blocked      bool
@@ -111,6 +155,51 @@ func TestSpentPlanFailsOver(t *testing.T) {
 	}
 	if fwd.header != "1" {
 		t.Fatalf("a spent plan did not mark the quota move: %q", fwd.header)
+	}
+}
+
+func TestSessionlessRequestStaysOnEntryAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"successful inference", http.StatusOK, `{"model":"fixture"}`},
+		{"spent allowance", http.StatusTooManyRequests, `{"error":{"type":"quota_exceeded"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("Authorization"); got != "Bearer local-key" {
+					t.Errorf("upstream authorization = %q, want the local credential", got)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer up.Close()
+
+			e, err := New(&config.Config{
+				KeyID: "entry", SessionSalt: testSalt,
+				Provider: config.Provider{
+					BaseURL: up.URL, SessionHeader: "X-Session-Id",
+					AuthHeader: "Authorization", AuthScheme: "Bearer",
+				},
+			}, "local-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fwd := &recordingFwd{peer: "hub", failoverTo: "other-hub"}
+			e.Fwd = fwd
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"fixture"}`))
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			if rec.Code != tc.status || rec.Body.String() != tc.body {
+				t.Fatalf("anonymous response = %d %q, want %d %q", rec.Code, rec.Body.String(), tc.status, tc.body)
+			}
+			if fwd.called || fwd.failover {
+				t.Fatalf("anonymous request left its entry account: forward=%v failover=%v", fwd.called, fwd.failover)
+			}
+		})
 	}
 }
 
@@ -620,6 +709,7 @@ func TestForwardReceivesMaskedIdentity(t *testing.T) {
 	e.Fwd = fwd
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("X-Opencode-Session-Id", "forwarded-conversation")
 	req.Header.Set("User-Agent", "opencode/evil/9.9.9/desktop")
 	req.Header.Set("X-Opencode-Client", "desktop")
 	e.ServeHTTP(httptest.NewRecorder(), req)

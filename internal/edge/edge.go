@@ -11,6 +11,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log"
@@ -236,6 +239,38 @@ func (e *Edge) ID() string { return e.cfg.ID }
 // KeyID names this process's credential.
 func (e *Edge) KeyID() string { return e.cfg.KeyID }
 
+// AccountFingerprint identifies the credential and configured upstream route on
+// an authenticated tunnel, without sending the credential, headers or salt.
+func (e *Edge) AccountFingerprint() string {
+	if e == nil || e.key == "" {
+		return ""
+	}
+	p := e.cfg.Provider
+	// HTTP header names are case-insensitive. The JSON encoder sorts map keys
+	// and frames the names and values, so equivalent configurations match.
+	extra := make(map[string]string, len(p.ExtraHeaders))
+	for name, value := range p.ExtraHeaders {
+		extra[strings.ToLower(name)] = value
+	}
+	fields := struct {
+		BaseURL, PathPrefix, SessionHeader, KeyID, AuthHeader, AuthScheme, Key string
+		ExtraHeaders                                                           map[string]string
+	}{
+		BaseURL:       strings.TrimRight(p.BaseURL, "/"),
+		PathPrefix:    p.PathPrefix,
+		SessionHeader: strings.ToLower(p.SessionHeader),
+		KeyID:         e.cfg.KeyID,
+		AuthHeader:    strings.ToLower(p.AuthHeader),
+		AuthScheme:    p.AuthScheme,
+		Key:           e.key,
+		ExtraHeaders:  extra,
+	}
+	mac := hmac.New(sha256.New, e.salt)
+	_, _ = io.WriteString(mac, "fluffle placement account v2\x00")
+	_ = json.NewEncoder(mac).Encode(fields)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 // SetEgress installs the shared outbound health tracker. A nil tracker keeps
 // the path healthy, which is what tests and single-purpose edges use.
 func (e *Edge) SetEgress(t *egress.Tracker) { e.egress = t }
@@ -321,6 +356,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sid = r.Header.Get(h)
 	}
 	conversation := Conversation(r.Header, e.cfg.Provider.SessionHeader)
+	var fwd Forwarder
+	if !forwarded && (sid != "" || conversation != "") {
+		fwd = e.forwarder()
+	}
 
 	// Present this node's identity before any forwarding decision, so the
 	// original client's values never leave this process, even inside the
@@ -328,8 +367,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.ApplyClientIdentity(r.Header)
 
 	// A session that already lives elsewhere goes there, before anything else.
+	// Without an identity, only the entry account can serve the request.
 	subagent := Subagent(r.Header)
-	if fwd := e.forwarder(); !forwarded && fwd != nil {
+	if fwd != nil {
 		peer, moved, blocked := fwd.Target(sid, conversation, len(body)/4, subagent)
 		if blocked {
 			// The session's previous account is unreachable and this node
@@ -447,31 +487,28 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// A 429 is either the burst limiter or a spent plan. The first clears by
 	// waiting, so it goes back untouched; the second needs another account.
-	if resp.StatusCode == http.StatusTooManyRequests && !forwarded {
-		fwd := e.forwarder()
-		if fwd != nil {
-			peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-			_ = resp.Body.Close()
-			if !shortTermLimit(peek) {
-				if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
-					// The plan is spent, so this is a quota move: the hub must
-					// leave this account and summarize the prefix.
-					SetMoved(r.Header)
-					if fwd.Forward(w, r, body, peer) {
-						return
-					}
+	if resp.StatusCode == http.StatusTooManyRequests && fwd != nil {
+		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		_ = resp.Body.Close()
+		if !shortTermLimit(peek) {
+			if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
+				// The plan is spent, so this is a quota move: the hub must
+				// leave this account and summarize the prefix.
+				SetMoved(r.Header)
+				if fwd.Forward(w, r, body, peer) {
+					return
 				}
 			}
-			copyHeader(w.Header(), resp.Header)
-			StripHopByHop(w.Header())
-			stripInternal(w.Header())
-			if wantServedBy {
-				w.Header().Set(HeaderServedBy, servedByID)
-			}
-			w.WriteHeader(resp.StatusCode)
-			_, _ = w.Write(peek)
-			return
 		}
+		copyHeader(w.Header(), resp.Header)
+		StripHopByHop(w.Header())
+		stripInternal(w.Header())
+		if wantServedBy {
+			w.Header().Set(HeaderServedBy, servedByID)
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(peek)
+		return
 	}
 
 	log.Printf("%s %s -> %d in %s (forwarded=%v)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded)

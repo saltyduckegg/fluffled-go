@@ -627,13 +627,14 @@ Measured on the deployment's summariser endpoint, one percent of the five-hour
 window is about 66k tokens below 512k of context, and about half that above it.
 A 260k-token session therefore costs roughly 4% of the window per compaction.
 
-## Known limitation: session state
+## Session state
 
 The node's session table (affinity owner, epoch and the per-conversation
 `Served`/`Sent`/`Moved` hints) and the hub's affinity table and compaction
-summary cache live in the process. They are lost on a hub restart and when the
-8192-session first-in-first-out cap evicts a record. The node side is covered by
-a persisted set of the affinities it has already placed.
+summary cache live in the process. Restarting a process clears those in-memory
+records, and the affinity tables evict the oldest entries at 8192 sessions.
+The persisted node set and Hub journal let the routing path distinguish new
+work from previously exposed conversations after such a loss.
 
 - **The node persists seen affinities.** Each node appends the salted hash of
   every affinity id it places to `session_state_file`
@@ -650,11 +651,6 @@ a persisted set of the affinities it has already placed.
   restart. The file is bounded: the newest 16 384 affinities (twice the session
   table) are kept, oldest first, and a larger file is compacted in place with an
   atomic rename.
-- **Hub restart re-opens the window.** A hub's affinity, moved and summary-cache
-  state is still in memory. A request that reaches a hub which lost its state can
-  still be placed as new, so the node-side set does not cover a hub restart. The
-  hub's own boot check remains a second guard for the first request of a
-  placement.
 - **A damaged or lost state file degrades the run.** A missing or empty file is
   created with a fresh header and is not degraded only on first enable, which
   writes the empty `<path>.enabled` marker. A file lost or emptied after that
@@ -696,6 +692,60 @@ cross-account raw leak in that path.
 
 The bounds remain: 64 serving hints and 256 moved/sent entries per session, 8192
 sessions per hub, and 16 384 persisted seen affinities per node.
+
+### Hub placement state
+
+Set `hub_placement_state_file` to a persistent, writable path for each Hub.
+The default is `hub-placement-state.jsonl` relative to the Hub's working
+directory. Keep the file and its adjacent `.enabled` and `.head` files together
+across restarts. Create the parent directory ahead of time and use a separate
+path for each Hub process. The journal stores HMACs of conversation, route and
+account identifiers. It contains no session IDs, API keys, request bodies or
+summaries.
+
+A Hub records potential exposure before sending inference or asking the
+entry node to serve locally. It can reuse a verified route after a restart or
+in-memory eviction. An account fingerprint exchanged in the authenticated
+tunnel handshake binds the route to the credential, upstream address and path,
+configured auth and extra headers, and the session salt. Changing those
+settings invalidates that proof even when the account label or key is reused.
+Owner changes, uncertain exposure and terminal peer requests leave evidence
+that requires summarizing before the owner path can serve the conversation
+again. If a summary is unavailable, the owner answers `503` before sending the
+request to an upstream.
+
+Upgrade the entry nodes before the Hubs. A current entry node can attest to a
+fresh conversation, including a new child of a live parent. Without a record,
+an upgraded Hub accepts raw first placement only with a fresh marker from a
+current authenticated entry node and a valid owner and epoch. Treat existing
+conversations first seen during the upgrade as unverified, including ones that
+carry an old route hint. An older Hub can still serve traffic using its older
+routing behavior. Mixed-version deployments have the journal's protection on
+owner paths through upgraded Hubs. The journal is local evidence and is never
+copied between Hubs. A new owner uses its own evidence and the entry node's
+migration markers. Loopback inference goes directly to that Hub's account.
+Clients may omit both session and conversation identifiers to use the entry
+node's own account. These requests do not fail over on quota exhaustion.
+Provide a stable session or conversation identifier for cross-account routing.
+
+The journal keeps the latest 16 384 distinct conversations by insertion order.
+An older returning conversation with no retained evidence still needs a summary
+or a `503` unless the current entry can attest it is fresh. If both the entry and
+the Hub have lost all evidence and the entry marks old work fresh, the Hub
+cannot tell it apart from a new conversation.
+
+Check `hubPlacement.healthy`, `hubPlacement.entries`, and
+`hubPlacement.capacity` in `/status`. A damaged or missing journal after enable,
+an invalid scope, or a failed write makes the journal unhealthy. Tunnel
+inference that requires the journal receives a readable `503`. The Hub logs the
+failure and keeps the files for diagnosis. The committed head validates all
+journal bytes, including complete-record truncations and interrupted journal
+updates. Use a matching, current copy for recovery. A coherent older backup of
+both files can validate but omits later exposure evidence. If the current files
+cannot be recovered, drain and stop the Hub, move all three files aside, and
+restart with an empty journal. Existing conversations then follow the same
+conservative rules as first enable. Summary caches remain in-memory and can be
+rebuilt after restart.
 
 ## Two hubs
 

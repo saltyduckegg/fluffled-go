@@ -90,6 +90,13 @@ type Compact struct {
 	LastAt       string `json:"lastAt"`
 }
 
+// HubPlacement reports only operational state, with no conversation metadata.
+type HubPlacement struct {
+	Healthy  bool `json:"healthy"`
+	Entries  int  `json:"entries"`
+	Capacity int  `json:"capacity"`
+}
+
 // egressView is the local upstream health, always present so a reader can tell
 // "healthy" from "an older node that did not report it".
 type egressView struct {
@@ -102,22 +109,23 @@ type egressView struct {
 }
 
 type view struct {
-	ID          string         `json:"id,omitempty"`
-	Role        string         `json:"role,omitempty"`
-	Draining    bool           `json:"draining"`
-	Key         string         `json:"key"`
-	OK          bool           `json:"ok"`
-	Fresh       bool           `json:"fresh"`
-	Error       string         `json:"error,omitempty"`
-	LastErrorAt string         `json:"lastErrorAt,omitempty"`
-	Headroom    float64        `json:"headroom"`
-	Binding     string         `json:"binding"`
-	AgeSecond   int64          `json:"ageSeconds"`
-	ServeLocal  bool           `json:"serveLocal"`
-	Egress      egressView     `json:"egress"`
-	Windows     meter.Snapshot `json:"windows"`
-	Spend       Spend          `json:"spend"`
-	Compact     *Compact       `json:"compact,omitempty"`
+	ID           string         `json:"id,omitempty"`
+	Role         string         `json:"role,omitempty"`
+	Draining     bool           `json:"draining"`
+	Key          string         `json:"key"`
+	OK           bool           `json:"ok"`
+	Fresh        bool           `json:"fresh"`
+	Error        string         `json:"error,omitempty"`
+	LastErrorAt  string         `json:"lastErrorAt,omitempty"`
+	Headroom     float64        `json:"headroom"`
+	Binding      string         `json:"binding"`
+	AgeSecond    int64          `json:"ageSeconds"`
+	ServeLocal   bool           `json:"serveLocal"`
+	Egress       egressView     `json:"egress"`
+	Windows      meter.Snapshot `json:"windows"`
+	Spend        Spend          `json:"spend"`
+	Compact      *Compact       `json:"compact,omitempty"`
+	HubPlacement *HubPlacement  `json:"hubPlacement,omitempty"`
 }
 
 // Options adds this process's identity to the status view. KeyID stays the
@@ -133,6 +141,8 @@ type Options struct {
 	Egress   func() egress.Snapshot
 	// Compact reports the last compaction chain outcome. Nil omits the object.
 	Compact func() *Compact
+	// HubPlacement reports the durable Hub placement journal's status.
+	HubPlacement func() *HubPlacement
 }
 
 // Handler returns the status endpoint.
@@ -189,6 +199,9 @@ func HandlerWithOptions(opts Options, keyID string, st *Store) http.HandlerFunc 
 
 		if opts.Compact != nil {
 			v.Compact = opts.Compact()
+		}
+		if opts.HubPlacement != nil {
+			v.HubPlacement = opts.HubPlacement()
 		}
 
 		w.Header().Set("Content-Type", "application/json")
