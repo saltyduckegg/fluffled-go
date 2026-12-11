@@ -445,12 +445,30 @@ WantedBy=multi-user.target
 The standing deployment keeps the pre-rename `trinity-node` unit and the
 `/home/trinity` paths; the block above is for a fresh install.
 
-Windows, as a scheduled task at logon:
+Windows, as a scheduled task at startup and at logon:
 
 ```powershell
-schtasks /Create /TN FluffleNode /SC ONLOGON /RL LIMITED `
-  /TR "C:\fluffle\bin\fluffled.exe -config C:\fluffle\config.json"
+$action = New-ScheduledTaskAction -Execute "C:\fluffle\bin\fluffled.exe" `
+  -Argument "-config C:\fluffle\config.json"
+$triggers = @(
+  (New-ScheduledTaskTrigger -AtStartup),
+  (New-ScheduledTaskTrigger -AtLogOn)
+)
+$settings = New-ScheduledTaskSettingsSet `
+  -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+  -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+  -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName FluffleNode -Action $action `
+  -Trigger $triggers -Settings $settings
 ```
+
+A task created with `schtasks /Create` gets a **72-hour** `ExecutionTimeLimit` by
+default. Windows terminates the node when that mark passes, and with no restart
+policy nothing brings it back: the client then gets `ECONNREFUSED` on the node's
+port until someone starts the task again. `-ExecutionTimeLimit (New-TimeSpan
+-Seconds 0)` removes the limit; the restart policy covers a crash. Check a
+running task with `Get-ScheduledTask` and repair it with `Set-ScheduledTask
+-Settings` the same way.
 
 ## Routing
 
