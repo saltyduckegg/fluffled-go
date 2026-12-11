@@ -33,6 +33,21 @@ import (
 
 const tailLimit = 256 * 1024
 
+// DefaultEgressRetryWindow is how long one request keeps trying the same
+// account after a pre-connect upstream failure, before the edge reports the
+// failure as not served and lets the relay move the session. A retry is safe
+// only before the request is written: no byte has reached the upstream yet, so
+// a retry cannot duplicate it and the same account still has not seen it.
+const DefaultEgressRetryWindow = 45 * time.Second
+
+// Egress retry backoff: the wait after the first failed attempt, doubled per
+// attempt up to the cap. A short blip is retried quickly, while a path that
+// stays down for the whole window is not hammered.
+const (
+	egressRetryFirstDelay = 500 * time.Millisecond
+	egressRetryMaxDelay   = 5 * time.Second
+)
+
 // HeaderMoved marks a request whose session the router moved off the account
 // that was serving it because that account ran low. A manual model switch never
 // carries it, so that kind of arrival keeps its full prefix.
@@ -184,6 +199,12 @@ type Edge struct {
 	egress *egress.Tracker
 	// OnReport is called once per request that reported its usage.
 	OnReport func(meter.Report)
+	// retryWindow bounds how long one request retries the same account after a
+	// pre-connect egress failure. Zero uses DefaultEgressRetryWindow.
+	retryWindow time.Duration
+	// retryBackoff is the first wait between retries. Zero uses
+	// egressRetryFirstDelay.
+	retryBackoff time.Duration
 	// Fwd, when set, decides whether this session runs elsewhere and moves it.
 	// Set it through SetForwarder: a node replaces it whenever it rejoins its hub.
 	Fwd   Forwarder
@@ -238,6 +259,8 @@ func New(cfg *config.Config, key string) (*Edge, error) {
 				return tr
 			}(),
 		},
+		retryWindow:  DefaultEgressRetryWindow,
+		retryBackoff: egressRetryFirstDelay,
 	}, nil
 }
 
@@ -385,18 +408,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The trace tells whether the request was attempted at all. Only a request
-	// whose WroteRequest never fired (dial, DNS or TLS failed first) is safe to
-	// retry: a WroteRequest with an error may still have sent some bytes.
-	var wroteRequest atomic.Bool
-	trace := &httptrace.ClientTrace{
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			wroteRequest.Store(true)
-		},
-	}
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
-
-	resp, err := e.client.Do(req)
+	// A pre-connect egress failure left the upstream untouched, so retrying the
+	// same account cannot duplicate the request and avoids a summary and a move
+	// to another account. Keep trying until the retry window ends; only then
+	// report the failure as not served so the relay can move the session.
+	resp, wroteRequest, attempts, err := e.doUpstream(r.Context(), req, outBody)
 	if err != nil {
 		log.Printf("upstream: %v", err)
 		// A caller that went away (client abort, tunnel close) says nothing
@@ -410,7 +426,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Only a failure before the write attempt counts toward the egress
 		// cooldown. A post-write failure may have reached the upstream and is
 		// not a health signal about the path.
-		if retryableEgress(wroteRequest.Load()) {
+		if retryableEgress(wroteRequest) {
+			if attempts > 1 {
+				log.Printf("upstream: same-account retry gave up after %d attempts", attempts)
+			}
 			if e.egress != nil {
 				e.egress.Failure()
 			}
@@ -668,6 +687,80 @@ func ShortTermLimit(body []byte) bool { return shortTermLimit(body) }
 // a dial, DNS or TLS handshake failure. Once bytes were written, the upstream
 // may have processed the request, so a retry could duplicate it.
 func retryableEgress(wroteRequest bool) bool { return !wroteRequest }
+
+// doUpstream sends tmpl, whose body is body, and retries the same account
+// after a pre-connect failure until the retry window ends. wrote reports the
+// last attempt's write state: a post-write failure may have reached the
+// upstream and is never retried. attempts is the number of tries made.
+func (e *Edge) doUpstream(ctx context.Context, tmpl *http.Request, body []byte) (resp *http.Response, wrote bool, attempts int, err error) {
+	deadline := time.Now().Add(e.retryWindowValue())
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	backoff := e.retryBackoffValue()
+	for {
+		attempts++
+		resp, wrote, err = e.attempt(ctx, tmpl, body)
+		if err == nil || ctx.Err() != nil || !retryableEgress(wrote) || !time.Now().Before(deadline) {
+			return resp, wrote, attempts, err
+		}
+		wait := backoff
+		if remaining := time.Until(deadline); wait > remaining {
+			wait = remaining
+		}
+		log.Printf("upstream: attempt %d failed before the request was written: %v; retrying in %s",
+			attempts, err, wait.Round(time.Millisecond))
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false, attempts, ctx.Err()
+		case <-timer.C:
+		}
+		if backoff < egressRetryMaxDelay {
+			backoff *= 2
+			if backoff > egressRetryMaxDelay {
+				backoff = egressRetryMaxDelay
+			}
+		}
+	}
+}
+
+// attempt is one upstream try. The request is rebuilt from tmpl each time so a
+// retry replays the same body and headers; the trace records whether the
+// attempt wrote the request, the only fact that makes a retry unsafe.
+func (e *Edge) attempt(ctx context.Context, tmpl *http.Request, body []byte) (*http.Response, bool, error) {
+	var wrote atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			wrote.Store(true)
+		},
+	}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), tmpl.Method, tmpl.URL.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header = tmpl.Header.Clone()
+	req.ContentLength = int64(len(body))
+	resp, err := e.client.Do(req)
+	return resp, wrote.Load(), err
+}
+
+// retryWindowValue is the configured window, or the default when unset.
+func (e *Edge) retryWindowValue() time.Duration {
+	if e != nil && e.retryWindow > 0 {
+		return e.retryWindow
+	}
+	return DefaultEgressRetryWindow
+}
+
+// retryBackoffValue is the configured first delay, or the default when unset.
+func (e *Edge) retryBackoffValue() time.Duration {
+	if e != nil && e.retryBackoff > 0 {
+		return e.retryBackoff
+	}
+	return egressRetryFirstDelay
+}
 
 // writeEgressFailure answers a local upstream transport failure. The response
 // is a readable 503 rather than a bare 502. The internal retry markers are only

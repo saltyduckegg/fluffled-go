@@ -46,6 +46,10 @@ func newEgressEdge(t *testing.T, baseURL string) (*Edge, *egress.Tracker) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Tests keep the same-account retry window short; the production default
+	// is DefaultEgressRetryWindow.
+	e.retryWindow = 40 * time.Millisecond
+	e.retryBackoff = 5 * time.Millisecond
 	tr := egress.New(3, time.Minute)
 	e.SetEgress(tr)
 	return e, tr
@@ -181,7 +185,9 @@ func TestPostWriteFailureIsNotMarked(t *testing.T) {
 // retryable and does not count toward the cooldown.
 func TestWriteErrorIsNotRetryable(t *testing.T) {
 	e, tr := newEgressEdge(t, "http://unused.example")
+	var calls int
 	e.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
 		if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.WroteRequest != nil {
 			trace.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("write failed")})
 		}
@@ -190,6 +196,9 @@ func TestWriteErrorIsNotRetryable(t *testing.T) {
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, relayedRequest())
 
+	if calls != 1 {
+		t.Fatalf("upstream calls = %d; a post-write failure must not be retried", calls)
+	}
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d; want 502 (body %q)", rec.Code, rec.Body.String())
 	}
@@ -293,5 +302,124 @@ func TestCanceledCallerIsNotAnEgressFailure(t *testing.T) {
 	}
 	if s := tr.Snapshot(); s.ConsecutiveFailures != 1 {
 		t.Fatalf("tracker after a real dial failure = %+v; want one failure", s)
+	}
+}
+
+// A pre-connect failure is retried on the same account, so a short blip is
+// served without a summary and without moving the session to another account.
+func TestEgressFailureRetriesTheSameAccount(t *testing.T) {
+	e, tr := newEgressEdge(t, "http://unused.example")
+	e.retryWindow = 200 * time.Millisecond
+	e.retryBackoff = 5 * time.Millisecond
+	var calls int
+	e.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls < 3 {
+			return nil, errors.New("dial tcp: network is unreachable")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if calls != 3 {
+		t.Fatalf("upstream calls = %d; want 3 (two failures, then the retry)", calls)
+	}
+	if s := tr.Snapshot(); !s.OK || s.ConsecutiveFailures != 0 {
+		t.Fatalf("tracker = %+v; a recovered retry must not fail the account", s)
+	}
+}
+
+// After the window the edge stops retrying and marks the failure not served,
+// so the relay moves the session only once the same account had its time.
+func TestEgressRetryWindowExhaustedMarksNotServed(t *testing.T) {
+	e, tr := newEgressEdge(t, "http://unused.example")
+	e.retryWindow = 80 * time.Millisecond
+	e.retryBackoff = 10 * time.Millisecond
+	var calls int
+	e.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("dial tcp: network is unreachable")
+	})}
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want 503 (body %q)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get(HeaderEgressFailed) != "1" || rec.Header().Get(HeaderNotServed) != "1" {
+		t.Fatalf("window exhaustion was not marked: %v", rec.Header())
+	}
+	if calls < 2 {
+		t.Fatalf("upstream calls = %d; the window must retry the same account", calls)
+	}
+	if elapsed < 60*time.Millisecond {
+		t.Fatalf("elapsed = %s; the retry window was not honoured", elapsed)
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 1 {
+		t.Fatalf("tracker = %+v; the whole window must count as one failure", s)
+	}
+}
+
+// A caller that goes away during the window stops the retries and is not an
+// egress failure of the account.
+func TestEgressRetryStopsWhenTheCallerCancels(t *testing.T) {
+	e, tr := newEgressEdge(t, "http://unused.example")
+	e.retryWindow = time.Second
+	e.retryBackoff = 10 * time.Millisecond
+	var calls int
+	e.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("dial tcp: network is unreachable")
+	})}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req = req.WithContext(tunnel.WithRelayed(ctx))
+	rec := httptest.NewRecorder()
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d; want an unmarked 502 (body %q)", rec.Code, rec.Body.String())
+	}
+	for _, h := range []string{HeaderNotServed, HeaderEgressFailed} {
+		if got := rec.Header().Get(h); got != "" {
+			t.Fatalf("canceled retry carried %s=%q", h, got)
+		}
+	}
+	if calls < 2 || calls > 20 {
+		t.Fatalf("upstream calls = %d; the retries should stop at the cancel", calls)
+	}
+	if s := tr.Snapshot(); s.ConsecutiveFailures != 0 || !s.OK {
+		t.Fatalf("tracker after a canceled retry = %+v; want healthy", s)
+	}
+}
+
+// Production retries the same account for the documented window; the test
+// helper above shortens it only for tests.
+func TestDefaultEgressRetryWindow(t *testing.T) {
+	e, err := New(&config.Config{
+		ID:          "node",
+		KeyID:       "node",
+		Provider:    config.Provider{BaseURL: "http://unused.example"},
+		SessionSalt: testSalt,
+	}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := e.retryWindowValue(); got != 45*time.Second {
+		t.Fatalf("default retry window = %s; want 45s", got)
 	}
 }
