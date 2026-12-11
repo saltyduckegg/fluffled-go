@@ -136,13 +136,13 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.Handle("/status", statusHandler)
-	mux.Handle("/", e)
 
 	if cfg.Role == "hub" {
 		runHub(cfg, e, localStatus, mux, statusHandler, compactor, func(h *relay.Hub) { hubRef = h })
 		return
 	}
 
+	mux.Handle("/", e)
 	startNode(cfg, e, mux, localStatus)
 
 	log.Printf("node %s listening %s -> %s (%s%s)", cfg.ID, cfg.Listen, cfg.Provider.Name, cfg.Provider.BaseURL, cfg.Provider.PathPrefix)
@@ -346,22 +346,8 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	hub.Status = hub.StatusHandler(statusHandler)
 	register(hub)
 
-	// A loopback drain endpoint for a rolling restart. Existing sessions keep
-	// being served; only new sessions are told to use the other hub.
-	mux.HandleFunc("/admin/drain", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if cfg.AdminToken != "" && r.Header.Get("X-Admin-Token") != cfg.AdminToken {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		drain := r.URL.Query().Get("off") != "1"
-		hub.SetDraining(drain)
-		log.Printf("hub: draining=%v", drain)
-		w.WriteHeader(http.StatusNoContent)
-	})
+	mux.Handle("/admin/drain", drainHandler(hub, cfg.AdminToken))
+	mux.Handle("/", hub)
 
 	tlsCfg, err := tlsutil.ServerConfig(cert, cfg.ClientCA)
 	if err != nil {
@@ -386,7 +372,9 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 
 	log.Printf("hub %s local %s forward %s (%d peers)", cfg.ID, cfg.Listen, cfg.ForwardListen, len(cfg.Peers))
 	log.Printf("hub certificate fingerprint: %s", tlsutil.Fingerprint(cert))
-	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+	server := &http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	hub.TrackDrainResponses(server)
+	log.Fatal(server.ListenAndServe())
 }
 
 // newCompactor builds the ordered provider chain and the optional Go fallback

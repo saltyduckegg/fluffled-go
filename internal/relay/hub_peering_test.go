@@ -63,7 +63,11 @@ type hubRig struct {
 
 func newHubRig(t *testing.T, id string, pct, headroom float64, peers []config.Peer, compactor *compact.Manager) *hubRig {
 	t.Helper()
-	up := newUpstream(http.StatusOK)
+	return newHubRigWithUpstream(t, id, pct, headroom, peers, compactor, newUpstream(http.StatusOK))
+}
+
+func newHubRigWithUpstream(t *testing.T, id string, pct, headroom float64, peers []config.Peer, compactor *compact.Manager, up *upstream) *hubRig {
+	t.Helper()
 	e := newEdge(t, id, up.srv.URL)
 	hub := NewHub(e, peers, 0.15, hubStatus(pct, headroom), 0.90, compactor)
 	hub.Rnd = func() float64 { return 0 } // deterministic placements in tests
@@ -108,13 +112,18 @@ func newHubRig(t *testing.T, id string, pct, headroom float64, peers []config.Pe
 // newTwoHubs starts hub B (accepter) and hub A (dialer) and joins their link.
 func newTwoHubs(t *testing.T, peersA, peersB []config.Peer, compA, compB *compact.Manager, pctA, pctB float64) (*hubRig, *hubRig) {
 	t.Helper()
+	return newTwoHubsWithUpstreamA(t, peersA, peersB, compA, compB, pctA, pctB, newUpstream(http.StatusOK))
+}
+
+func newTwoHubsWithUpstreamA(t *testing.T, peersA, peersB []config.Peer, compA, compB *compact.Manager, pctA, pctB float64, upA *upstream) (*hubRig, *hubRig) {
+	t.Helper()
 	bPeers := append([]config.Peer{}, peersB...)
 	bPeers = append(bPeers, config.Peer{ID: "hub-a", Kind: config.KindHub, Token: "ab-token"})
 	b := newHubRig(t, "hub-b", pctB, 0.90, bPeers, compB)
 
 	aPeers := append([]config.Peer{}, peersA...)
 	aPeers = append(aPeers, config.Peer{ID: "hub-b", Kind: config.KindHub, Addr: b.addr, Fingerprint: b.fp, Token: "ab-token"})
-	a := newHubRig(t, "hub-a", pctA, 0.90, aPeers, compA)
+	a := newHubRigWithUpstream(t, "hub-a", pctA, 0.90, aPeers, compA, upA)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

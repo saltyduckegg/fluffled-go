@@ -63,10 +63,20 @@ func (s *Session) Close() error { return s.inner.Close() }
 // the identity of the sender is the authenticated tunnel, not something the
 // client can put in a header.
 func (s *Session) Serve(h http.Handler) error {
-	srv := &http.Server{
-		Handler:           markRelayed(h),
+	return s.ServeServer(&http.Server{
+		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
+	})
+}
+
+// ServeServer runs a configured HTTP server over the session's streams, with
+// the same relayed-request marker as Serve. It takes ownership of srv.
+func (s *Session) ServeServer(srv *http.Server) error {
+	handler := srv.Handler
+	if handler == nil {
+		handler = http.DefaultServeMux
 	}
+	srv.Handler = markRelayed(handler)
 	return srv.Serve(&streamListener{s: s.inner})
 }
 

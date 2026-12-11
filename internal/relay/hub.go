@@ -64,8 +64,8 @@ type Hub struct {
 	maybe      map[string]string
 	maybeOrder []string
 	cached     map[string]statusEntry
-	draining   bool
 	compactor  *compact.Manager
+	drain      hubDrain
 	// Rnd is uniform in [0,1), injectable for tests. A nil value is
 	// deterministic and picks the heaviest candidate.
 	Rnd func() float64
@@ -171,21 +171,6 @@ func (h *Hub) selfKeyID() string {
 		return h.edge.KeyID()
 	}
 	return ""
-}
-
-// SetDraining marks this hub as draining. New sessions are refused with 503
-// while existing sessions and hub-peer egress continue.
-func (h *Hub) SetDraining(v bool) {
-	h.mu.Lock()
-	h.draining = v
-	h.mu.Unlock()
-}
-
-// Draining reports the current drain state.
-func (h *Hub) Draining() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.draining
 }
 
 // entryOf reads a peer's status, reusing a copy until the peer cache expires.
@@ -1022,31 +1007,43 @@ func (h *Hub) ServeSession(sess *tunnel.Session) error {
 		}
 		h.mu.Unlock()
 	}()
-	return sess.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.serve(w, r, sess)
-	}))
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.serve(w, r, sess)
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	h.TrackDrainResponses(server)
+	return sess.ServeServer(server)
 }
 
 func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session) {
-	switch {
-	case r.URL.Path == "/hello":
+	if r.URL.Path == "/hello" {
 		h.hello(w, r, sess)
-	case r.URL.Path == "/status" && h.Status != nil:
-		// An unauthenticated tunnel must not read the status view.
-		if h.sourceOf(sess) == "" {
-			http.Error(w, "hello first", http.StatusUnauthorized)
+		return
+	}
+	// The tunnel is the authenticated source, so no source header is needed.
+	source := h.sourceOf(sess)
+	if source == "" {
+		http.Error(w, "hello first", http.StatusUnauthorized)
+		return
+	}
+	switch r.URL.Path {
+	case "/status":
+		if h.Status == nil {
+			http.NotFound(w, r)
 			return
 		}
 		h.Status.ServeHTTP(w, r)
+	case "/healthz":
+		h.edge.ServeHTTP(w, r)
 	default:
-		// Everything else that arrives over a tunnel is a relay request. The
-		// tunnel is the authenticated source, so no source header is needed.
-		if h.sourceOf(sess) == "" {
-			http.Error(w, "hello first", http.StatusUnauthorized)
+		if !h.admitInference(w, true) {
 			return
 		}
+		defer h.finishInferenceResponse(r)
 		if h.kindOf(sess) == config.KindHub {
-			h.serveDirect(w, r, h.sourceOf(sess))
+			h.serveDirect(w, r, source)
 			return
 		}
 		h.route(w, r, sess)
@@ -1280,7 +1277,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	h.mu.Lock()
 	_, knownPlacement := h.affinity[placement]
 	h.mu.Unlock()
-	if h.Draining() && !knownPlacement && hint == "" && !moved {
+	if h.steeringNewSessions() && !knownPlacement && hint == "" && !moved {
 		w.Header().Set("Retry-After", "30")
 		w.Header().Set(edge.HeaderNotServed, "1")
 		http.Error(w, "hub is draining", http.StatusServiceUnavailable)
