@@ -470,3 +470,29 @@ func TestHubPlacementRejectsInvalidHopBeforeRecording(t *testing.T) {
 	}
 	requireNoPlacementBody(t, h.up)
 }
+
+// TestHubPlacementRowWithoutAccountIsNoEvidence covers a peer that announced no
+// account fingerprint (a build before placement evidence): its first placement
+// writes a row with no account, and a later turn must not be refused as a move.
+// The row is rewritten once an attempt names an account.
+func TestHubPlacementRowWithoutAccountIsNoEvidence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub-placement-state.jsonl")
+	j := OpenHubPlacementJournal(path, "hub", testCluster)
+	if !j.healthy() {
+		t.Fatal("journal is not healthy")
+	}
+	key := movedKey("s1", "conv1")
+	if _, err := j.reserve(key, "node-c", "", false, true); err != nil {
+		t.Fatalf("first placement reservation: %v", err)
+	}
+	entry, found := j.lookup(key)
+	if !found || entry.account == "" || entry.route == "" {
+		t.Fatalf("entry = %+v; want a row that names the unverified route", entry)
+	}
+	if _, same := (&Hub{PlacementJournal: j}).restoredAccount(entry); same {
+		t.Fatal("a row without an account fingerprint reported a verified account")
+	}
+	if _, err := j.reserve(key, "node-c", "", false, false); err != nil {
+		t.Fatalf("a later turn was refused on a row without an account fingerprint: %v", err)
+	}
+}
