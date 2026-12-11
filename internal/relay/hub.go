@@ -1275,9 +1275,17 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		entry, found := j.lookup(movedKey(session, conversation))
 		if found {
 			account, same := h.restoredAccount(entry)
-			if same && (hint == "" || hint == account) && (home == "" || home == h.SelfID()) {
+			switch {
+			case same && (hint == "" || hint == account) && (home == "" || home == h.SelfID()):
 				hint = account
-			} else {
+			case entry.account == "" && hint != "":
+				// A row from before account fingerprints were announced: it
+				// names no account, but the entry node names the peer that
+				// served it. Keep that hint and let the next reserve rewrite the
+				// row; forcing a move here would refuse every short conversation
+				// on that peer forever.
+				log.Printf("hub: place %s placement evidence has no account; keeping the entry hint", sessionFields(session, conversation))
+			default:
 				journalRequiresMove = true
 			}
 			newConversation = false

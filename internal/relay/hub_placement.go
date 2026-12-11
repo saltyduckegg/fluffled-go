@@ -85,7 +85,14 @@ func (j *HubPlacementJournal) digest(domain, value string) string {
 
 func (j *HubPlacementJournal) account(id, fingerprint string) string {
 	if !validPlacementDigest(fingerprint) {
-		return ""
+		if id == "" {
+			return ""
+		}
+		// The peer announced no account fingerprint (a build before placement
+		// evidence). Name the route instead: the same peer on the same route is
+		// provable, and a peer that starts announcing a fingerprint gets a
+		// different digest, so its first turn after the upgrade is summarized.
+		return j.digest("account-unverified", id)
 	}
 	return j.digest("account", id+"\x00"+fingerprint)
 }
@@ -351,7 +358,10 @@ func (j *HubPlacementJournal) reserve(key, target, fingerprint string, moved, fi
 	id := j.digest("conversation", key)
 	old, found := j.entries[id]
 	account := j.account(target, fingerprint)
-	if !moved && ((!found && !first) || (found && (account == "" || old.account != account))) {
+	// A row with no account is no evidence: it was written for a peer that
+	// announced no account fingerprint. The attempt names the account now, and
+	// the append below rewrites the row, so it is not a change to refuse.
+	if !moved && ((!found && !first) || (found && old.account != "" && (account == "" || old.account != account))) {
 		return nil, errPlacementMove
 	}
 	if moved {
