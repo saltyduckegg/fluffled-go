@@ -155,9 +155,10 @@ func TestSeenAffinityLiveSubagentIsFirstPlacement(t *testing.T) {
 	}
 }
 
-// TestSeenAffinityRestartSubagentIsMoved: after a restart the same subagent
-// shape has no live main record, so it is moved and never sent raw.
-func TestSeenAffinityRestartSubagentIsMoved(t *testing.T) {
+// TestSeenAffinityRestartSubagentIsFirstPlaced: a subagent conversation the node
+// never placed is a first placement after a restart, even under a restored
+// affinity; only conversations the persisted set records are moved.
+func TestSeenAffinityRestartSubagentIsFirstPlaced(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session-state.jsonl")
 	parent := `{"model":"m","messages":[{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"}]}`
 	child := `{"model":"m","messages":[{"role":"user","content":"CHILD"}]}`
@@ -188,18 +189,18 @@ func TestSeenAffinityRestartSubagentIsMoved(t *testing.T) {
 	e2.SetForwarder(n2.router)
 
 	rec := postSubagent(t, e2, "s1", "conv1", "child1", child)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("post-restart subagent status = %d; want 503 from the moved refusal", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("post-restart subagent status = %d; body %s; want 200 first placement", rec.Code, rec.Body.String())
 	}
-	if len(b.up.bodies) != 0 {
-		t.Fatal("a post-restart subagent was first-placed raw")
+	if got := string(<-b.up.bodies); got != child {
+		t.Fatalf("post-restart subagent upstream body = %q; want the raw first placement", got)
 	}
 	reqs := n2.hub.requestHeaders()
-	if len(reqs) != 1 || !edge.Moved(reqs[0]) {
-		t.Fatalf("hub requests = %v; want one moved request", reqs)
+	if len(reqs) != 1 || edge.Moved(reqs[0]) {
+		t.Fatalf("hub requests = %v; want one request without a move marker", reqs)
 	}
-	if reqs[0].Get(edge.HeaderNewConversation) != "" {
-		t.Fatal("a post-restart subagent was advertised as new")
+	if reqs[0].Get(edge.HeaderNewConversation) != "1" {
+		t.Fatal("a post-restart subagent the set never recorded was not advertised as new")
 	}
 }
 
@@ -290,26 +291,35 @@ func TestSeenAffinityRestartIsMoved(t *testing.T) {
 		e2 := newEdge(t, "laptop", laptopUp.srv.URL)
 		e2.SetForwarder(n2.router)
 
+		// The node proves conv2 is new, but the hub ignores that claim on the
+		// first request of a changed node boot: it moves it and, with no
+		// compactor, refuses. The retry is then served as the new conversation.
 		rec := postSession(t, e2, "s1", "conv2", body)
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d; want 503 from the hub's moved refusal", rec.Code)
 		}
 		if len(b.up.bodies) != 0 {
-			t.Fatal("the upstream received a body for a moved conversation")
+			t.Fatal("the upstream received a body for the boot-gate refusal")
 		}
 		reqs := n2.hub.requestHeaders()
 		if len(reqs) != 1 {
 			t.Fatalf("hub requests = %d; want 1", len(reqs))
 		}
-		if !edge.Moved(reqs[0]) {
-			t.Fatal("the post-restart request did not carry a move marker")
+		if edge.Moved(reqs[0]) {
+			t.Fatal("the node marked a conversation the set never recorded as moved")
 		}
-		if reqs[0].Get(edge.HeaderNewConversation) != "" {
-			t.Fatal("the post-restart request was advertised as a new conversation")
+		if reqs[0].Get(edge.HeaderNewConversation) != "1" {
+			t.Fatal("the post-restart conversation was not advertised as new")
 		}
 		resps := n2.hub.responseHeaders()
 		if len(resps) != 1 || resps[0].Get(edge.HeaderCompactionUnavailable) != "1" {
 			t.Fatalf("hub refusal = %v; want the compaction-unavailable marker", resps)
+		}
+		if rec := postSession(t, e2, "s1", "conv2", body); rec.Code != http.StatusOK {
+			t.Fatalf("retry status = %d; body %s; want 200", rec.Code, rec.Body.String())
+		}
+		if got := string(<-b.up.bodies); got != body {
+			t.Fatalf("retry upstream body = %q; want the raw first placement", got)
 		}
 	})
 
@@ -354,10 +364,11 @@ func TestSeenAffinityRestartIsMoved(t *testing.T) {
 	})
 }
 
-// TestSeenAffinitySecondConversationIsMoved: the boot gate covers only the
-// first request, so a second conversation under a restored affinity must move
-// as well.
-func TestSeenAffinitySecondConversationIsMoved(t *testing.T) {
+// TestSeenAffinityNewConversationAfterRestartIsPlaced: the boot gate covers only
+// the first request of a changed node boot. The conversation served before the
+// restart is moved and summarized there; a conversation the set never recorded
+// is then a first placement, not a move.
+func TestSeenAffinityNewConversationAfterRestartIsPlaced(t *testing.T) {
 	var calls int32
 	b := newHubRig(t, "hub-b", 0.9, 0.5,
 		[]config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}},
@@ -373,7 +384,7 @@ func TestSeenAffinitySecondConversationIsMoved(t *testing.T) {
 	n1 := joinSeenNode(t, b, seen1)
 	e1 := newEdge(t, "laptop", laptopUp.srv.URL)
 	e1.SetForwarder(n1.router)
-	parent := `{"model":"m","messages":[{"role":"user","content":"PREFIX-0"},{"role":"user","content":"tail-0"}]}`
+	parent := `{"model":"m","messages":[{"role":"user","content":"PREFIX-0"},{"role":"user","content":"PREFIX-1"},{"role":"user","content":"PREFIX-2"},{"role":"user","content":"PREFIX-3"},{"role":"user","content":"tail-0"},{"role":"user","content":"tail-1"}]}`
 	if rec := postSession(t, e1, "s1", "conv1", parent); rec.Code != http.StatusOK {
 		t.Fatalf("first placement status = %d", rec.Code)
 	}
@@ -393,26 +404,35 @@ func TestSeenAffinitySecondConversationIsMoved(t *testing.T) {
 			`{"role":"user","content":"` + tag + `-1"},{"role":"user","content":"` + tag + `-2"},` +
 			`{"role":"user","content":"tail-1"},{"role":"user","content":"tail-2"}]}`
 	}
-	for _, conv := range []string{"convA", "convB"} {
-		if rec := postSession(t, e2, "s1", conv, body(conv)); rec.Code != http.StatusOK {
-			t.Fatalf("%s status = %d; body %s", conv, rec.Code, rec.Body.String())
-		}
-		got := string(<-b.up.bodies)
-		if strings.Contains(got, "PREFIX-") {
-			t.Fatalf("%s was sent raw: %q", conv, got)
-		}
+	// The conversation served before the restart: moved and summarized.
+	if rec := postSession(t, e2, "s1", "conv1", parent); rec.Code != http.StatusOK {
+		t.Fatalf("restored conversation status = %d; body %s", rec.Code, rec.Body.String())
+	}
+	got := string(<-b.up.bodies)
+	if strings.Contains(got, "PREFIX-0") {
+		t.Fatalf("restored conversation was sent raw: %q", got)
+	}
+
+	// A conversation created after the restart: one the set never recorded, so
+	// it is a first placement and reaches the account unchanged.
+	if rec := postSession(t, e2, "s1", "convB", body("convB")); rec.Code != http.StatusOK {
+		t.Fatalf("new conversation status = %d; body %s", rec.Code, rec.Body.String())
+	}
+	if got := string(<-b.up.bodies); got != body("convB") {
+		t.Fatalf("new conversation upstream body = %q; want the raw first placement", got)
 	}
 	reqs := n2.hub.requestHeaders()
 	if len(reqs) != 2 {
 		t.Fatalf("hub requests = %d; want 2", len(reqs))
 	}
-	for i, hdr := range reqs {
-		if !edge.Moved(hdr) {
-			t.Fatalf("request %d did not carry a move marker", i)
-		}
-		if hdr.Get(edge.HeaderNewConversation) != "" {
-			t.Fatalf("request %d was advertised as a new conversation", i)
-		}
+	if !edge.Moved(reqs[0]) {
+		t.Fatal("the restored conversation did not carry a move marker")
+	}
+	if edge.Moved(reqs[1]) {
+		t.Fatal("a conversation the set never recorded was marked moved")
+	}
+	if reqs[1].Get(edge.HeaderNewConversation) != "1" {
+		t.Fatal("a conversation the set never recorded was not advertised as new")
 	}
 }
 
@@ -424,6 +444,7 @@ func TestSeenAffinitySurvivesRecordEviction(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen.Observe("s1")
+	seen.ObserveConversation("s1", "s1")
 
 	link := &HubLink{ID: "hub-a", Healthy: true, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{
@@ -462,6 +483,7 @@ func TestSeenAffinityClearsAfterFirstServedTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen.Observe("s1")
+	seen.ObserveConversation("s1", "conv1")
 
 	var mu sync.Mutex
 	var sent []http.Header
@@ -531,6 +553,8 @@ func TestSeenAffinityBlocksWithoutHub(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen.Observe("s1")
+	seen.ObserveConversation("s1", "conv2")
+	seen.ObserveConversation("s1", "conv3")
 	router := NewNodeRouter("laptop", nil, 0.9, health.DefaultPolicy(),
 		func(context.Context) (health.Status, bool) { return statusAt(0.99, 0.01), true })
 	router.SessionHeader = "X-Opencode-Session"

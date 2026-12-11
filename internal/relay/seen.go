@@ -23,8 +23,16 @@ const seenCap = 2 * affinityCap
 // treated as corrupt rather than parsed.
 const seenMaxBytes = 8 << 20
 
-// seenVersion is the on-disk format version.
-const seenVersion = 1
+// seenVersion is the on-disk format version. Version 2 adds the conversations
+// placed under an affinity, so a record rebuilt after a restart can tell a
+// conversation the client created since the restart from one that was served
+// before it.
+const seenVersion = 2
+
+// seenConvCap bounds the persisted conversation set. A session has many
+// conversations (every subagent has its own id), so the bound is four times the
+// affinity bound; the file size cap still applies.
+const seenConvCap = 4 * seenCap
 
 // writeMarker creates the enabled marker. It is a variable so a test can force
 // the write to fail without depending on platform permissions.
@@ -37,10 +45,12 @@ type seenHeader struct {
 	Salt    string `json:"salt"`
 }
 
-// seenLine is one affinity in a state file. It holds a salted hash, so the
-// file never names a session and every line has the same width.
+// seenLine is one entry in a state file: an affinity ("h") or a conversation
+// placed under one ("c"). Both hold a salted hash, so the file never names a
+// session and every line has the same width.
 type seenLine struct {
-	Hash string `json:"h"`
+	Hash         string `json:"h,omitempty"`
+	Conversation string `json:"c,omitempty"`
 }
 
 // SeenAffinity remembers, across a restart and a session-table eviction, which
@@ -52,14 +62,17 @@ type seenLine struct {
 // affinity whose session record was evicted is always still inside the larger
 // persisted set.
 type SeenAffinity struct {
-	path     string // empty means in-memory only for this run
-	salt     string // fingerprint of the node's session_salt
-	seed     string // the session_salt itself; never written
-	mu       sync.Mutex
-	ids      map[string]bool // hash -> present
-	order    []string        // hashes, oldest first
-	lines    int             // data lines in the file, for compaction
-	degraded bool
+	path         string // empty means in-memory only for this run
+	salt         string // fingerprint of the node's session_salt
+	seed         string // the session_salt itself; never written
+	mu           sync.Mutex
+	ids          map[string]bool // affinity hash -> present
+	order        []string        // affinity hashes, oldest first
+	convs        map[string]bool // conversation hash -> present
+	convOrder    []string        // conversation hashes, oldest first
+	convsUnknown bool            // a v1 file was loaded: it holds no conversations
+	lines        int             // data lines in the file, for compaction
+	degraded     bool
 	// dirty is set when an append failed or a load-time normalization could
 	// not be written. The next Observe rewrites the whole set instead of
 	// appending, so a missed hash is caught up and a partial tail cannot
@@ -89,10 +102,11 @@ func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 		return nil, errors.New("session state file path is empty")
 	}
 	s := &SeenAffinity{
-		path: path,
-		salt: seenSaltFingerprint(sessionSalt),
-		seed: sessionSalt,
-		ids:  map[string]bool{},
+		path:  path,
+		salt:  seenSaltFingerprint(sessionSalt),
+		seed:  sessionSalt,
+		ids:   map[string]bool{},
+		convs: map[string]bool{},
 	}
 	// Read the dirty marker before loading: a successful load-time rewrite
 	// clears it, but this run must still fail closed because a previous write
@@ -144,6 +158,7 @@ func OpenSeenAffinity(path, sessionSalt string) (*SeenAffinity, error) {
 func NewDegradedSeenAffinity() *SeenAffinity {
 	return &SeenAffinity{
 		ids:      map[string]bool{},
+		convs:    map[string]bool{},
 		degraded: true,
 	}
 }
@@ -274,9 +289,21 @@ func (s *SeenAffinity) load(data []byte) {
 		return
 	}
 	var hdr seenHeader
-	if err := json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &hdr); err != nil || hdr.Version != seenVersion {
+	// Version 1 predates the conversation set: it lists affinities only, so a
+	// conversation that was served before the upgrade is indistinguishable from
+	// a new one. Such a file is upgraded and this run keeps the version-1
+	// behaviour (a rebuilt record always moves), so the upgrade never
+	// first-places a conversation an older process had served.
+	upgrade := false
+	if err := json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &hdr); err != nil ||
+		(hdr.Version != seenVersion && hdr.Version != 1) {
 		s.corrupt("missing or unparseable header")
 		return
+	}
+	if hdr.Version == 1 {
+		upgrade = true
+		s.convsUnknown = true
+		log.Printf("session state: %s is version 1 (affinities only); recording conversations from this run on", s.path)
 	}
 	if hdr.Salt != s.salt {
 		log.Printf("session state: session_salt changed since %s; starting a fresh set; every affinity not yet placed is treated as moved this run", s.path)
@@ -296,16 +323,36 @@ func (s *SeenAffinity) load(data []byte) {
 		}
 		dataLines++
 		var d seenLine
-		if err := json.Unmarshal([]byte(trimmed), &d); err != nil || !validSeenHash(d.Hash) {
+		if err := json.Unmarshal([]byte(trimmed), &d); err != nil {
 			skipped++
 			continue
 		}
-		if s.ids[d.Hash] {
-			duplicates++
-			continue
+		switch {
+		case d.Hash != "" && d.Conversation == "":
+			if !validSeenHash(d.Hash) {
+				skipped++
+				continue
+			}
+			if s.ids[d.Hash] {
+				duplicates++
+				continue
+			}
+			s.ids[d.Hash] = true
+			s.order = append(s.order, d.Hash)
+		case d.Conversation != "" && d.Hash == "":
+			if !validSeenHash(d.Conversation) {
+				skipped++
+				continue
+			}
+			if s.convs[d.Conversation] {
+				duplicates++
+				continue
+			}
+			s.convs[d.Conversation] = true
+			s.convOrder = append(s.convOrder, d.Conversation)
+		default:
+			skipped++
 		}
-		s.ids[d.Hash] = true
-		s.order = append(s.order, d.Hash)
 	}
 
 	overCap := false
@@ -315,6 +362,14 @@ func (s *SeenAffinity) load(data []byte) {
 			delete(s.ids, h)
 		}
 		s.order = s.order[drop:]
+		overCap = true
+	}
+	if len(s.convOrder) > seenConvCap {
+		drop := len(s.convOrder) - seenConvCap
+		for _, h := range s.convOrder[:drop] {
+			delete(s.convs, h)
+		}
+		s.convOrder = s.convOrder[drop:]
 		overCap = true
 	}
 	s.lines = dataLines
@@ -334,7 +389,7 @@ func (s *SeenAffinity) load(data []byte) {
 		log.Printf("session state: %s: lost %d malformed data line(s); every affinity not yet placed is treated as moved this run", s.path, skipped)
 		s.degraded = true
 	}
-	if skipped > 0 || duplicates > 0 || overCap || unterminated {
+	if skipped > 0 || duplicates > 0 || overCap || unterminated || upgrade {
 		if err := s.rewriteLocked(); err != nil {
 			log.Printf("session state: compact %s: %v", s.path, err)
 			// The file still holds the damage. Appending would extend an
@@ -360,6 +415,8 @@ func (s *SeenAffinity) corrupt(reason string) {
 	s.degraded = true
 	s.ids = map[string]bool{}
 	s.order = nil
+	s.convs = map[string]bool{}
+	s.convOrder = nil
 	s.lines = 0
 	if err := s.rewriteLocked(); err != nil {
 		log.Printf("session state: write %s: %v; keeping the set in memory only", s.path, err)
@@ -431,7 +488,7 @@ func (s *SeenAffinity) Observe(key string) {
 	if !fresh {
 		return
 	}
-	rewrote, err := s.appendLocked(h)
+	rewrote, err := s.appendLocked(seenLine{Hash: h})
 	if err != nil {
 		log.Printf("session state: append %s: %v", s.path, err)
 		s.dirty = true
@@ -442,7 +499,90 @@ func (s *SeenAffinity) Observe(key string) {
 		return
 	}
 	s.lines++
-	if s.lines > 2*seenCap {
+	if s.lines > seenCap+seenConvCap {
+		if err := s.rewriteLocked(); err != nil {
+			log.Printf("session state: compact %s: %v", s.path, err)
+			s.dirty = true
+			s.markDirtyLocked()
+		}
+	}
+}
+
+// ConversationsUnknown reports whether the loaded file predates the conversation
+// set (version 1) or the set could not be written, so the absence of a
+// conversation proves nothing this run and every restored conversation stays a
+// move.
+func (s *SeenAffinity) ConversationsUnknown() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.convsUnknown || s.path == ""
+}
+
+// KnownConversation reports whether conversation was placed under key before.
+// A conversation the set does not hold has never been placed by this node, even
+// when the key (an affinity) is known, so a record rebuilt after a restart may
+// first-place it.
+func (s *SeenAffinity) KnownConversation(key, conversation string) bool {
+	if s == nil || key == "" || conversation == "" {
+		return false
+	}
+	h := s.conversationHash(key, conversation)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.convs[h]
+}
+
+// ObserveConversation records that conversation was placed under key. It runs
+// beside Observe for the affinity, with the same durability and dirty-marker
+// handling.
+func (s *SeenAffinity) ObserveConversation(key, conversation string) {
+	if s == nil || key == "" || conversation == "" {
+		return
+	}
+	h := s.conversationHash(key, conversation)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.convs == nil {
+		s.convs = map[string]bool{}
+	}
+	fresh := !s.convs[h]
+	if fresh {
+		s.convs[h] = true
+		s.convOrder = append(s.convOrder, h)
+		if len(s.convOrder) > seenConvCap {
+			oldest := s.convOrder[0]
+			s.convOrder = s.convOrder[1:]
+			delete(s.convs, oldest)
+		}
+	}
+	if s.path == "" {
+		return
+	}
+	if s.dirty {
+		if err := s.rewriteLocked(); err != nil {
+			log.Printf("session state: rewrite %s: %v", s.path, err)
+			s.markDirtyLocked()
+		}
+		return
+	}
+	if !fresh {
+		return
+	}
+	rewrote, err := s.appendLocked(seenLine{Conversation: h})
+	if err != nil {
+		log.Printf("session state: append %s: %v", s.path, err)
+		s.dirty = true
+		s.markDirtyLocked()
+		return
+	}
+	if rewrote {
+		return
+	}
+	s.lines++
+	if s.lines > seenCap+seenConvCap {
 		if err := s.rewriteLocked(); err != nil {
 			log.Printf("session state: compact %s: %v", s.path, err)
 			s.dirty = true
@@ -457,13 +597,21 @@ func (s *SeenAffinity) hash(key string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// conversationHash returns the on-disk form of one conversation under a key. The
+// conversation domain prefix keeps an affinity hash and a conversation hash from
+// ever colliding.
+func (s *SeenAffinity) conversationHash(key, conversation string) string {
+	sum := sha256.Sum256([]byte("fluffle-seen-conversation\x00" + s.seed + "\x00" + key + "\x00" + conversation))
+	return hex.EncodeToString(sum[:16])
+}
+
 // appendLocked adds one data line to the file. The caller must hold s.mu. A
 // file that was deleted or truncated while the node runs, or whose last line
 // lost its newline (an external truncation, or a load-time normalization that
 // could not be written), is rewritten in full: an append would leave the file
 // headerless or glue two entries onto one line. rewrote reports that the whole
 // set was written instead of one line.
-func (s *SeenAffinity) appendLocked(h string) (rewrote bool, err error) {
+func (s *SeenAffinity) appendLocked(line seenLine) (rewrote bool, err error) {
 	f, err := os.OpenFile(s.path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return false, err
@@ -492,12 +640,12 @@ func (s *SeenAffinity) appendLocked(h string) (rewrote bool, err error) {
 		}
 		return true, nil
 	}
-	line, err := json.Marshal(seenLine{Hash: h})
+	data, err := json.Marshal(line)
 	if err != nil {
 		_ = f.Close()
 		return false, err
 	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
+	if _, err := f.Write(append(data, '\n')); err != nil {
 		_ = f.Close()
 		return false, err
 	}
@@ -543,6 +691,15 @@ func (s *SeenAffinity) rewriteLocked() error {
 			return fail(err)
 		}
 	}
+	for _, h := range s.convOrder {
+		line, err := json.Marshal(seenLine{Conversation: h})
+		if err != nil {
+			return fail(err)
+		}
+		if _, err := bw.Write(append(line, '\n')); err != nil {
+			return fail(err)
+		}
+	}
 	if err := bw.Flush(); err != nil {
 		return fail(err)
 	}
@@ -557,7 +714,7 @@ func (s *SeenAffinity) rewriteLocked() error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	s.lines = len(s.order)
+	s.lines = len(s.order) + len(s.convOrder)
 	s.dirty = false
 	// The full set is durable, so any earlier lost write is now covered. A
 	// marker left behind only makes the next start degrade and rewrite once

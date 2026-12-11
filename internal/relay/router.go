@@ -110,11 +110,20 @@ func (rec *sessionRecord) moved(conversation string) bool {
 	return rec.MovedAll || rec.Moved[conversation]
 }
 
-// unknownConversation reports whether a restored record has no per-conversation
-// hint at all. The conversation may have been served under this affinity before
-// the record was lost, so it must be moved rather than placed as new.
-func (rec *sessionRecord) unknownConversation(conversation string) bool {
-	return rec.SeenOnly && rec.Served[conversation] == "" && !rec.Sent[conversation]
+// restoredUnknown reports whether a restored record has no per-conversation
+// hint and the conversation may have been served before the record was lost.
+// The persisted conversation set answers it: one it recorded was placed under
+// the affinity before (a move), one it never recorded was created after the
+// restart (a first placement). Without a conversation id nothing can be
+// checked, so the move stands.
+func (r *NodeRouter) restoredUnknown(key string, rec sessionRecord, conversation string) bool {
+	if !rec.SeenOnly || rec.Served[conversation] != "" || rec.Sent[conversation] {
+		return false
+	}
+	if conversation == "" {
+		return true
+	}
+	return !r.conversationNew(key, conversation)
 }
 
 // markAccountChange marks only conversations whose last serving account was
@@ -501,6 +510,29 @@ func (r *NodeRouter) seenKnown(key string) bool {
 	return r.Seen.Known(key) || r.Seen.Degraded()
 }
 
+// conversationNew reports whether the persisted set proves the conversation was
+// never placed under key: the set is healthy, it records conversations, and it
+// does not hold this one. Only then may a restored record first-place it. A
+// degraded or version-1 set proves nothing, so its conversations stay moves.
+func (r *NodeRouter) conversationNew(key, conversation string) bool {
+	if r.Seen == nil || key == "" || conversation == "" {
+		return false
+	}
+	if r.Seen.Degraded() || r.Seen.ConversationsUnknown() {
+		return false
+	}
+	return !r.Seen.KnownConversation(key, conversation)
+}
+
+// observeConversation records a conversation this node placed, so a later
+// process knows a restored conversation under a known affinity is a move.
+func (r *NodeRouter) observeConversation(key, conversation string) {
+	if r.Seen == nil || key == "" || conversation == "" {
+		return
+	}
+	r.Seen.ObserveConversation(key, conversation)
+}
+
 // affinityLive reports whether this process holds a live record for the
 // affinity's main conversation, i.e. one it placed rather than rebuilt from the
 // persisted set. A brand-new subagent under such an affinity is a first
@@ -876,7 +908,7 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 	// moved, never first-placed: keep a live hub owner, or draw another hub.
 	// This runs before the local-serving shortcut, so a restored record that
 	// happens to point here cannot fall through to serving raw locally.
-	if exists && rec.unknownConversation(conversation) {
+	if exists && r.restoredUnknown(key, rec, conversation) {
 		if rec.OwnerHub != "" && r.linkHealthy(rec.OwnerHub) {
 			r.update(key, func(rec *sessionRecord) {
 				rec.MoveReason = "seen-affinity restored"
@@ -918,7 +950,7 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 		// than served with this node's key. A live main record means the
 		// affinity was placed by this process, so a new conversation under it
 		// (typically a subagent) is a normal first placement.
-		if r.seenKnown(sk) && !r.affinityLive(affinity) {
+		if r.seenKnown(sk) && !r.affinityLive(affinity) && !r.conversationNew(key, conversation) {
 			owner, ok := r.pickOwner(ctx)
 			if !ok {
 				log.Printf("router: %s blocked; known affinity without live state and no hub reachable", sessionFields(key, conversation))
@@ -971,6 +1003,7 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 	if rec.OwnerHub == "" || rec.OwnerHub == r.Local {
 		if serving == r.Local || (serving == "" && !rec.Sent[conversation]) {
 			r.update(key, func(rec *sessionRecord) { rec.LastSeen = time.Now() })
+			r.observeConversation(key, conversation)
 			return "", false, false
 		}
 	}
@@ -1008,6 +1041,7 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 			rec.LastSeen = time.Now()
 		})
 		log.Printf("router: %s fell back local; owner %q unreachable", sessionFields(key, conversation), old)
+		r.observeConversation(key, conversation)
 		return "", false, false
 	}
 	var epoch uint64
@@ -1127,7 +1161,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			}
 		}
 		if hasRec {
-			moved := rec.moved(conversation) || rec.unknownConversation(conversation)
+			moved := rec.moved(conversation) || r.restoredUnknown(key, rec, conversation)
 			out.Header.Set(edge.HeaderOwner, rec.OwnerHub)
 			out.Header.Set(edge.HeaderEpoch, fmt.Sprintf("%s-%d", rec.Boot, rec.Epoch))
 			if moved {
@@ -1145,7 +1179,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			if moved {
 				edge.SetMoved(out.Header)
 			}
-			if !rec.MovedAll && !rec.moved(conversation) && !rec.unknownConversation(conversation) &&
+			if !rec.MovedAll && !rec.moved(conversation) && !r.restoredUnknown(key, rec, conversation) &&
 				rec.Served[conversation] == "" && !rec.Sent[conversation] {
 				out.Header.Set(edge.HeaderNewConversation, "1")
 			}
@@ -1243,6 +1277,10 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				}
 				rec.markSent(conversation)
 			})
+			// The request was written to a hub, so the conversation may have
+			// been served: record it, and a later process moves it instead of
+			// sending its prefix to another account as a new one.
+			r.observeConversation(key, conversation)
 		}
 		if err != nil {
 			if req.Context().Err() != nil {
