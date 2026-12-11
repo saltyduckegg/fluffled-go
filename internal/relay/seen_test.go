@@ -684,3 +684,69 @@ func readSeenLines(t *testing.T, path string) []string {
 	}
 	return out
 }
+
+// TestSeenAffinityConversationsPersist covers the version-2 conversation set: a
+// conversation the set recorded is known after a reload, one it never recorded
+// is not, so a restarted node first-places a new conversation instead of moving
+// it.
+func TestSeenAffinityConversationsPersist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Observe("a1")
+	s.ObserveConversation("a1", "c1")
+	if s.ConversationsUnknown() {
+		t.Fatal("a healthy version-2 set reports conversations unknown")
+	}
+	if !s.KnownConversation("a1", "c1") {
+		t.Fatal("a recorded conversation is not known")
+	}
+	if s.KnownConversation("a1", "c2") {
+		t.Fatal("a conversation the set never recorded is reported known")
+	}
+
+	again, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Known("a1") {
+		t.Fatal("the affinity did not survive the reload")
+	}
+	if !again.KnownConversation("a1", "c1") {
+		t.Fatal("the conversation did not survive the reload")
+	}
+	if again.KnownConversation("a1", "c2") {
+		t.Fatal("an unrecorded conversation survived the reload")
+	}
+}
+
+// TestSeenAffinityVersion1FileReportsConversationsUnknown covers the upgrade
+// from the affinity-only file: it holds no conversations, so the run cannot
+// claim a conversation was never placed.
+func TestSeenAffinityVersion1FileReportsConversationsUnknown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state.jsonl")
+	hash := (&SeenAffinity{seed: testSalt}).hash("a1")
+	body := fmt.Sprintf("{\"v\":1,\"salt\":%q}\n{\"h\":%q}\n", seenSaltFingerprint(testSalt), hash)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSeenAffinity(path, testSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.ConversationsUnknown() {
+		t.Fatal("a version-1 file did not report conversations unknown")
+	}
+	if !s.Known("a1") {
+		t.Fatal("the version-1 affinity was not loaded")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "\"v\":2") {
+		t.Fatalf("the version-1 file was not upgraded: %s", string(raw))
+	}
+}
