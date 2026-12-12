@@ -299,12 +299,18 @@ func TestChainOnlyOnMove(t *testing.T) {
 		t.Fatal("first placement updated the chain status")
 	}
 
-	out, err = m.Prepare(context.Background(), "short", body("a", "b"), true)
+	out, err = m.Prepare(context.Background(), "short", body("a", "b"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(out) != string(body("a", "b")) {
 		t.Fatal("short conversation was rewritten")
+	}
+	if _, err := m.Prepare(context.Background(), "short", body("a", "b"), true); !errors.Is(err, ErrNothingToSummarize) {
+		t.Fatalf("short moved err = %v, want ErrNothingToSummarize", err)
+	}
+	if got := p.summaryCalls.Load(); got != 0 {
+		t.Fatalf("summaries for a short conversation = %d, want 0", got)
 	}
 
 	if _, err := m.Prepare(context.Background(), "conv", in, true); err != nil {

@@ -946,6 +946,11 @@ func (h *Hub) maybeServed(session, conversation string) string {
 // prefix must never reach a second account. The refusal is terminal for the
 // request; a router must not retry it on another hub, where it would fail the
 // same way and produce a 503 loop.
+//
+// A moved request with nothing to summarize is different: the whole body is the
+// verbatim tail a normal move forwards raw, so it is forwarded unchanged. That
+// is what a client-side compaction hands over, and refusing it would leave the
+// conversation unable to grow past the tail: a permanent 503 loop.
 func refuseMoved(w http.ResponseWriter, msg string) {
 	w.Header().Set(edge.HeaderNotServed, "1")
 	w.Header().Set(edge.HeaderCompactionUnavailable, "1")
@@ -964,6 +969,11 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session, conversat
 	}
 	next, err := h.compactor.Prepare(r.Context(), conversation, body, moved)
 	switch {
+	case errors.Is(err, compact.ErrNothingToSummarize):
+		// There is no earlier prefix to hide: the body is all tail, and the
+		// move sends that verbatim anyway.
+		log.Printf("hub: %s moved request has nothing to summarize; forwarding it verbatim", fields)
+		return body, true
 	case errors.Is(err, compact.ErrQuota):
 		if moved {
 			log.Printf("hub: %s compaction skipped, token plan is low; refusing a moved request", fields)
@@ -984,9 +994,9 @@ func (h *Hub) prepare(w http.ResponseWriter, r *http.Request, session, conversat
 		return body, true
 	default:
 		if moved && bytes.Equal(next, body) {
-			// The summarizer had nothing to replace: the whole conversation
-			// is inside KeepRecent, or no cut was safe. Forwarding it would
-			// hand the original prefix to a second account.
+			// A compactor that rewrote nothing did not say why. The manager
+			// reports ErrNothingToSummarize when the body is all tail; this is
+			// the safety net for any other one, so nothing raw is forwarded.
 			log.Printf("hub: %s moved request could not be summarized; refusing", fields)
 			refuseMoved(w, "compaction unavailable for a moved session")
 			return nil, false
