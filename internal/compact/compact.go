@@ -36,6 +36,12 @@ var (
 	ErrUnavailable = errors.New("compaction unavailable")
 	// ErrBadRequest means the body could not be parsed as a chat request.
 	ErrBadRequest = errors.New("malformed request body")
+	// ErrNothingToSummarize means a moved conversation is short enough that the
+	// whole body is the verbatim tail a move forwards raw: there is no older
+	// prefix to hide, so no summary is needed. A caller may forward the body
+	// unchanged; refusing it would pin a conversation a client-side compaction
+	// has just shortened.
+	ErrNothingToSummarize = errors.New("nothing to summarize")
 )
 
 const defaultMaxInputTokens = 500_000
@@ -220,7 +226,8 @@ type Status struct {
 // Summaries come from the first provider in Providers whose quota allows it
 // and whose call succeeds, then from Fallback, then nowhere: Prepare returns
 // ErrUnavailable so the hub refuses a moved request instead of forwarding the
-// original prefix.
+// original prefix. A moved body with no prefix before KeepRecent is not a
+// failure: Prepare returns ErrNothingToSummarize and the caller forwards it.
 type Manager struct {
 	cfg       Config
 	providers []Provider
@@ -398,17 +405,28 @@ func thinkingMode(model string) string {
 // turns, so the old prefix never comes back; a conversation with no summary is
 // only summarized when moved is true, which is what a move off another account
 // means.
+//
+// A moved conversation whose whole body is already the verbatim tail (nothing
+// before KeepRecent to replace) returns ErrNothingToSummarize: no earlier
+// prefix exists to hide, so the caller forwards the body as it is. Every other
+// failure to summarize stays ErrUnavailable.
 func (m *Manager) Prepare(ctx context.Context, conversation string, body []byte, moved bool) ([]byte, error) {
 	p, err := Parse(body)
 	if err != nil {
 		return nil, err
 	}
-	if len(p.Messages) <= m.cfg.KeepRecent {
-		return body, nil
-	}
+	// Reuse first: a summary already on record covers the body's own prefix, so
+	// it is applied even when the body is short (a client can retry an older,
+	// shorter prefix) and no raw prefix is sent to the new account.
 	if out, ok := m.reuse(conversation, p); ok {
 		log.Printf("compact: %s reused summary, %d -> %d bytes", short(conversation), len(body), len(out))
 		return out, nil
+	}
+	if len(p.Messages) <= m.cfg.KeepRecent {
+		if moved {
+			return nil, ErrNothingToSummarize
+		}
+		return body, nil
 	}
 	if !moved {
 		return body, nil
@@ -416,7 +434,7 @@ func (m *Manager) Prepare(ctx context.Context, conversation string, body []byte,
 
 	cut := p.PlanCut(m.cfg.KeepRecent)
 	if cut <= 0 {
-		return body, nil
+		return nil, ErrNothingToSummarize
 	}
 
 	unlock, err := m.lockConversation(ctx, conversation)

@@ -195,7 +195,7 @@ func TestManagerLeavesShortConversationAlone(t *testing.T) {
 
 	m := testManager(Config{KeepRecent: 4}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
 	in := body("sys", "a", "b")
-	out, err := m.Prepare(context.Background(), "s1", in, true)
+	out, err := m.Prepare(context.Background(), "s1", in, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +204,89 @@ func TestManagerLeavesShortConversationAlone(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 0 {
 		t.Fatalf("summarize called %d times, want 0", got)
+	}
+}
+
+// A moved conversation whose body is only the verbatim tail has no prefix to
+// hide: it reports nothing to summarize instead of failing, so the caller can
+// forward it. The old behavior (an unchanged body and no error) made the hub
+// refuse a session a client-side compaction had just shortened, forever.
+func TestManagerShortMovedConversationHasNothingToSummarize(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			atomic.AddInt32(&calls, 1)
+		}
+		fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+	}))
+	defer srv.Close()
+
+	m := testManager(Config{KeepRecent: 4}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
+	out, err := m.Prepare(context.Background(), "s1", body("sys", "a", "b"), true)
+	if !errors.Is(err, ErrNothingToSummarize) {
+		t.Fatalf("err = %v, want ErrNothingToSummarize", err)
+	}
+	if out != nil {
+		t.Fatalf("body = %s, want none", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("summarize called %d times, want 0", got)
+	}
+}
+
+// A cached summary is applied before the "too short to summarize" check: a
+// client that resends a shorter body whose prefix is on record still gets the
+// summary, never the raw prefix.
+func TestManagerReusesSummaryForShortMovedBody(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token_plan/remains":
+			fmt.Fprint(w, `{"model_remains":[{"model_name":"general","current_interval_remaining_percent":90}]}`)
+		case "/chat/completions":
+			atomic.AddInt32(&calls, 1)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"THE SUMMARY"}}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	m := testManager(Config{KeepRecent: 4}, NewClient(srv.URL, "k", "m"), 0.2, 1_000_000)
+	if _, err := m.Prepare(context.Background(), "s1", body("a", "b", "c", "d", "e", "f"), true); err != nil {
+		t.Fatal(err)
+	}
+	// The same first two messages, now inside the KeepRecent window.
+	out, err := m.Prepare(context.Background(), "s1", body("a", "b", "x", "y"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "THE SUMMARY") {
+		t.Fatalf("short body lost the cached summary: %s", out)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("summarize called %d times, want 1", got)
+	}
+}
+
+// A cut that lands inside the leading system messages leaves nothing to
+// replace, so a moved body reports the same thing.
+func TestManagerUncuttableMovedConversationHasNothingToSummarize(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{
+		"model": "m",
+		"messages": []map[string]any{
+			{"role": "system", "content": "you are a bot"},
+			{"role": "user", "content": "one"},
+			{"role": "assistant", "content": "two"},
+			{"role": "user", "content": "three"},
+		},
+	})
+	// Cut would be 4-3 = 1, inside the leading system message.
+	m := NewManager(Config{KeepRecent: 3}, nil, nil)
+	out, err := m.Prepare(context.Background(), "s1", raw, true)
+	if !errors.Is(err, ErrNothingToSummarize) {
+		t.Fatalf("err = %v, want ErrNothingToSummarize", err)
+	}
+	if out != nil {
+		t.Fatalf("body = %s, want none", out)
 	}
 }
 

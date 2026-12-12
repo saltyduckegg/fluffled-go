@@ -545,8 +545,12 @@ prefix the first account saw. With it, the hub replaces the older turns with a
 summary, so the second account normally sees the summary instead of the
 original. Fail-closed: a moved request whose summary cannot be made (no
 `compact` block, every provider and the fallback failing) is refused with `503`;
-the original prefix is never forwarded to the second account. A first placement
-and a hub-peer egress are never summarized.
+the original prefix is never forwarded to the second account. A moved request
+with nothing to summarize is the exception: when the whole body is already the
+verbatim tail a move forwards raw (`keep_recent` messages or fewer), there is no
+earlier prefix to hide, so the body is forwarded unchanged instead of refused —
+a client-side compaction that shrinks the conversation is served, not stranded
+in a `503` loop. A first placement and a hub-peer egress are never summarized.
 
 ```json
 "compact": {

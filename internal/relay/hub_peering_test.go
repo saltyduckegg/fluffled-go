@@ -2284,9 +2284,11 @@ func TestMovedFallbackAffinityStaysMove(t *testing.T) {
 	}
 }
 
-// Finding 2: a moved conversation too short to summarize is refused, while the
-// same body as a first placement may be sent raw.
-func TestShortMovedConversationIsRefused(t *testing.T) {
+// Finding 2: a moved conversation too short to summarize is forwarded as it is
+// (it is all verbatim tail), while the same body as a first placement may also
+// be sent raw. Refusing the short move used to deadlock a conversation a
+// client-side compaction had just shortened.
+func TestShortMovedConversationForwardsVerbatim(t *testing.T) {
 	var calls int32
 	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 8})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
@@ -2304,16 +2306,19 @@ func TestShortMovedConversationIsRefused(t *testing.T) {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("short moved status = %d; want 503", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("short moved status = %d; want 200", resp.StatusCode)
 	}
 	if got := atomic.LoadInt32(&calls); got != 0 {
 		t.Fatalf("compactor called %d times for a short conversation", got)
 	}
 	select {
-	case got := <-b.up.auth:
-		t.Fatalf("the new account saw a short moved conversation (%q)", got)
-	default:
+	case got := <-b.up.bodies:
+		if string(got) != body {
+			t.Fatalf("short moved body = %q; want the original", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the new account never received the short moved conversation")
 	}
 
 	// The identical body as a first placement is allowed to pass raw.
@@ -2952,9 +2957,10 @@ func TestDialFailureShortPromptFirstPlacement(t *testing.T) {
 	}
 }
 
-// A3-C1: a transport error after the request was written is a move, so a short
-// prompt is refused rather than sent raw.
-func TestWrittenTransportErrorShortPromptIs503(t *testing.T) {
+// A3-C1: a transport error after the request was written is a move, but a
+// body that is only the verbatim tail carries no prefix to hide: it is
+// forwarded to the next account instead of refused.
+func TestWrittenTransportErrorShortPromptForwards(t *testing.T) {
 	var calls int32
 	comp := countingCompactorWith(t, &calls, compact.Config{KeepRecent: 8})
 	b := newHubRig(t, "hub-b", 0.9, 0.5, []config.Peer{{ID: "laptop", Kind: config.KindNode, Token: "lb"}}, comp)
@@ -2986,13 +2992,19 @@ func TestWrittenTransportErrorShortPromptIs503(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("X-Opencode-Session", "s1")
 	laptopEdge.ServeHTTP(rec, req)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("written-error short prompt = %d; want 503", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("written-error short prompt = %d; want 200", rec.Code)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor called %d times for a tail-only body", got)
 	}
 	select {
 	case got := <-b.up.bodies:
-		t.Fatalf("the new account saw the short moved prompt (%q)", got)
-	default:
+		if string(got) != body {
+			t.Fatalf("next account body = %q; want the original", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the next account never received the short moved prompt")
 	}
 }
 

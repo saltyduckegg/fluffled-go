@@ -73,8 +73,11 @@ the other hub and raises the owner epoch. If the session was served by a still
 reachable node key, the new owner continues on that same account without
 compaction (`Served-By`); if it was served by the dead hub's own key or there is
 no hint, the new owner summarizes first. A request that cannot be summarized is
-refused with `503`. The old hub does not reclaim an existing session when it
-comes back; new sessions may pick it again.
+refused with `503`. A moved body that is only the verbatim tail a move forwards
+anyway, such as the short prompt a client-side compaction hands over, carries no
+earlier prefix to hide: it is forwarded as it is instead of being refused, which
+would strand the conversation. The old hub does not reclaim an existing session
+when it comes back; new sessions may pick it again.
 
 The summary that stands in for a moved conversation is cached per conversation
 (up to a few prefixes each, LRU bounded by `compact.cache_size`), so later turns
