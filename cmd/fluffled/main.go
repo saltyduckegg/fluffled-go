@@ -123,22 +123,65 @@ func main() {
 			entries, capacity, healthy := hubRef.PlacementJournal.Snapshot()
 			return &status.HubPlacement{Healthy: healthy, Entries: entries, Capacity: capacity}
 		},
+		Providers:      e.ProviderStatuses,
+		ActiveProvider: e.ActiveProvider,
 	}, cfg.KeyID, store)
-	var uc *usage.Client
-	if endpoint := cfg.Provider.UsageEndpoint(); endpoint != "" {
-		uc = usage.New(endpoint, cfg.Provider.AuthHeader, cfg.Provider.AuthValue(key), cfg.Provider.ExtraHeaders)
-		go runStatusRefresh(context.Background(), refreshEvery, uc.Fetch, store)
-	}
 
+	// Build one independent usage poller per configured provider, each using
+	// its own usage URL, auth header, extra headers and local key. The primary
+	// provider also feeds the legacy top-level status store and placement view.
+	providers := cfg.ResolvedProviders()
+	providerFetchers := make([]func(context.Context) (meter.Snapshot, error), len(providers))
+	for i := range providers {
+		p := providers[i]
+		providerKey := key
+		if len(cfg.Providers) > 0 {
+			k, kerr := config.ReadSecret(p.KeyFile)
+			if kerr != nil {
+				log.Fatalf("provider %q key: %v", p.Name, kerr)
+			}
+			providerKey = k
+		}
+		endpoint := p.UsageEndpoint()
+		if endpoint == "" {
+			continue
+		}
+		uc := usage.New(endpoint, p.AuthHeader, p.AuthValue(providerKey), p.ExtraHeaders)
+		name := p.Name
+		providerFetchers[i] = func(ctx context.Context) (meter.Snapshot, error) {
+			snap, ferr := uc.Fetch(ctx)
+			e.SetProviderUsage(name, snap, ferr)
+			return snap, ferr
+		}
+	}
 	var fetchStatus func(context.Context) (meter.Snapshot, error)
-	if uc != nil {
-		fetchStatus = uc.Fetch
+	if len(providerFetchers) > 0 {
+		fetchStatus = providerFetchers[0]
+	}
+	if fetchStatus != nil {
+		go runStatusRefresh(context.Background(), refreshEvery, fetchStatus, store)
 	}
 	localStatus := newLocalStatus(fetchStatus, store, maxAge, refreshEvery, egressHealth.ServeLocal)
 
-	// Warm the status once so /status has something to show immediately.
+	// Warm the primary status once so /status has something to show immediately.
 	if _, ok := localStatus(context.Background()); !ok {
 		log.Printf("local status unavailable at startup")
+	}
+	// Each non-primary provider is warmed and refreshed independently; a
+	// failure on one leaves every other provider's snapshot and error separate.
+	for i := 1; i < len(providers); i++ {
+		fetch := providerFetchers[i]
+		if fetch == nil {
+			continue
+		}
+		name := providers[i].Name
+		warmCtx, cancel := context.WithTimeout(context.Background(), statusFetchTimeout)
+		_, werr := fetch(warmCtx)
+		cancel()
+		if werr != nil {
+			log.Printf("provider %s usage unavailable at startup: %v", name, werr)
+		}
+		go runProviderRefresh(context.Background(), refreshEvery, name, fetch)
 	}
 
 	mux := http.NewServeMux()
@@ -152,8 +195,26 @@ func main() {
 	mux.Handle("/", e)
 	startNode(cfg, e, mux, localStatus)
 
-	log.Printf("node %s listening %s -> %s (%s%s)", cfg.ID, cfg.Listen, cfg.Provider.Name, cfg.Provider.BaseURL, cfg.Provider.PathPrefix)
+	if len(providers) == 1 {
+		p := providers[0]
+		log.Printf("node %s listening %s -> %s (%s%s)", cfg.ID, cfg.Listen, p.Name, p.BaseURL, p.PathPrefix)
+	} else {
+		log.Printf("node %s listening %s -> %s", cfg.ID, cfg.Listen, providerChainSummary(providers))
+	}
 	log.Fatal((&http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+}
+
+// providerChainSummary names providers in priority order without credentials.
+func providerChainSummary(providers []config.Provider) string {
+	parts := make([]string, 0, len(providers))
+	for _, p := range providers {
+		part := p.Name + " " + p.BaseURL + p.PathPrefix
+		if p.Model != "" {
+			part += " model=" + p.Model
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, " -> ")
 }
 
 // newLocalStatus returns the placement view of this account. The first fetch
@@ -242,6 +303,30 @@ func runStatusRefresh(ctx context.Context, interval time.Duration, fetch func(co
 	}
 }
 
+// runProviderRefresh fetches one non-primary provider's usage snapshot on its
+// own schedule. A failure is stored on that provider only and the next tick
+// retries; the loop stops when ctx is done.
+func runProviderRefresh(ctx context.Context, interval time.Duration, name string, fetch func(context.Context) (meter.Snapshot, error)) {
+	if interval <= 0 {
+		interval = defaultStatusRefresh
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			_, err := fetch(fetchCtx)
+			cancel()
+			if err != nil {
+				log.Printf("provider %s usage refresh: %v", name, err)
+			}
+		}
+	}
+}
+
 // statusMaxAge returns the configured freshness limit or its default.
 func statusMaxAge(cfg *config.Config) time.Duration {
 	d := time.Duration(cfg.StatusMaxAgeSeconds) * time.Second
@@ -272,7 +357,7 @@ func startNode(cfg *config.Config, e *edge.Edge, handler http.Handler, localStat
 		})
 	}
 	router := relay.NewNodeRouter(cfg.ID, links, cfg.Target, cfg.Policy(), localStatus)
-	router.SessionHeader = cfg.Provider.SessionHeader
+	router.SessionHeader = e.SessionHeader()
 	router.SetStatusMaxAge(statusMaxAge(cfg))
 	// A node persists the affinities it has placed, so a restart or an evicted
 	// session record still moves a known conversation instead of first-placing
@@ -414,15 +499,16 @@ func newCompactor(cfg *config.Config, hubKey string) (*compact.Manager, error) {
 	}
 
 	fallbackCfg := c.EffectiveGoFallback()
+	primary := cfg.PrimaryProvider()
 	var fallback *compact.Fallback
 	if fallbackCfg.Enabled != nil && *fallbackCfg.Enabled {
 		fallback = compact.NewFallback(
-			cfg.Provider.BaseURL,
-			cfg.Provider.PathPrefix,
+			primary.BaseURL,
+			primary.PathPrefix,
 			fallbackCfg.Model,
-			cfg.Provider.AuthHeader,
-			cfg.Provider.AuthValue(hubKey),
-			cfg.Provider.ExtraHeaders,
+			primary.AuthHeader,
+			primary.AuthValue(hubKey),
+			primary.ExtraHeaders,
 			fallbackCfg.MaxInput,
 		)
 		log.Printf("WARN compact: Go fallback is enabled (model %s); when every provider fails the original conversation is sent to this hub's Go account; set go_fallback.enabled=false to disable", fallbackCfg.Model)

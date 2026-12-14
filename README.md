@@ -32,10 +32,10 @@ the node serves locally.
 | Moment | What happens |
 |---|---|
 | New session | draws a non-draining hub as owner by pace (highest pace ×2); the owner draws its pool by pace (highest pace ×2), including the entry node, and the entry node serves locally when drawn |
-| Same session later | sticks to its owner hub; only a plan-spent `429` moves it, and a hub-owned session also fails over when its owner hub is unreachable |
-| Context collapses (>50%) | that conversation compacted; the session stays on its account |
-| A plan is spent (`429`) | the session may move to another account, or once to the other hub |
-| Burst rate limit (`rate_limit_error`) | passed through unchanged; waiting clears it |
+| Same session later | sticks to its owner hub; only a plan-spent `429` moves it, and a hub-owned session also fails over when its owner hub is unreachable; within a process's provider chain it sticks to its selected provider while usable |
+| Context collapses (>50%) | that conversation compacted; the session stays on its account; the provider chain treats it as a cold point and re-evaluates provider priority |
+| A plan is spent (`429`) | the session may move to another account, or once to the other hub; with multiple providers the edge first cools the provider, retries the same buffered request on the next usable provider, and sticks the session there |
+| Burst rate limit (`rate_limit_error`) | with a multiple-provider chain it is handled like any upstream `429` (cooling, then fallback); with no usable next/last provider the upstream `429` is passed through after the cooldown is recorded |
 | Owner hub down/unhealthy | the node promotes the other hub, advances the epoch, and keeps the `Home`/`Served-By` hint; the old hub never reclaims |
 | A session moves | the receiving account gets a summary when one can be made; if every provider and the fallback fail, the request is refused with `503` and the original prefix is never forwarded |
 
@@ -144,6 +144,140 @@ raw.
 A node rejoins each configured hub on its own after a drop, with a backoff, and
 serves locally with its own key while no hub is reachable.
 
+## Multiple providers and priority routing
+
+A process (node or hub) can configure more than one upstream provider. The
+ordered `providers` array is the priority list: index 0 is preferred and later
+entries are fallbacks. Each entry has its own local credential, base URL, path
+prefix, auth header/scheme, extra headers, session header, request encoding,
+usage endpoint/key, and optional model and cooldown:
+
+```json
+{
+  "providers": [
+    {
+      "name": "open-design",
+      "base_url": "https://amr-link.open-design.ai",
+      "path_prefix": "",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "",
+      "usage_key": "",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "open-design.key",
+      "model": "deepseek-v4.1-flash-eco",
+      "cooldown_seconds": 60
+    },
+    {
+      "name": "opencode-go",
+      "base_url": "https://opencode.ai",
+      "path_prefix": "/inference/go/openai",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "/inference/go/v1/usage",
+      "usage_key": "opencode",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "opencode-go.key",
+      "cooldown_seconds": 60
+    }
+  ]
+}
+```
+
+`config.multi-provider.example.json` is the complete example (OpenDesign /
+Open Design Go first, OpenCode Go fallback); `config.example.json` remains the legacy
+single-provider form. The legacy `provider` block plus top-level `key_file` is
+still valid and behaves as a one-provider chain. Setting `provider` (or the
+top-level `key_file`) together with `providers` is rejected at startup as
+ambiguous. `providers[]` entries must each have a unique `name`, `base_url`,
+`session_header`, auth/usage fields as needed, and an existing local
+`key_file`. `providers` is accepted for both `node` and `hub` roles; hub
+placement, peering, spill and compaction rules are unchanged, and hub
+compaction's `go_fallback` uses the first/primary provider's route settings.
+
+Every provider keeps its own credential in its own local `key_file` (plain or
+sealed, read through the same secret reader). A key never leaves the machine
+that owns it and never appears in logs, `/status`, hub handshakes or another
+provider's requests; each provider's usage poll also uses only that provider's
+own `usage_url`, auth header and extra headers, and one provider's usage
+failure never overwrites another provider's snapshot.
+
+**Selection and triggers.** When the edge serves a request (on a node serving
+locally, after the hub drew this node, on a hub's own local traffic, or on a hub
+peer's terminal egress), it picks among this process's own configured providers:
+
+- A new session/conversation, or a cold point, picks the first usable provider in
+  priority order; lower-priority providers are not contacted while a higher one
+  is usable.
+- A provider is skipped when it is **weekly full** — a fresh usage snapshot with
+  `weekly.percent >= 100`, or a weekly window marked exhausted/depleted or with
+  zero remaining allowance — or when it is **cooling** after an upstream HTTP
+  `429`, or when its egress path is cooling down. A missing weekly field, a
+  stale snapshot, or an empty `usage_url` does not by itself trigger weekly
+  fallback, and the existing headroom/`spill_below` thresholds do not trigger
+  provider fallback.
+- **Any HTTP 429** from the selected provider marks that provider cooling with a
+  deadline that honors a valid `Retry-After` (delta-seconds or HTTP-date), else
+  `cooldown_seconds` (default 60s). When the request body has been buffered, the
+  same request is transparently retried on the next usable provider so the
+  client can still receive `200`; if the last/only provider is the one that
+  answered `429`, its response is passed through after recording the cooldown.
+  The request also falls to the next provider after a pre-connect transport
+  failure when another provider is usable.
+- When no provider is usable before sending (all weekly full, cooling or
+  unavailable), the edge returns a readable HTTP `503` naming every provider and
+  its reason, and dials no upstream.
+
+**Cooldown and recovery.** A cooling provider becomes usable again when its
+cooldown deadline passes; a weekly-full provider becomes usable again when a
+fresh polled usage snapshot is no longer full. New sessions and cold points then
+pick it again, and status clears `cooling`/`weeklyFull` (and the logs record the
+recovery reason). The provider's own usage polling schedule is independent of
+every other provider.
+
+**Session stickiness and cold-point re-homing.** A session sticks to the
+provider it was served by while that provider stays usable — later turns keep
+going there even after the preferred provider recovers. If the provider becomes
+unusable (weekly full, 429 cooling, egress failure), the session moves to the
+next usable provider in priority order and stays on that fallback provider until
+either the fallback becomes unusable or a cold point arrives. Cold points are a
+new session, a new conversation under the same affinity, and a context
+compaction (the conversation shrinks by more than half, the same collapse
+boundary the router uses elsewhere). At a cold point the provider priority is
+re-evaluated and the session returns to the preferred provider if it is usable.
+
+**Model rewrite and session headers.** When a provider entry sets `model`, the
+top-level `model` field of outbound JSON request bodies sent to that provider is
+replaced with it (other fields are preserved; non-JSON bodies are untouched).
+When omitted, the client's model is forwarded unchanged. The node's routing
+affinity still reads the primary/first provider's `session_header` across the
+cluster, while the selected provider's own `session_header` is used on the
+outbound request so a fallback provider with a different header still receives
+a conversation id.
+
+**Status and logs.** `/status` keeps all existing top-level fields (`key`, `ok`,
+`fresh`, `headroom`, `windows`, `spend`, `egress`, `serveLocal`, `draining`,
+`id`, `role`, `binding`, etc.; the top-level snapshot still reflects the
+primary/legacy provider) and adds `activeProvider`, `fallbackReason`, and a
+`providers` array with each provider's `name`, `order` (1 is highest priority),
+`model`, `usable`, `active`, `cooling`, `cooldownUntil`, `weeklyFull`,
+`headroom`, `windows`, `ok`, `fresh`, `error`, `reason`, `lastSelectedAt`,
+`selections` and, on the active fallback provider, `fallbackReason`. Logs name
+the provider served/selected, every skipped or fallback reason
+(`weekly_full`, `rate_limited`, `egress_failure`/`unavailable`) and recovery,
+never credentials.
+
+The client still points at the local Fluffle router (`http://127.0.0.1:<port>/v1`)
+and uses a placeholder key; Open Design Go and OpenCode Go are simply ordered
+upstream providers behind that node. No CC Switch is needed because the client
+never talks to the vendor endpoints directly. Open Design Go has no documented
+public usage JSON endpoint, so its weekly-limit fallback triggers on the upstream
+`429`; provider entries that expose `usage_url` with weekly windows (such as
+OpenCode Go) are also skipped before sending when the fresh snapshot reports
+weekly full.
+
 ## Client identity
 
 Upstreams must see the identity of the node that serves a request, never the
@@ -210,8 +344,8 @@ internal/tlsutil/ self-signed certificate and fingerprint pinning
 See [DEPLOY.md](DEPLOY.md) for the topology and the deployed builds, and
 [CLIENT.md](CLIENT.md) for pointing an OpenAI-compatible client at a node
 (OpenCode is one example). The upstream is not built in: every node's
-`provider` block in its config names the base URL, session header, usage
-endpoint and usage key.
+`provider` block (or ordered `providers` list) in its config names the base
+URL, session header, usage endpoint and usage key.
 
 ```sh
 go build -o bin/fluffled ./cmd/fluffled
@@ -283,7 +417,11 @@ does not change compaction, the provider fallback chain, or DNS resolution.
 
 The `provider` block is a clean break from the old top-level `upstream` and
 `path_prefix`. Update the binary and every config together: an old binary
-ignores `provider` and still uses its built-in upstream, while a new binary
-rejects a config without `provider`. Every node and the hub also need the same
-`session_header`, because it is the affinity key the hub reads and the node
-rewrites.
+ignores `provider`/`providers` and still uses its built-in upstream, while a new
+binary rejects a config with neither `provider` nor `providers`. Every node and
+the hub also need the same primary/first-provider `session_header`, because it
+is the affinity key the hub reads and the node rewrites; a fallback provider
+entry may name a different `session_header` for its own outbound request. A
+`providers` list is accepted on both nodes and hubs; the old binaries do not
+understand it, so roll out the binary before switching a config to
+`providers`.

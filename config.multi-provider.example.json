@@ -1,0 +1,57 @@
+{
+  "id": "laptop",
+  "role": "node",
+  "cluster_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  "listen": "127.0.0.1:8787",
+  "providers": [
+    {
+      "name": "open-design",
+      "base_url": "https://amr-link.open-design.ai",
+      "path_prefix": "",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "",
+      "usage_key": "",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "open-design.key",
+      "model": "deepseek-v4.1-flash-eco",
+      "cooldown_seconds": 60
+    },
+    {
+      "name": "opencode-go",
+      "base_url": "https://opencode.ai",
+      "path_prefix": "/inference/go/openai",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "/inference/go/v1/usage",
+      "usage_key": "opencode",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "opencode-go.key",
+      "cooldown_seconds": 60
+    }
+  ],
+  "key_id": "laptop",
+  "session_salt": "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+  "session_state_file": "session-state.jsonl",
+  "spill_below": 0.15,
+  "target": 0.9,
+  "status_refresh_seconds": 120,
+  "status_max_age_seconds": 300,
+  "egress_failure_threshold": 3,
+  "egress_cooldown_seconds": 60,
+  "client_identity": {
+    "mode": "auto",
+    "version": "",
+    "platform": "",
+    "build": "",
+    "metadata_path": "",
+    "lag": 2,
+    "fallback_version": "2.4.3",
+    "refresh_hours": 24
+  },
+  "network": {
+    "family": "auto"
+  }
+}
