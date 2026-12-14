@@ -21,7 +21,7 @@ const (
 	reasonWeeklyFull   = "weekly_full"
 	reasonRateLimited  = "rate_limited"
 	reasonEgressCool   = "egress_cooling"
-	reasonEgressFailed = "egress_failed"
+	reasonEgressFailed = "egress_failure"
 	reasonUnavailable  = "unavailable"
 )
 
@@ -147,9 +147,22 @@ func (e *Edge) primaryProviderConfig() config.Provider {
 
 func (p *providerRuntime) cooldown() time.Duration {
 	if p.cfg.CooldownSeconds > 0 {
-		return time.Duration(p.cfg.CooldownSeconds) * time.Second
+		return secondsDuration(p.cfg.CooldownSeconds)
 	}
 	return time.Duration(config.DefaultProviderCooldownSeconds) * time.Second
+}
+
+// secondsDuration converts seconds to a Duration, clamping values that would
+// overflow time.Duration to the largest representable duration.
+func secondsDuration(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	const maxSeconds = int64((1<<63 - 1) / int64(time.Second))
+	if int64(seconds) > maxSeconds {
+		return time.Duration(1<<63 - 1)
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // providerWeeklyFullLocked reports whether the provider's fresh usage snapshot
@@ -210,8 +223,8 @@ func (e *Edge) isColdPoint(sessionKey, conversation string, tokens int) (bool, s
 		return true, "new_session"
 	}
 	e.provMu.Lock()
+	defer e.provMu.Unlock()
 	rec := e.provSessions[sessionKey]
-	e.provMu.Unlock()
 	if rec == nil {
 		return true, "new_session"
 	}
@@ -486,7 +499,7 @@ func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 	}
 	if secs, err := strconv.Atoi(v); err == nil {
 		if secs > 0 {
-			return time.Duration(secs) * time.Second, true
+			return secondsDuration(secs), true
 		}
 		return 0, false
 	}

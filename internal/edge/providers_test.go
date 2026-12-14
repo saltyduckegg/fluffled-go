@@ -7,10 +7,12 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1159,5 +1161,249 @@ func TestUpstream500DoesNotFallBackToProviderTwo(t *testing.T) {
 	}
 	if p1.count() != 1 || p2.count() != 0 {
 		t.Fatalf("requests = p1:%d p2:%d, want no provider fallback on 502", p1.count(), p2.count())
+	}
+}
+
+func large429Upstream(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.Header().Set("X-Upstream-Marker", "large-429")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func newLegacyTestEdge(t *testing.T, baseURL string) *Edge {
+	t.Helper()
+	dir := t.TempDir()
+	keyPath := writeTestKey(t, dir, "legacy.key", testKeyOne)
+	cfg := &config.Config{
+		ID:          "node-1",
+		KeyID:       "node-1",
+		SessionSalt: testSalt,
+		KeyFile:     keyPath,
+		Provider: config.Provider{
+			Name:            "upstream",
+			BaseURL:         baseURL,
+			SessionHeader:   "X-Session-Id",
+			RequestEncoding: "none",
+			AuthHeader:      "Authorization",
+			AuthScheme:      "Bearer",
+		},
+	}
+	e, err := New(cfg, testKeyOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// A last or only provider's 429 passes its complete body and upstream headers
+// through, even when the body is larger than the old 8 KiB peek.
+func TestLast429PassesThroughLargeBody(t *testing.T) {
+	big := `{"error":{"type":"rate_limit_error","message":"` + strings.Repeat("a", 12000) + `"}}`
+	if len(big) <= 8<<10 {
+		t.Fatalf("test body len = %d, want > 8 KiB", len(big))
+	}
+	up := large429Upstream(t, big)
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	wantLen := strconv.Itoa(len(big))
+
+	checkRecorder := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429 body %q", rec.Code, rec.Body.String())
+		}
+		if rec.Body.String() != big {
+			t.Fatalf("429 body len = %d, want %d", rec.Body.Len(), len(big))
+		}
+		if got := rec.Header().Get("Content-Length"); got != wantLen {
+			t.Fatalf("Content-Length = %q, want %q", got, wantLen)
+		}
+		if got := rec.Header().Get("X-Upstream-Marker"); got != "large-429" {
+			t.Fatalf("upstream marker header = %q", got)
+		}
+	}
+	serveThroughHTTP := func(t *testing.T, e *Edge, session string) {
+		t.Helper()
+		srv := httptest.NewServer(e)
+		t.Cleanup(srv.Close)
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Session-Id", session)
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("client request: %v", err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("reading 429 response: %v", readErr)
+		}
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429", resp.StatusCode)
+		}
+		if string(body) != big {
+			t.Fatalf("429 body len = %d, want %d", len(body), len(big))
+		}
+		if resp.ContentLength != int64(len(big)) || resp.Header.Get("Content-Length") != wantLen {
+			t.Fatalf("Content-Length = %d/%q, want %d", resp.ContentLength, resp.Header.Get("Content-Length"), len(big))
+		}
+		if got := resp.Header.Get("X-Upstream-Marker"); got != "large-429" {
+			t.Fatalf("upstream marker header = %q", got)
+		}
+	}
+
+	t.Run("legacy single provider recorder and client", func(t *testing.T) {
+		e := newLegacyTestEdge(t, up.URL)
+		rec := serveChat(e, chatRequest("sess-429-large-legacy", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		checkRecorder(t, rec)
+		fresh := newLegacyTestEdge(t, up.URL)
+		serveThroughHTTP(t, fresh, "sess-429-large-legacy-http")
+	})
+
+	t.Run("multi provider last 429 recorder and client", func(t *testing.T) {
+		p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":{"type":"rate_limit_error","message":"p1"}}`)
+		e := newMultiProviderEdge(t, p1.srv.URL, up.URL, multiEdgeOptions{})
+		e.SetNow(fixedNow(now))
+		rec := serveChat(e, chatRequest("sess-429-large-multi", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		checkRecorder(t, rec)
+
+		p1b := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":{"type":"rate_limit_error","message":"p1"}}`)
+		e2 := newMultiProviderEdge(t, p1b.srv.URL, up.URL, multiEdgeOptions{})
+		e2.SetNow(fixedNow(now))
+		serveThroughHTTP(t, e2, "sess-429-large-multi-http")
+	})
+}
+
+// Very large Retry-After or configured cooldown values saturate instead of
+// overflowing time.Duration into a past deadline.
+func TestRateLimitOverflowStaysCooling(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	const huge = 9999999999
+	for _, tc := range []struct {
+		name       string
+		retryAfter string
+		configured int
+	}{
+		{"huge Retry-After", "9999999999", 60},
+		{"huge configured cooldown", "", huge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := newFakeUpstream(t, http.StatusTooManyRequests, `rate limited`)
+			if tc.retryAfter != "" {
+				p1.setRetryAfter(tc.retryAfter)
+			}
+			p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+			e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{
+				edit: func(a, b *config.Provider) { a.CooldownSeconds = tc.configured },
+			})
+			e.SetNow(fixedNow(base))
+			logs := captureLogs(t)
+
+			rec := serveChat(e, chatRequest("sess-overflow-a", `{"model":"m"}`))
+			if rec.Code != http.StatusOK || p1.count() != 1 || p2.count() != 1 {
+				t.Fatalf("first response = %d %q, requests = p1:%d p2:%d", rec.Code, rec.Body.String(), p1.count(), p2.count())
+			}
+			st := statusMap(t, e)["open-design"]
+			if st["cooling"] != true || st["usable"] != false || st["reason"] != "rate_limited" {
+				t.Fatalf("provider 1 after huge 429 = %v", st)
+			}
+			until, ok := st["cooldownUntil"].(string)
+			if !ok || until == "" {
+				t.Fatalf("cooling provider has no cooldownUntil: %v", st)
+			}
+			parsed, err := time.Parse(time.RFC3339, until)
+			if err != nil || !parsed.After(base) {
+				t.Fatalf("cooldownUntil = %q, want after %s", until, base.Format(time.RFC3339))
+			}
+
+			// A new session must keep skipping the cooling provider.
+			rec = serveChat(e, chatRequest("sess-overflow-b", `{"model":"m"}`))
+			if rec.Code != http.StatusOK || p1.count() != 1 || p2.count() != 2 {
+				t.Fatalf("second session response = %d %q, requests = p1:%d p2:%d", rec.Code, rec.Body.String(), p1.count(), p2.count())
+			}
+			if strings.Contains(logs.String(), "cooldown=-") {
+				t.Fatalf("negative cooldown logged: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestEgressFailureReasonMatchesDocumentedName(t *testing.T) {
+	if reasonEgressFailed != "egress_failure" {
+		t.Fatalf("reason constant = %q, want egress_failure", reasonEgressFailed)
+	}
+	text := providerReasonText(reasonEgressFailed)
+	if !strings.Contains(text, "(egress_failure)") || strings.Contains(text, "egress_failed") {
+		t.Fatalf("provider reason text = %q, want egress_failure", text)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMultiProviderEdge(t, "http://"+closedAddr, p2.srv.URL, multiEdgeOptions{})
+	e.retryWindow = 60 * time.Millisecond
+	e.retryBackoff = 10 * time.Millisecond
+	logs := captureLogs(t)
+	rec := serveChat(e, chatRequest("sess-egress-reason", `{"model":"m"}`))
+	if rec.Code != http.StatusOK || p2.count() != 1 {
+		t.Fatalf("response = %d %q p2=%d", rec.Code, rec.Body.String(), p2.count())
+	}
+	logText := logs.String()
+	if !strings.Contains(logText, "egress_failure") {
+		t.Fatalf("logs missing egress_failure: %s", logText)
+	}
+	if strings.Contains(logText, "egress_failed") {
+		t.Fatalf("logs still contain egress_failed: %s", logText)
+	}
+	if got := statusMap(t, e)["opencode-go"]["fallbackReason"]; got != "egress_failure" {
+		t.Fatalf("fallbackReason = %v, want egress_failure", got)
+	}
+}
+
+// Concurrent requests for one session exercise isColdPoint against
+// selectProvider's session updates for the race detector.
+func TestConcurrentSameSessionRequestsNoRace(t *testing.T) {
+	p1 := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+	bad := make(chan int, 16)
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				req := chatRequest("sess-concurrent", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					select {
+					case bad <- rec.Code:
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(bad)
+	for code := range bad {
+		t.Errorf("concurrent request status = %d, want 200", code)
 	}
 }

@@ -516,7 +516,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+			peek, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 			last429 = &provider429Failure{header: resp.Header.Clone(), body: peek, provider: p.cfg.Name}
 			e.recordRateLimit(p, resp.Header)
@@ -685,7 +685,7 @@ func providerReasonText(reason string) string {
 	case reasonEgressCool:
 		return "egress cooling down (egress_cooling)"
 	case reasonEgressFailed:
-		return "egress failed (egress_failed)"
+		return "egress failed (egress_failure)"
 	case reasonUnavailable:
 		return "unavailable"
 	default:
