@@ -454,6 +454,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p, info := e.selectProvider(sessionKey, conversation, tokens, cold, tried)
 		if p == nil {
 			if pending != nil {
+				if egressAttemptFailed && e.egress != nil {
+					e.egress.Failure()
+				}
 				prev := pending
 				pending = nil
 				e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(prev.p, prev.resp, prev.cancel))
@@ -603,6 +606,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if pending != nil {
+		if egressAttemptFailed && e.egress != nil {
+			e.egress.Failure()
+		}
 		prev := pending
 		pending = nil
 		e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(prev.p, prev.resp, prev.cancel))
@@ -638,6 +644,12 @@ func (p *pending429) close() {
 // knows the actual received length (and whether the upstream truncated the
 // body) before writing response headers while memory stays bounded.
 const maxBuffered429Body = 256 << 10
+
+// create429Spool creates the temporary file for an oversized 429 body. Tests
+// replace it to simulate a spool write failure.
+var create429Spool = func() (*os.File, error) {
+	return os.CreateTemp("", "fluffle-429-*.tmp")
+}
 
 // last429PassThroughTimeout bounds how long the edge waits on the last
 // provider's 429 body before abandoning the pass-through. The client's request
@@ -696,7 +708,7 @@ func captureLast429(p *providerRuntime, resp *http.Response, cancel context.Canc
 			}
 			if len(chunk) > 0 {
 				if fail.spool == nil {
-					f, ferr := os.CreateTemp("", "fluffle-429-*.tmp")
+					f, ferr := create429Spool()
 					if ferr != nil {
 						log.Printf("provider: 429 spool failed provider=%s: %v", p.cfg.Name, ferr)
 						readErr = ferr
@@ -705,6 +717,7 @@ func captureLast429(p *providerRuntime, resp *http.Response, cancel context.Canc
 					fail.spool = f
 				}
 				if _, werr := fail.spool.Write(chunk); werr != nil {
+					log.Printf("provider: 429 spool write failed provider=%s: %v", p.cfg.Name, werr)
 					readErr = werr
 					break
 				}

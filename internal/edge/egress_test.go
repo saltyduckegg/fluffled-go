@@ -14,6 +14,7 @@ import (
 
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/egress"
+	"github.com/saltyduckegg/fluffled-go/internal/meter"
 	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
@@ -405,6 +406,107 @@ func TestEgressRetryStopsWhenTheCallerCancels(t *testing.T) {
 	if s := tr.Snapshot(); s.ConsecutiveFailures != 0 || !s.OK {
 		t.Fatalf("tracker after a canceled retry = %+v; want healthy", s)
 	}
+}
+
+// A pre-connect egress failure followed by a retained 429 pass-through still
+// counts toward the tracker, so the cooldown and /status reflect the failure.
+func TestPending429PassThroughRecordsEgressFailure(t *testing.T) {
+	const p1Body = `{"error":{"type":"quota_exceeded","message":"spent"}}`
+
+	t.Run("pending pass-through after loop", func(t *testing.T) {
+		p1 := newFakeUpstream(t, http.StatusTooManyRequests, p1Body)
+		e := newMultiProviderEdge(t, p1.srv.URL, "http://"+closedLoopback(t), multiEdgeOptions{})
+		e.retryWindow = 40 * time.Millisecond
+		e.retryBackoff = 5 * time.Millisecond
+		tr := egress.New(3, time.Minute)
+		e.SetEgress(tr)
+
+		rec := serveChat(e, chatRequest("sess-pending-egress", `{"model":"m"}`))
+		if rec.Code != http.StatusTooManyRequests || rec.Body.String() != p1Body {
+			t.Fatalf("response = %d %q, want 429 %q", rec.Code, rec.Body.String(), p1Body)
+		}
+		for _, h := range []string{HeaderNotServed, HeaderEgressFailed} {
+			if got := rec.Header().Get(h); got != "" {
+				t.Fatalf("429 pass-through carried egress marker %s=%q", h, got)
+			}
+		}
+		s := tr.Snapshot()
+		if s.ConsecutiveFailures != 1 || s.LastFailureAt.IsZero() {
+			t.Fatalf("tracker = %+v; want one recorded failure with a timestamp", s)
+		}
+	})
+
+	t.Run("pending pass-through when selection runs out", func(t *testing.T) {
+		base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		dir := t.TempDir()
+		keyPath := writeTestKey(t, dir, "key", "sk-test-dummy")
+		provider := func(name, baseURL string) config.Provider {
+			return config.Provider{
+				Name:            name,
+				BaseURL:         baseURL,
+				SessionHeader:   "X-Session-Id",
+				RequestEncoding: "none",
+				AuthHeader:      "Authorization",
+				AuthScheme:      "Bearer",
+				KeyFile:         keyPath,
+				CooldownSeconds: 60,
+			}
+		}
+		p1 := newFakeUpstream(t, http.StatusTooManyRequests, p1Body)
+		p3 := newFakeUpstream(t, http.StatusOK, `{"provider":"p3"}`)
+		e, err := New(&config.Config{
+			ID:          "node-1",
+			KeyID:       "node-1",
+			SessionSalt: testSalt,
+			Providers: []config.Provider{
+				provider("p1", p1.srv.URL),
+				provider("p2", "http://"+closedLoopback(t)),
+				provider("p3", p3.srv.URL),
+			},
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.retryWindow = 40 * time.Millisecond
+		e.retryBackoff = 5 * time.Millisecond
+		e.SetNow(fixedNow(base))
+		e.SetProviderUsage("p3", meter.Snapshot{Weekly: meter.Window{Percent: 100}, FetchedAt: base}, nil)
+		tr := egress.New(3, time.Minute)
+		e.SetEgress(tr)
+
+		rec := serveChat(e, chatRequest("sess-pending-egress-midloop", `{"model":"m"}`))
+		if rec.Code != http.StatusTooManyRequests || rec.Body.String() != p1Body {
+			t.Fatalf("response = %d %q, want 429 %q", rec.Code, rec.Body.String(), p1Body)
+		}
+		if p3.count() != 0 {
+			t.Fatalf("weekly-full provider p3 was dialed %d times", p3.count())
+		}
+		s := tr.Snapshot()
+		if s.ConsecutiveFailures != 1 || s.LastFailureAt.IsZero() {
+			t.Fatalf("tracker = %+v; want one recorded failure with a timestamp", s)
+		}
+	})
+
+	t.Run("non-pending egress failure still records", func(t *testing.T) {
+		e := newMultiProviderEdge(t, "http://"+closedLoopback(t), "http://"+closedLoopback(t), multiEdgeOptions{})
+		e.retryWindow = 40 * time.Millisecond
+		e.retryBackoff = 5 * time.Millisecond
+		tr := egress.New(3, time.Minute)
+		e.SetEgress(tr)
+
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, relayedRequest())
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 (body %q)", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get(HeaderEgressFailed) != "1" || rec.Header().Get(HeaderNotServed) != "1" {
+			t.Fatalf("egress failure markers missing: %v", rec.Header())
+		}
+		s := tr.Snapshot()
+		if s.ConsecutiveFailures != 1 || s.LastFailureAt.IsZero() {
+			t.Fatalf("tracker = %+v; want one recorded failure with a timestamp", s)
+		}
+	})
 }
 
 // Production retries the same account for the documented window; the test

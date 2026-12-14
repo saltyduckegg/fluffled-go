@@ -1486,6 +1486,57 @@ func TestLast429LargeBodyStreamsWithBoundedMemory(t *testing.T) {
 	})
 }
 
+// A spool write failure while capturing a large 429 is logged with the provider
+// name and keeps the response partial so Content-Length is dropped.
+func TestLast429SpoolWriteFailureIsLogged(t *testing.T) {
+	logs := captureLogs(t)
+	pathFile, err := os.CreateTemp("", "fluffle-429-test-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := pathFile.Name()
+	if err := pathFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	readOnly, err := os.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = readOnly.Close()
+		_ = os.Remove(name)
+	})
+	old := create429Spool
+	create429Spool = func() (*os.File, error) { return readOnly, nil }
+	t.Cleanup(func() { create429Spool = old })
+
+	payload := bytes.Repeat([]byte("w"), maxBuffered429Body+1024)
+	resp := &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header: http.Header{
+			"Content-Type":   {"application/json"},
+			"Content-Length": {strconv.Itoa(len(payload))},
+		},
+		Body:          io.NopCloser(bytes.NewReader(payload)),
+		ContentLength: int64(len(payload)),
+	}
+	p := &providerRuntime{cfg: config.Provider{Name: "upstream"}}
+	fail := captureLast429(p, resp, func() {})
+	if fail.complete {
+		t.Fatal("spool write failure was not marked incomplete")
+	}
+	if got := fail.header.Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length = %q, want dropped", got)
+	}
+	if !strings.Contains(logs.String(), "429 spool write failed provider=upstream") {
+		t.Fatalf("logs missing spool write failure: %s", logs.String())
+	}
+	fail.release()
+	if _, err := os.Stat(name); !os.IsNotExist(err) {
+		t.Fatalf("spool file still exists after release: %v", err)
+	}
+}
+
 // A last provider that advertises a Content-Length larger than the bytes it
 // sends must not have the mismatched length passed through to the client.
 func TestTruncated429DropsContentLength(t *testing.T) {
