@@ -259,8 +259,9 @@ a conversation id.
 
 **Status and logs.** `/status` keeps all existing top-level fields (`key`, `ok`,
 `fresh`, `headroom`, `windows`, `spend`, `egress`, `serveLocal`, `draining`,
-`id`, `role`, `binding`, etc.; the top-level snapshot still reflects the
-primary/legacy provider) and adds `activeProvider`, `fallbackReason`, and a
+`id`, `role`, `binding`, etc.; the top-level snapshot reflects the first
+provider with a usage endpoint, or the legacy/primary provider when only that
+one has one) and adds `activeProvider`, `fallbackReason`, and a
 `providers` array with each provider's `name`, `order` (1 is highest priority),
 `model`, `usable`, `active`, `cooling`, `cooldownUntil`, `weeklyFull`,
 `headroom`, `windows`, `ok`, `fresh`, `error`, `reason`, `lastSelectedAt`,

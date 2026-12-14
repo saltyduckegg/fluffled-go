@@ -523,3 +523,122 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+// A preferred provider without a usage endpoint (OpenDesign) must not leave
+// the legacy top-level status empty: hub placement reads that status and would
+// treat the node as unavailable. The first provider that has a usage endpoint
+// feeds the top-level snapshot while priority selection stays unchanged.
+func TestDaemonTopLevelStatusUsesUsageProvider(t *testing.T) {
+	bin := makeE2EBinary(t)
+	p1 := newE2EFake(t, "/v1/chat/completions", "/usage", e2eKeyOne, "X-Usage-P1")
+	p2 := newE2EFake(t, "/inference/go/openai/v1/chat/completions", "/inference/go/v1/usage", e2eKeyTwo, "X-Usage-P2")
+	p2.setWeekly(20)
+	p1.setChat(http.StatusOK, `{"provider":"open-design"}`)
+
+	dir := t.TempDir()
+	key1 := filepath.Join(dir, "open-design.key")
+	key2 := filepath.Join(dir, "opencode-go.key")
+	if err := os.WriteFile(key1, []byte(e2eKeyOne+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key2, []byte(e2eKeyTwo+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listen, base := freeLoopbackAddr(t)
+	cfg := map[string]any{
+		"id":                     "node-top-status",
+		"role":                   "node",
+		"listen":                 listen,
+		"key_id":                 "node-top-status",
+		"session_salt":           "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		"session_state_file":     filepath.Join(dir, "session-state.jsonl"),
+		"status_refresh_seconds": 1,
+		"status_max_age_seconds": 60,
+		"client_identity":        map[string]any{"mode": "off"},
+		"network":                map[string]any{"family": "auto"},
+		"providers": []map[string]any{
+			{
+				"name":             "open-design",
+				"base_url":         p1.srv.URL,
+				"path_prefix":      "",
+				"session_header":   "X-Opencode-Session",
+				"request_encoding": "auto",
+				"usage_url":        "",
+				"usage_key":        "",
+				"auth_header":      "Authorization",
+				"auth_scheme":      "Bearer",
+				"extra_headers":    map[string]string{"X-Usage-P1": "yes"},
+				"key_file":         key1,
+				"model":            "deepseek-v4.1-flash-eco",
+				"cooldown_seconds": 1,
+			},
+			{
+				"name":             "opencode-go",
+				"base_url":         p2.srv.URL,
+				"path_prefix":      "/inference/go/openai",
+				"session_header":   "X-Opencode-Session",
+				"request_encoding": "auto",
+				"usage_url":        "/inference/go/v1/usage",
+				"usage_key":        "opencode",
+				"auth_header":      "Authorization",
+				"auth_scheme":      "Bearer",
+				"extra_headers":    map[string]string{"X-Usage-P2": "yes"},
+				"key_file":         key2,
+				"cooldown_seconds": 1,
+			},
+		},
+	}
+	cfgBytes, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := &lockedBuffer{}
+	cmd := exec.Command(bin, "-config", cfgPath)
+	cmd.Stdout = logs
+	cmd.Stderr = logs
+	cmd.Env = append(os.Environ(), "NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+
+	_, statusV := waitStatus(t, base, 10*time.Second, "top-level status fed by provider with usage endpoint", func(v map[string]any) bool {
+		if v["ok"] != true {
+			return false
+		}
+		windows, _ := v["windows"].(map[string]any)
+		weekly, _ := windows["weekly"].(map[string]any)
+		return weekly["percent"] == float64(20)
+	})
+	if headroom, _ := statusV["headroom"].(float64); headroom <= 0 {
+		t.Fatalf("top-level headroom = %v, want > 0", statusV["headroom"])
+	}
+	if got := providerEntry(t, statusV, "open-design"); got["usable"] != true || got["ok"] != false {
+		t.Fatalf("open-design status = %v, want usable=true ok=false (no usage endpoint)", got)
+	}
+	if got := providerEntry(t, statusV, "opencode-go"); got["ok"] != true {
+		t.Fatalf("opencode-go status = %v, want ok=true", got)
+	}
+	if len(p1.usage()) != 0 {
+		t.Fatalf("provider without usage_url was polled %d times", len(p1.usage()))
+	}
+	if len(p2.usage()) == 0 {
+		t.Fatalf("provider with usage_url was not polled")
+	}
+	if code, body := postChat(t, base, "sess-top-status"); code != http.StatusOK || body != `{"provider":"open-design"}` {
+		t.Fatalf("chat through priority provider = %d %q", code, body)
+	}
+	for _, secret := range []string{e2eKeyOne, e2eKeyTwo} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatalf("daemon logs leaked key %q", secret)
+		}
+	}
+}

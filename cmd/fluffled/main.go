@@ -128,10 +128,14 @@ func main() {
 	}, cfg.KeyID, store)
 
 	// Build one independent usage poller per configured provider, each using
-	// its own usage URL, auth header, extra headers and local key. The primary
-	// provider also feeds the legacy top-level status store and placement view.
+	// its own usage URL, auth header, extra headers and local key. The first
+	// provider with a usage endpoint also feeds the legacy top-level status
+	// store and placement view, so a preferred provider without a usage
+	// endpoint (for example OpenDesign) does not hide the node from hub
+	// placement or make its own routed status unavailable.
 	providers := cfg.ResolvedProviders()
 	providerFetchers := make([]func(context.Context) (meter.Snapshot, error), len(providers))
+	statusProviderIdx := -1
 	for i := range providers {
 		p := providers[i]
 		providerKey := key
@@ -146,6 +150,9 @@ func main() {
 		if endpoint == "" {
 			continue
 		}
+		if statusProviderIdx < 0 {
+			statusProviderIdx = i
+		}
 		uc := usage.New(endpoint, p.AuthHeader, p.AuthValue(providerKey), p.ExtraHeaders)
 		name := p.Name
 		providerFetchers[i] = func(ctx context.Context) (meter.Snapshot, error) {
@@ -155,21 +162,26 @@ func main() {
 		}
 	}
 	var fetchStatus func(context.Context) (meter.Snapshot, error)
-	if len(providerFetchers) > 0 {
-		fetchStatus = providerFetchers[0]
+	if statusProviderIdx >= 0 {
+		fetchStatus = providerFetchers[statusProviderIdx]
 	}
 	if fetchStatus != nil {
 		go runStatusRefresh(context.Background(), refreshEvery, fetchStatus, store)
 	}
 	localStatus := newLocalStatus(fetchStatus, store, maxAge, refreshEvery, egressHealth.ServeLocal)
 
-	// Warm the primary status once so /status has something to show immediately.
+	// Warm the status-feeding provider once so /status has something to show
+	// immediately.
 	if _, ok := localStatus(context.Background()); !ok {
 		log.Printf("local status unavailable at startup")
 	}
-	// Each non-primary provider is warmed and refreshed independently; a
-	// failure on one leaves every other provider's snapshot and error separate.
-	for i := 1; i < len(providers); i++ {
+	// Every other provider with a usage endpoint is warmed and refreshed
+	// independently; a failure on one leaves every other provider's snapshot
+	// and error separate.
+	for i := range providers {
+		if i == statusProviderIdx {
+			continue
+		}
 		fetch := providerFetchers[i]
 		if fetch == nil {
 			continue
