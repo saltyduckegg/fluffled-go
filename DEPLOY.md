@@ -352,11 +352,47 @@ How selection behaves:
   returns a readable HTTP `503` naming each provider and reason, and no upstream
   is dialed.
 
-`providers` is accepted for both `node` and `hub` roles; existing hub placement,
-spill, peering and compaction behavior is unchanged, and hub compaction's
+`providers` is accepted for both `node` and `hub` roles; hub compaction's
 `go_fallback` uses the primary/first provider's route settings. The local
-provider chain runs in the edge whenever that process serves a request; a node
-still spills to hubs exactly as before.
+provider chain runs in the edge whenever that process serves a request and no
+hub-selected provider hint applies; a node still spills to hubs exactly as
+before.
+
+### Hub provider-account placement and OpenDesign
+
+Each configured provider deployment is an independent hub placement account
+for example `laptop/open-design` and `laptop/opencode-go`, discovered from the
+additive `/status` `providers[]` list. A legacy node without `providers[]` is
+one node-level account with no provider hint. When a hub selects an account it
+sends an internal provider hint on the request (or on the serve-local answer)
+so the target node or hub edge serves exactly that provider, not its local
+priority chain; the hint is never exposed to clients or upstreams.
+
+While at least one OpenDesign (`name: "open-design"`) account is usable, new
+session first placements use an explicit 90/10 rule: 90% OpenDesign, ignoring
+OpenDesign pace/headroom/target/weekly-full because its sole goal is exhausting
+weekly quota, and 10% the original pace-weighted draw over all non-OpenDesign
+accounts including `laptop/opencode-go`. No separate numeric 10x weight is
+applied. When OpenDesign is blocked or absent, placement is 100% the original
+non-OpenDesign pool.
+
+Any HTTP `429` from OpenDesign blocks it for five hours from detection
+(`open_design_block_seconds`, default 18000), ignoring `Retry-After`; the same
+request still transparently retries the next provider. Hubs promptly receive
+the block report, stop assigning OpenDesign for new sessions, re-placement and
+serve-local grants, and re-place existing hinted OpenDesign sessions under the
+normal summarize/move rules. Shared block/probe state is replicated between
+peer hubs (in memory) and reconciled on change, reconnect and periodic sync.
+After expiry a hub sends a probe control message to the OpenDesign host over the
+tunnel; communicating hubs deduplicate it with a shared claim. The host runs
+one minimal OpenAI-compatible chat completion with OpenDesign's own base URL,
+path prefix, model, auth, extra headers and key file in an ephemeral probe
+session that does not touch client stickiness. A 2xx clears the block and
+resumes 90/10 placement; any non-2xx, transport error or timeout keeps it
+blocked and schedules the next probe one block interval after the failed probe
+completes. `open_design_probe_timeout_seconds` bounds the probe (default 10).
+OpenDesign block state is not persisted across a simultaneous full-cluster
+restart.
 
 `GET /status` keeps all existing top-level fields (the top-level snapshot comes
 from the first provider with a usage endpoint, or the legacy/primary provider
@@ -364,9 +400,15 @@ when that is the only one) and adds `activeProvider`, `fallbackReason`, and
 `providers[]` with `name`, `order` (1 is highest priority), `model`, `usable`,
 `active`, `cooling`, `cooldownUntil`, `weeklyFull`, `headroom`, `windows`, `ok`,
 `fresh`, `error`, `reason`, `lastSelectedAt`, `selections` and, on the active
-fallback provider, `fallbackReason`. Logs name provider selection, every
-fallback/skip reason (`weekly_full`, `rate_limited`, `egress_failure`/
-`unavailable`) and recovery, never credentials.
+fallback provider, `fallbackReason`. OpenDesign providers add `blocked`,
+`blockedUntil`, `nextProbeAt`, `lastProbeResult`, `lastProbeError`,
+`lastProbeAt`, `probeAttempts` and `recoveredAt`. `/status` also adds
+`openDesign` (shared account block/probe state on hubs, local state on nodes)
+and, on hubs, `placement` with the last decision's `rule`, `branch`,
+`selected`, `providerAccount` and `providerHint`. Logs name provider
+selection, every fallback/skip reason (`weekly_full`, `rate_limited`,
+`open_design_blocked`, `egress_failure`/`unavailable`), the 90/10 placement
+rule/target/hint, probe claims/results and recovery, never credentials.
 
 The client keeps pointing at the local Fluffle router
 (`http://127.0.0.1:8787/v1`, or the node's own port) with a placeholder key, so

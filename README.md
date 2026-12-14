@@ -194,8 +194,9 @@ top-level `key_file`) together with `providers` is rejected at startup as
 ambiguous. `providers[]` entries must each have a unique `name`, `base_url`,
 `session_header`, auth/usage fields as needed, and an existing local
 `key_file`. `providers` is accepted for both `node` and `hub` roles; hub
-placement, peering, spill and compaction rules are unchanged, and hub
 compaction's `go_fallback` uses the first/primary provider's route settings.
+Hub placement treats each configured provider deployment as its own placement
+account, as described below.
 
 Every provider keeps its own credential in its own local `key_file` (plain or
 sealed, read through the same secret reader). A key never leaves the machine
@@ -269,6 +270,50 @@ one has one) and adds `activeProvider`, `fallbackReason`, and a
 the provider served/selected, every skipped or fallback reason
 (`weekly_full`, `rate_limited`, `egress_failure`/`unavailable`) and recovery,
 never credentials.
+
+**Hub provider-account placement and OpenDesign.** A hub reads each node's
+additive `providers[]` list from `/status` and treats every configured provider
+deployment as an independent placement account (`laptop/open-design`,
+`laptop/opencode-go`, hub and other node accounts). A legacy node without
+`providers[]` remains one node-level account with no provider hint. Selecting
+an account sends an internal provider hint so the target node, hub edge or peer
+hub serves exactly that provider instead of its local priority chain; the hint
+is stripped from client and upstream requests. The `open-design` provider name
+identifies OpenDesign.
+
+When at least one OpenDesign account is usable, a new session's first
+placement uses the explicit **90/10 branch**: 90% pick an OpenDesign account
+directly (its pace, headroom, target and weekly-full snapshot are ignored
+because its only goal is exhausting weekly quota), and 10% use the original
+pace-weighted draw over every non-OpenDesign account, including the laptop's
+`opencode-go` account. There is no separate numeric 10x weight; the explicit
+90/10 share wins. When no OpenDesign account is usable, placement is 100% the
+unchanged original non-OpenDesign pool.
+
+Any HTTP `429` from `open-design` (real traffic or probe) blocks OpenDesign for
+five hours from detection (`open_design_block_seconds`, default 18000), ignoring
+`Retry-After`, while the same buffered request still retries the next provider
+transparently. The block and probe state (blocked, blockedUntil, nextProbeAt,
+last probe result/attempt, revision, update time) is shared between peer hubs
+over the peer tunnel, reconciled on change, reconnect and periodic sync, and is
+in memory only. The requesting node reports its 429 promptly over the tunnel.
+After the block expires a hub sends a probe control message to the OpenDesign
+host node (deduplicated across communicating hubs with a shared claim); the
+node performs one minimal OpenAI-compatible chat completion with OpenDesign's
+own base URL, path prefix, model, auth, extra headers and key file using an
+ephemeral probe session that does not touch client session stickiness. A 2xx
+clears the block, records recovery and resumes 90/10 placement; any non-2xx,
+transport error or timeout keeps it blocked and schedules the next probe one
+block interval after the failed probe completes. `open_design_probe_timeout_seconds`
+bounds the probe request (default 10).
+
+`/status` adds an `openDesign` object on hubs (shared block state per account)
+and on nodes (local edge state), a `placement` object on hubs with the last
+decision's `rule`, `branch`, `selected`, `providerAccount` and `providerHint`,
+and additive `providers[]` fields `blocked`, `blockedUntil`, `nextProbeAt`,
+`lastProbeResult`, `lastProbeError`, `lastProbeAt`, `probeAttempts` and
+`recoveredAt`. Logs record the 90/10 rule, branch, selected account and hint,
+the block, probe claims/results and recovery, never credentials.
 
 The client still points at the local Fluffle router (`http://127.0.0.1:<port>/v1`)
 and uses a placeholder key; Open Design Go and OpenCode Go are simply ordered

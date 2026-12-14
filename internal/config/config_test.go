@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/secret"
 )
@@ -623,6 +624,56 @@ func TestOldConfigLoadsWithStatusDefaults(t *testing.T) {
 		c.EgressFailureThreshold != 3 || c.EgressCooldownSeconds != 60 {
 		t.Fatalf("old config defaults = %d/%d/%d/%d",
 			c.StatusRefreshSeconds, c.StatusMaxAgeSeconds, c.EgressFailureThreshold, c.EgressCooldownSeconds)
+	}
+}
+
+func TestOpenDesignBlockConfigDefaultsAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key.txt")
+	if err := os.WriteFile(key, []byte("k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeCfg := func(extra string) *Config {
+		t.Helper()
+		cfgPath := filepath.Join(dir, "config.json")
+		body := fmt.Sprintf(`{
+			"id": "laptop",
+			"role": "node",
+			"listen": "127.0.0.1:0",
+			"provider": {"base_url": "https://upstream.example.com", "session_header": "X-Session-Id"},
+			"key_file": %q,
+			"key_id": "laptop",
+			"session_salt": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"%s
+		}`, key, extra)
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		return c
+	}
+	old := writeCfg("")
+	if old.OpenDesignBlockDuration() != 5*time.Hour || old.OpenDesignProbeTimeoutDuration() != 10*time.Second {
+		t.Fatalf("old config OpenDesign durations = %s/%s; want 5h/10s", old.OpenDesignBlockDuration(), old.OpenDesignProbeTimeoutDuration())
+	}
+	short := writeCfg(`,
+			"open_design_block_seconds": 1,
+			"open_design_probe_timeout_seconds": 2`)
+	if short.OpenDesignBlockDuration() != time.Second || short.OpenDesignProbeTimeoutDuration() != 2*time.Second {
+		t.Fatalf("configured OpenDesign durations = %s/%s", short.OpenDesignBlockDuration(), short.OpenDesignProbeTimeoutDuration())
+	}
+	for _, field := range []string{"open_design_block_seconds", "open_design_probe_timeout_seconds"} {
+		c := writeCfg("")
+		if field == "open_design_block_seconds" {
+			c.OpenDesignBlockSeconds = -1
+		} else {
+			c.OpenDesignProbeTimeoutSeconds = -1
+		}
+		if err := c.validate(); err == nil || !strings.Contains(err.Error(), field) {
+			t.Fatalf("negative %s validation = %v", field, err)
+		}
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/edge"
 	"github.com/saltyduckegg/fluffled-go/internal/health"
+	"github.com/saltyduckegg/fluffled-go/internal/status"
 	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
@@ -76,6 +77,22 @@ type Hub struct {
 	MaxStatusAge time.Duration
 	// PlacementJournal must be installed before starting the Hub listeners.
 	PlacementJournal *HubPlacementJournal
+	// Now is injectable for tests; nil uses time.Now.
+	Now func() time.Time
+	// OpenDesignBlock is how long an OpenDesign 429 blocks placement and how
+	// long a failed probe waits before the next probe. Zero uses five hours.
+	OpenDesignBlock time.Duration
+	// ProbeTimeout bounds one hub-initiated probe request. Zero uses 12s.
+	ProbeTimeout time.Duration
+	// ProbeClaimLease is how long a probe claim is valid. Zero uses 30s.
+	ProbeClaimLease time.Duration
+	// provider state shared across peer hubs
+	providerMu sync.Mutex
+	odStates   map[string]*openDesignAccountState
+	syncWarned map[string]bool
+	// last placement decision for /status
+	placementMu   sync.Mutex
+	lastPlacement *status.PlacementStatus
 }
 
 const (
@@ -94,6 +111,24 @@ type statusEntry struct {
 	stale        bool
 	egressFailed bool
 	at           time.Time
+	// providers is the additive providers[] list read from a status body. A
+	// legacy node without it leaves the list empty and stays one node-level
+	// placement account with no provider hint.
+	providers []providerStatusEntry
+}
+
+// providerStatusEntry is one provider deployment read from a node or hub's
+// additive /status providers[] list, or built from this hub's own edge.
+type providerStatusEntry struct {
+	Name       string
+	Usable     bool
+	Cooling    bool
+	WeeklyFull bool
+	Headroom   float64
+	MonthlyPct float64
+	ResetAt    time.Time
+	Reason     string
+	Fresh      bool
 }
 
 type epochRecord struct {
@@ -147,6 +182,14 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(c
 		h.peers[p.ID] = p
 		h.priority = append(h.priority, p.ID)
 	}
+	if e != nil {
+		e.SetOpenDesignBlockChecker(func() (bool, time.Time) { return h.openDesignBlockedAny() })
+		e.SetOpenDesignBlockReporter(func(provider string, at time.Time) {
+			if provider == openDesignProviderName {
+				h.RecordOpenDesignBlock(h.SelfID()+"/"+provider, at)
+			}
+		})
+	}
 	return h
 }
 
@@ -184,7 +227,7 @@ func (h *Hub) entryOf(ctx context.Context, id string) (statusEntry, bool) {
 		if !ok {
 			return statusEntry{}, false
 		}
-		return statusEntry{
+		e := statusEntry{
 			s:            s,
 			key:          h.selfKeyID(),
 			role:         config.KindHub,
@@ -192,7 +235,11 @@ func (h *Hub) entryOf(ctx context.Context, id string) (statusEntry, bool) {
 			serveLocal:   !s.EgressFailed,
 			stale:        s.Stale,
 			egressFailed: s.EgressFailed,
-		}, true
+		}
+		if h.edge != nil && h.edge.HasProvidersList() {
+			e.providers = providerEntriesFromStatuses(h.edge.ProviderStatuses())
+		}
+		return e, true
 	}
 	h.mu.Lock()
 	e, ok := h.cached[id]
@@ -268,6 +315,7 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 				ResetsAt time.Time `json:"resetsAt"`
 			} `json:"monthly"`
 		} `json:"windows"`
+		Providers json.RawMessage `json:"providers"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
 		return statusEntry{}, false
@@ -298,6 +346,7 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 	}
 	stale := !fresh
 	egressFailed := !serveLocal || !egressOK
+	providers := decodeProviderStatuses(v.Providers)
 	return statusEntry{
 		s: health.Status{
 			MonthlyPct:   float64(v.Windows.Monthly.Percent) / 100,
@@ -313,6 +362,7 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 		stale:        stale,
 		egressFailed: egressFailed,
 		at:           time.Now(),
+		providers:    providers,
 	}, true
 }
 
@@ -379,7 +429,15 @@ func (h *Hub) StatusHandler(status http.Handler) http.Handler {
 // this hub's own status, read once while the candidate list was built, so a
 // later move line can reuse it instead of asking for it again.
 type placement struct {
-	Node     string
+	Node string
+	// Provider is the configured provider name selected on this account, or ""
+	// for a legacy node-level account. Account is the display account id
+	// ("laptop/opencode-go" or a legacy node id) and Rule/Branch describe the
+	// placement decision for logs and /status.
+	Provider string
+	Account  string
+	Rule     string
+	Branch   string
 	Entry    statusEntry
 	Pace     float64
 	Weight   float64
@@ -402,6 +460,29 @@ type placement struct {
 	// caller answer a readable 503 instead of a false headroom 429.
 	SawStale  bool
 	SawEgress bool
+}
+
+// accountDisplay returns the account id used in logs and summaries.
+func (p placement) accountDisplay(selfID string) string {
+	if p.Account != "" {
+		return p.Account
+	}
+	if p.Node == "" {
+		return selfID
+	}
+	return p.Node
+}
+
+// affinityAccount is the value stored in the hub affinity map for this
+// placement. The hub's own legacy account stays "" for compatibility.
+func (p placement) affinityAccount(selfID string) string {
+	if p.Provider != "" {
+		return p.Account
+	}
+	if p.Node == "" {
+		return ""
+	}
+	return p.Node
 }
 
 // bestNode draws a node by pace weight, the hub included.
@@ -428,7 +509,7 @@ func (h *Hub) bestNodePlacementExcept(ctx context.Context, skip, session, conver
 // then returns it. It runs only on placement, a move or a failover; a sticky
 // session never reaches it, so the candidate list is not dumped per request.
 func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string, exclude ...string) (placement, bool) {
-	now := time.Now()
+	now := h.now()
 	best := placement{Skip: skip}
 	var self statusEntry
 	selfOK := false
@@ -438,11 +519,12 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 	h.mu.Lock()
 	ids := append([]string{""}, h.priority...)
 	h.mu.Unlock()
+	odAnyBlocked, _ := h.openDesignBlockState()
 
 	fields := sessionFields(session, conversation)
-	var cands []placementCandidate
+	var usable []hubAccount
 	var summaryCands []placementNode
-	entries := make(map[string]statusEntry, len(ids))
+	entries := make(map[string]hubAccount, len(ids)*2)
 	for _, id := range ids {
 		name := id
 		if name == "" {
@@ -455,7 +537,8 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		// the summary, and its failed attempt keeps the refusal retryable: a
 		// redirect that excluded the only usable account must not turn into a
 		// false "out of headroom" 429.
-		if excludedID(exclude, id) {
+		if id != "" && excludedID(exclude, id) && len(exclude) > 0 && !strings.Contains(strings.Join(exclude, "\x00"), "/") {
+			// Legacy node-level exclusion keeps its existing behavior.
 			sawEgress = true
 			summaryCands = append(summaryCands, placementNode{ID: name, Reason: "egress failed; not drawn again"})
 			log.Printf("hub: place candidate %s %s reason=egress failed; not drawn again", name, fields)
@@ -463,10 +546,17 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		}
 		if skip != "" && id == skip {
 			if e, ok := h.cachedEntry(id); ok {
-				summaryCands = append(summaryCands, placementNodeMetrics(name, e, health.Pace(e.s, h.targetPct, now), "source"))
-				log.Printf("hub: place candidate %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f usable=%t %s reason=source",
-					name, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"),
-					health.Pace(e.s, h.targetPct, now), e.s.Headroom, health.Usable(e.s, 0.02), fields)
+				accts := h.accountsForEntry(id, e, now, odAnyBlocked)
+				for _, acct := range accts {
+					pace := health.Pace(acct.Status, h.targetPct, now)
+					sn := placementNodeForAccount(acct, pace, "source")
+					summaryCands = append(summaryCands, sn)
+					extra := ""
+					if acct.provider {
+						extra = " provider=" + acct.Provider
+					}
+					logCandidate("hub: place candidate", acct.AccountID, acct.Entry, pace, fields, extra, acct.Usable, "source")
+				}
 			} else {
 				summaryCands = append(summaryCands, placementNode{ID: name, Reason: "source; status unavailable"})
 				log.Printf("hub: place candidate %s %s reason=source; status unavailable", name, fields)
@@ -479,34 +569,48 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 			log.Printf("hub: place candidate %s %s reason=status unavailable", name, fields)
 			continue
 		}
-		usable := health.Usable(e.s, 0.02)
-		p := health.Pace(e.s, h.targetPct, now)
 		if id == "" {
-			self, selfOK, selfPace = e, true, p
+			self, selfOK, selfPace = e, true, health.Pace(e.s, h.targetPct, now)
 		}
-		reason := ""
-		switch {
-		case e.draining:
-			reason = "draining"
-		case e.s.Stale || e.stale:
-			reason = "stale"
-			sawStale = true
-		case e.s.EgressFailed || e.egressFailed:
-			reason = "egress failed"
-			sawEgress = true
-		case !usable:
-			reason = "unusable"
-		}
-		summaryCands = append(summaryCands, placementNodeMetrics(name, e, p, reason))
-		log.Printf("hub: place candidate %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f usable=%t %s%s",
-			name, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), p, e.s.Headroom, usable, fields, logReason(reason))
-		if reason != "" {
+		accts := h.accountsForEntry(id, e, now, odAnyBlocked)
+		if len(accts) == 0 {
+			summaryCands = append(summaryCands, placementNode{ID: name, Reason: "status unavailable"})
+			log.Printf("hub: place candidate %s %s reason=status unavailable", name, fields)
 			continue
 		}
-		cands = append(cands, placementCandidate{ID: id, Status: e.s, Known: true})
-		entries[id] = e
+		for _, acct := range accts {
+			if accountExcluded(exclude, acct, id) {
+				sawEgress = true
+				summaryCands = append(summaryCands, placementNode{ID: acct.AccountID, Reason: "egress failed; not drawn again"})
+				log.Printf("hub: place candidate %s %s reason=egress failed; not drawn again", acct.AccountID, fields)
+				continue
+			}
+			pace := health.Pace(acct.Status, h.targetPct, now)
+			sn := placementNodeForAccount(acct, pace, acct.Reason)
+			summaryCands = append(summaryCands, sn)
+			extra := ""
+			if acct.provider {
+				extra = " provider=" + acct.Provider
+			}
+			usableLog := health.Usable(acct.Entry.s, 0.02)
+			if acct.provider {
+				usableLog = acct.Usable
+			}
+			logCandidate("hub: place candidate", acct.AccountID, acct.Entry, pace, fields, extra, usableLog, acct.Reason)
+			if acct.Reason != "" {
+				if acct.Reason == "stale" {
+					sawStale = true
+				}
+				if acct.Reason == "egress failed" {
+					sawEgress = true
+				}
+				continue
+			}
+			entries[acct.AccountID] = acct
+			usable = append(usable, acct)
+		}
 	}
-	if len(cands) == 0 {
+	if len(usable) == 0 {
 		return placement{Skip: skip, Candidates: summaryCands, Self: self, SelfOK: selfOK, SelfPace: selfPace, SawStale: sawStale, SawEgress: sawEgress}, false
 	}
 	if ctx.Err() != nil {
@@ -515,41 +619,134 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		return placement{Skip: skip, Candidates: summaryCands, Self: self, SelfOK: selfOK, SelfPace: selfPace, SawStale: sawStale, SawEgress: sawEgress}, false
 	}
 
-	assignPlacementWeights(cands, h.targetPct, now)
-	c := cands[pickPlacement(cands, h.rnd())]
-	total := 0.0
-	for _, x := range cands {
-		total += x.Weight
+	var odList, nonOD []hubAccount
+	for _, a := range usable {
+		if a.IsOpenDesign {
+			odList = append(odList, a)
+		} else {
+			nonOD = append(nonOD, a)
+		}
 	}
-	share := 0.0
-	if total > 0 {
-		share = c.Weight / total
+	var chosen hubAccount
+	var chosenWeight, chosenShare float64
+	rule := placementRuleOriginal
+	branch := placementBranchNonOpenDesign
+	reason := ""
+	if len(odList) > 0 {
+		// Explicit 90/10 branch: the explicit share wins over any separate
+		// numeric 10x weight. OpenDesign ignores pace, headroom, target and
+		// weekly-full usage; its sole goal is exhausting weekly quota.
+		rule = placementRuleOpenDesign
+		roll := h.rnd()
+		if roll < openDesignNewSessionShare {
+			branch = placementBranchOpenDesign
+			chosen = odList[0]
+			if len(odList) > 1 {
+				idx := int(h.rnd() * float64(len(odList)))
+				if idx >= len(odList) {
+					idx = len(odList) - 1
+				}
+				chosen = odList[idx]
+			}
+			chosenWeight = 1
+			chosenShare = 1
+			reason = placementReasonOpenDesignRule
+		} else {
+			branch = placementBranchNonOpenDesign
+			cands := placementCandidatesFor(nonOD)
+			assignPlacementWeights(cands, h.targetPct, now)
+			idx := pickPlacement(cands, h.rnd())
+			chosen = entries[cands[idx].ID]
+			chosenWeight = cands[idx].Weight
+			total := 0.0
+			for _, x := range cands {
+				total += x.Weight
+			}
+			if total > 0 {
+				chosenShare = chosenWeight / total
+			}
+			reason = fmt.Sprintf("weighted pace %.4f weight=%.4f share=%.0f%%; rule=90/10 branch=non-open-design",
+				health.Pace(chosen.Status, h.targetPct, now), chosenWeight, chosenShare*100)
+		}
+	} else {
+		cands := placementCandidatesFor(nonOD)
+		assignPlacementWeights(cands, h.targetPct, now)
+		idx := pickPlacement(cands, h.rnd())
+		chosen = entries[cands[idx].ID]
+		chosenWeight = cands[idx].Weight
+		total := 0.0
+		for _, x := range cands {
+			total += x.Weight
+		}
+		if total > 0 {
+			chosenShare = chosenWeight / total
+		}
+		reason = fmt.Sprintf("weighted pace %.4f weight=%.4f share=%.0f%%",
+			health.Pace(chosen.Status, h.targetPct, now), chosenWeight, chosenShare*100)
 	}
 	best = placement{
-		Node:       c.ID,
-		Entry:      entries[c.ID],
-		Pace:       health.Pace(c.Status, h.targetPct, now),
-		Weight:     c.Weight,
-		Share:      share,
+		Node:       chosen.Node,
+		Provider:   chosen.Provider,
+		Account:    chosen.AccountID,
+		Rule:       rule,
+		Branch:     branch,
+		Entry:      chosen.Entry,
+		Pace:       health.Pace(chosen.Status, h.targetPct, now),
+		Weight:     chosenWeight,
+		Share:      chosenShare,
 		Skip:       skip,
 		Candidates: summaryCands,
 		SawStale:   sawStale,
 		SawEgress:  sawEgress,
 	}
 	best.Self, best.SelfOK, best.SelfPace = self, selfOK, selfPace
-	bestName := best.Node
-	if bestName == "" {
-		bestName = h.SelfID()
-	}
-	reason := fmt.Sprintf("weighted pace %.4f weight=%.4f share=%.0f%%", best.Pace, best.Weight, best.Share*100)
+	bestName := chosen.AccountID
 	if skip != "" {
 		reason += fmt.Sprintf("; skipped source %s", skip)
 	}
 	best.Reason = reason
-	log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=%s",
+	extra := ""
+	if chosen.provider || rule == placementRuleOpenDesign {
+		if chosen.Provider != "" {
+			extra = fmt.Sprintf(" provider=%s", chosen.Provider)
+		}
+		extra += fmt.Sprintf(" rule=%s branch=%s", rule, branch)
+		if chosen.Provider != "" {
+			extra += fmt.Sprintf(" hint=%s account=%s", chosen.Provider, chosen.AccountID)
+		}
+	}
+	log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f%s %s reason=%s",
 		bestName, best.Entry.s.MonthlyPct*100, best.Entry.s.ResetAt.Format("2006-01-02"),
-		best.Pace, best.Entry.s.Headroom, fields, reason)
+		best.Pace, best.Entry.s.Headroom, extra, fields, reason)
+	if rule == placementRuleOpenDesign {
+		log.Printf("hub: place rule=90/10 branch=%s account=%s provider=%s hint=%s explicit open-design share=90%% non-open-design pool=10%% %s",
+			branch, chosen.AccountID, chosen.Provider, chosen.Provider, fields)
+	}
+	h.recordPlacementStatus(rule, branch, chosen.AccountID, chosen.AccountID, chosen.Provider, reason)
 	return best, true
+}
+
+func placementCandidatesFor(accounts []hubAccount) []placementCandidate {
+	out := make([]placementCandidate, 0, len(accounts))
+	for _, a := range accounts {
+		out = append(out, placementCandidate{ID: a.AccountID, Status: a.Status, Known: true})
+	}
+	return out
+}
+
+func accountExcluded(exclude []string, acct hubAccount, rawID string) bool {
+	for _, ex := range exclude {
+		if ex == "" {
+			continue
+		}
+		if ex == acct.AccountID {
+			return true
+		}
+		if acct.provider && rawID != "" && ex == rawID {
+			return true
+		}
+	}
+	return false
 }
 
 // excludedID reports whether id is one of the accounts a placement must not
@@ -608,7 +805,30 @@ func (h *Hub) cachedPace(id string) float64 {
 	if !ok {
 		return -1
 	}
-	return health.Pace(e.s, h.targetPct, time.Now())
+	return health.Pace(e.s, h.targetPct, h.now())
+}
+
+// cachedAccountPace resolves a provider account's pace from the node's cached
+// status without fetching it.
+func (h *Hub) cachedAccountPace(account string) float64 {
+	raw, _, prov, _ := h.parseAccountID(account)
+	if raw == "" && prov == "" {
+		return -1
+	}
+	e, ok := h.cachedEntry(raw)
+	if !ok {
+		return -1
+	}
+	if prov == "" {
+		return health.Pace(e.s, h.targetPct, h.now())
+	}
+	odAnyBlocked, _ := h.openDesignBlockState()
+	for _, acct := range h.accountsForEntry(raw, e, h.now(), odAnyBlocked) {
+		if acct.Provider == prov {
+			return health.Pace(acct.Status, h.targetPct, h.now())
+		}
+	}
+	return -1
 }
 
 func logReason(reason string) string {
@@ -638,11 +858,14 @@ func (h *Hub) placementSummaryFor(kind string, p placement, reason string) *plac
 	if reason != "" {
 		s.Reason = reason
 	}
-	name := p.Node
-	if name == "" {
-		name = h.SelfID()
-	}
+	name := p.accountDisplay(h.SelfID())
 	s.Selected = placementNodeMetrics(name, p.Entry, p.Pace, "")
+	if p.Provider != "" {
+		s.Selected.Provider = p.Provider
+		s.Selected.Hint = p.Provider
+		u := true
+		s.Selected.Usable = &u
+	}
 	return s
 }
 
@@ -681,7 +904,7 @@ func (h *Hub) fallbackSummaryFor(target string, oldPace float64, candidates []pl
 		s.OldPace = &oldPace
 	}
 	if selfOK {
-		pace := health.Pace(self.s, h.targetPct, time.Now())
+		pace := health.Pace(self.s, h.targetPct, h.now())
 		s.Selected = placementNodeMetrics(h.SelfID(), self, pace, "")
 		s.NewPace = &pace
 	} else {
@@ -725,18 +948,21 @@ func attachPlacement(w http.ResponseWriter, r *http.Request, s *placementSummary
 // is never named as this hub.
 func (h *Hub) oldSide(old string, oldKnown bool, oldPace float64, p placement) (string, float64) {
 	oldName := old
+	raw, _, prov, canonical := h.parseAccountID(old)
 	if !oldKnown {
 		oldName = "unknown"
 	} else if oldName == "" {
 		oldName = h.SelfID()
+	} else {
+		oldName = canonical
 	}
 	if oldPace < 0 && oldKnown {
-		if old == "" || old == h.SelfID() {
+		if raw == "" && prov == "" {
 			if p.SelfOK {
 				oldPace = p.SelfPace
 			}
 		} else {
-			oldPace = h.cachedPace(old)
+			oldPace = h.cachedAccountPace(oldName)
 		}
 	}
 	return oldName, oldPace
@@ -747,10 +973,7 @@ func (h *Hub) oldSide(old string, oldKnown bool, oldPace float64, p placement) (
 // summary the entry node prints.
 func (h *Hub) logNodeMove(session, conversation, old string, oldKnown bool, oldPace float64, p placement, reason string) (string, float64, *placementSummary) {
 	oldName, oldPace := h.oldSide(old, oldKnown, oldPace, p)
-	newName := p.Node
-	if newName == "" {
-		newName = h.SelfID()
-	}
+	newName := p.accountDisplay(h.SelfID())
 	if oldPace < 0 {
 		reason += "; old status unavailable"
 	}
@@ -785,30 +1008,53 @@ func (h *Hub) targetPlacementFor(ctx context.Context, affinityKey, session, conv
 	h.mu.Lock()
 	cur, known := h.affinity[affinityKey]
 	h.mu.Unlock()
-	if known && (skip == "" || cur != skip) {
+	curRaw, curDisplay, curProv, _ := h.parseAccountID(cur)
+	if known && (skip == "" || curRaw != skip) {
 		// Drain only steers new sessions; an existing session stays put. A
 		// node that is also the request source cannot be kept: route drops a
 		// target equal to the source, so skip the kept log and let the single
 		// selectNode pass below exclude the source itself.
-		if e, ok := h.entryOf(ctx, cur); ok && health.Usable(e.s, 0.02) {
-			p := health.Pace(e.s, h.targetPct, time.Now())
-			if ctx.Err() == nil {
-				// A canceled caller gets no keep outcome line for a request
-				// that will not be served; the placement itself is unchanged,
-				// matching selectNode's guard on its selected line.
-				curName := cur
-				if curName == "" {
-					curName = h.SelfID()
+		if e, ok := h.entryOf(ctx, curRaw); ok {
+			odAnyBlocked, _ := h.openDesignBlockState()
+			accts := h.accountsForEntry(curRaw, e, h.now(), odAnyBlocked)
+			for i := range accts {
+				acct := accts[i]
+				if acct.Provider != curProv {
+					continue
 				}
-				log.Printf("hub: place kept %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=current node usable",
-					curName, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), p, e.s.Headroom,
-					sessionFields(session, conversation))
+				usable := health.Usable(e.s, 0.02)
+				if acct.provider {
+					usable = acct.Usable
+				}
+				if !usable {
+					break
+				}
+				p := health.Pace(acct.Status, h.targetPct, h.now())
+				if ctx.Err() == nil {
+					// A canceled caller gets no keep outcome line for a request
+					// that will not be served; the placement itself is unchanged,
+					// matching selectNode's guard on its selected line.
+					name := acct.AccountID
+					if !acct.provider && name == "" {
+						name = curDisplay
+					}
+					extra := ""
+					if acct.provider {
+						extra = fmt.Sprintf(" provider=%s hint=%s", acct.Provider, acct.Provider)
+					}
+					log.Printf("hub: place kept %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f%s %s reason=current node usable",
+						name, acct.Entry.s.MonthlyPct*100, acct.Entry.s.ResetAt.Format("2006-01-02"), p, acct.Entry.s.Headroom,
+						extra, sessionFields(session, conversation))
+				}
+				kept := placement{
+					Node: acct.Node, Provider: acct.Provider, Account: acct.AccountID,
+					Entry: acct.Entry, Pace: p, Skip: skip, Kept: true, Reason: "current node usable",
+				}
+				if acct.Node == "" && acct.Provider == "" {
+					kept.Self, kept.SelfOK, kept.SelfPace = e, true, p
+				}
+				return kept, true
 			}
-			kept := placement{Node: cur, Entry: e, Pace: p, Skip: skip, Kept: true, Reason: "current node usable"}
-			if cur == "" {
-				kept.Self, kept.SelfOK, kept.SelfPace = e, true, p
-			}
-			return kept, true
 		}
 	}
 
@@ -1043,6 +1289,23 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 	switch r.URL.Path {
 	case "/status":
+		kind := h.kindOf(sess)
+		if r.URL.Query().Get("provider_state") == "1" {
+			if kind != config.KindHub {
+				http.Error(w, "provider state sync is hub-only", http.StatusForbidden)
+				return
+			}
+			h.handleProviderStateSync(w, r, source)
+			return
+		}
+		if r.URL.Query().Get("provider_event") == "1" {
+			if kind != config.KindNode {
+				http.Error(w, "provider event is node-only", http.StatusForbidden)
+				return
+			}
+			h.handleProviderEvent(w, r, source)
+			return
+		}
 		if h.Status == nil {
 			http.NotFound(w, r)
 			return
@@ -1177,6 +1440,13 @@ func (h *Hub) hello(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		reply.AccountFP = h.edge.AccountFingerprint()
 	}
 	_ = json.NewEncoder(w).Encode(reply)
+	if kind == config.KindHub {
+		peerID := msg.ID
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			h.syncProviderStateWith(peerID)
+		}()
+	}
 }
 
 // poolFull marks the hub's own out-of-headroom 429 so a node passes it through
@@ -1217,6 +1487,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	body = edge.DecodeRequestBody(r.Header, body)
 	r.Header.Del("Authorization")
 	r.Header.Del(legacyRelay)
+	// A node cannot ask for a provider hint directly; only this hub sets it
+	// when dispatching to a selected provider account.
+	r.Header.Del(edge.HeaderProviderHint)
 	conversation := edge.Conversation(r.Header, h.edge.SessionHeader())
 	subagent := edge.Subagent(r.Header)
 
@@ -1284,9 +1557,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		h.mu.Unlock()
 		entry, found := j.lookup(movedKey(session, conversation))
 		if found {
-			account, same := h.restoredAccount(entry)
+			account, same := h.restoredPlacementAccount(r.Context(), entry)
+			_, _, _, hintCanon := h.parseAccountID(hint)
 			switch {
-			case same && (hint == "" || hint == account) && (home == "" || home == h.SelfID()):
+			case same && (hint == "" || hintCanon == account) && (home == "" || home == h.SelfID()):
 				hint = account
 			case entry.account == "" && hint != "":
 				// A row from before account fingerprints were announced: it
@@ -1341,37 +1615,64 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	if hint != "" {
 		oldPace := -1.0
 		excludedHint := ""
-		if h.PlacementJournal != nil && hint == source && !moved && (maybe == "" || maybe == source) {
-			if e, ok := h.entryOf(r.Context(), source); ok && e.serveLocal && hintUnusableReason(e) == "" {
-				p := placement{Node: source, Entry: e, Pace: health.Pace(e.s, h.targetPct, time.Now())}
-				h.grantPlacementLocal(w, r, session, conversation, affinityKey, sourceAccount, p)
-				return
+		hintRaw, hintDisplay, hintProv, hintCanon := h.parseAccountID(hint)
+		// Serve-local grant when the hint names an account on the request
+		// source. The grant carries the provider hint so the source node serves
+		// with exactly that provider.
+		if h.PlacementJournal != nil && source != "" && hintRaw == source && !moved &&
+			(maybe == "" || h.sameAccount(maybe, hintCanon)) {
+			if acct, _, ok := h.lookupAccount(r.Context(), source, hintProv); ok {
+				usable := health.Usable(acct.Entry.s, 0.02)
+				reason := hintUnusableReason(acct.Entry)
+				if acct.provider {
+					usable = acct.Usable
+					reason = acct.Reason
+				}
+				if acct.Entry.serveLocal && usable {
+					p := placement{
+						Node: acct.Node, Provider: acct.Provider, Account: acct.AccountID,
+						Entry: acct.Entry, Pace: health.Pace(acct.Status, h.targetPct, h.now()),
+					}
+					h.grantPlacementLocal(w, r, session, conversation, affinityKey, sourceAccount, p)
+					return
+				}
+				if reason != "" {
+					log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hintDisplay, reason)
+				}
 			}
 		}
-		if hint == h.SelfID() {
-			// A stale or egress-failed snapshot must not keep a session on
-			// this account: fall through to the re-placement below, which
-			// draws a fresh account (or refuses with the reason). A peer that
-			// may already have the prefix forces a summary for this account.
+		if hintRaw == "" {
+			// A stale, blocked or egress-failed snapshot must not keep a
+			// session on this account: fall through to the re-placement below,
+			// which draws a fresh account (or refuses with the reason). A peer
+			// that may already have the prefix forces a summary for this
+			// account.
 			selfMoved := moved || maybe != ""
-			if e, ok := h.entryOf(r.Context(), hint); ok {
-				if reason := hintUnusableReason(e); reason != "" {
-					log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), h.SelfID(), reason)
+			acct, _, known := h.lookupAccount(r.Context(), "", hintProv)
+			if known {
+				reason := hintUnusableReason(acct.Entry)
+				if acct.provider {
+					reason = acct.Reason
+				}
+				if reason != "" {
+					log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hintDisplay, reason)
 				} else {
-					served, why := h.serveHere(w, r, session, conversation, body, selfMoved, nil)
+					served, why := h.serveHere(w, r, session, conversation, body, selfMoved, nil, hintProv)
 					if served {
 						if selfMoved {
 							h.markMoved(session, conversation)
 						}
-						h.remember(affinityKey, "")
+						h.remember(affinityKey, storedAffinity(hintCanon, h.SelfID()))
 					} else {
-						log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), h.SelfID(), why)
+						log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), hintDisplay, why)
 					}
 					return
 				}
+			} else if hintProv != "" {
+				log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hintDisplay, "provider unavailable")
 			} else {
-				// An unknown status is not proof of a bad account; keep the
-				// old hint behavior.
+				// An unknown legacy status is not proof of a bad account; keep
+				// the old hint behavior.
 				served, why := h.serveHere(w, r, session, conversation, body, selfMoved, nil)
 				if served {
 					if selfMoved {
@@ -1379,51 +1680,57 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 					}
 					h.remember(affinityKey, "")
 				} else {
-					log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), h.SelfID(), why)
+					log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), hintDisplay, why)
 				}
 				return
 			}
-		} else if e, ok := h.entryOf(r.Context(), hint); ok && hint != source {
-			if reason := hintUnusableReason(e); reason != "" {
-				// Keep the cached entry so the re-placement skips it with the
-				// same reason instead of serving a session on an account
-				// nothing knows enough about.
-				log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hint, reason)
-			} else {
-				hintMoved := moved || (maybe != "" && maybe != hint)
-				handled, sent, why := h.servePeer(w, r, session, conversation, body, hint, hintMoved, e.role == config.KindHub, nil)
-				if handled {
-					if sent {
-						if hintMoved {
-							h.markMoved(session, conversation)
+		} else if hintRaw != source {
+			if acct, e, ok := h.lookupAccount(r.Context(), hintRaw, hintProv); ok {
+				reason := hintUnusableReason(e)
+				if acct.provider {
+					reason = acct.Reason
+				}
+				if reason != "" {
+					// Keep the cached entry so the re-placement skips it with
+					// the same reason instead of serving a session on an
+					// account nothing knows enough about.
+					log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hintDisplay, reason)
+				} else {
+					hintMoved := moved || (maybe != "" && !h.sameAccount(maybe, hintCanon))
+					handled, sent, why := h.servePeer(w, r, session, conversation, body, hintRaw, hintMoved, e.role == config.KindHub, nil, hintProv)
+					if handled {
+						if sent {
+							if hintMoved {
+								h.markMoved(session, conversation)
+							}
+							h.remember(affinityKey, storedAffinity(hintCanon, h.SelfID()))
+						} else {
+							// prepare refused: nothing was sent and no account
+							// saw the body. The conversation is still on its old
+							// account, so neither remember a new one nor mark it
+							// moved here.
+							log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), hintDisplay, why)
 						}
-						h.remember(affinityKey, hint)
-					} else {
-						// prepare refused: nothing was sent and no account saw
-						// the body. The conversation is still on its old
-						// account, so neither remember a new one nor mark it
-						// moved here.
-						log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), hint, why)
+						return
 					}
-					return
+					// The hinted account did not serve. It may still have
+					// received the request; a later turn must summarize only if
+					// the re-placement actually serves another account, so the
+					// move is marked by the serve below and not here. A refused
+					// re-placement leaves the conversation on the old account,
+					// which is exactly where it can recover raw. Remember which
+					// account may have it, so another conversation of the same
+					// session cannot later make it look safe elsewhere.
+					if sent {
+						h.recordMaybeServed(session, conversation, hintCanon)
+					}
+					oldPace = h.cachedAccountPace(hintCanon)
+					h.mu.Lock()
+					delete(h.cached, hintRaw)
+					h.mu.Unlock()
+					excludedHint = hintCanon
+					log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), hintDisplay, why)
 				}
-				// The hinted account did not serve. It may still have received
-				// the request; a later turn must summarize only if the
-				// re-placement actually serves another account, so the move is
-				// marked by the serve below and not here. A refused
-				// re-placement leaves the conversation on the old account,
-				// which is exactly where it can recover raw. Remember which
-				// account may have it, so another conversation of the same
-				// session cannot later make it look safe elsewhere.
-				if sent {
-					h.recordMaybeServed(session, conversation, hint)
-				}
-				oldPace = h.cachedPace(hint)
-				h.mu.Lock()
-				delete(h.cached, hint)
-				h.mu.Unlock()
-				excludedHint = hint
-				log.Printf("hub: place %s not served %s reason=%s", sessionFields(session, conversation), hint, why)
 			}
 		}
 		// The serving account is gone or unusable: summarize before another
@@ -1445,7 +1752,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		if excludedHint != "" {
 			exclude = append(exclude, excludedHint)
 		}
-		h.placeMoved(w, r, session, conversation, body, source, hint, true, oldPace, exclude...)
+		h.placeMoved(w, r, session, conversation, body, source, hintCanon, true, oldPace, exclude...)
 		return
 	}
 
@@ -1504,7 +1811,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// A new conversation under a known affinity is still a first placement:
 		// only the session-level target change is not enough to call it moved.
 		fromName, fromPace := h.oldSide(prev, true, -1, p)
-		targetMoved := moved || (p.Node != prev && !newConversation) || (maybe != "" && p.Node != maybe)
+		targetMoved := moved || (!h.sameAccount(prev, p.Account) && !newConversation) || (maybe != "" && !h.sameAccount(maybe, p.Account))
 		var summary *placementSummary
 		if !p.Kept {
 			kind := placementKindFirst
@@ -1518,7 +1825,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				summary = h.moveSummaryFor(kind, p, fromName, fromPace, summary.Selected.ID, p.Pace, moveReason)
 			}
 		}
-		h.serveTarget(w, r, session, conversation, body, p.Node, targetMoved, newConversation && !moved, p.Self, p.SelfOK, fromName, fromPace, summary)
+		h.serveTarget(w, r, session, conversation, body, p.Node, targetMoved, newConversation && !moved, p.Self, p.SelfOK, fromName, fromPace, summary, p.Provider)
 		return
 	}
 
@@ -1536,7 +1843,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// may already have it. When the source is some other account, do not
 		// ask it to serve locally: redraw without it (the recorded account may
 		// still be selected) or refuse below.
-		if p.Entry.serveLocal && !(maybe != "" && source != maybe) {
+		if p.Entry.serveLocal && !(maybe != "" && !h.sameAccount(maybe, p.Account)) {
 			h.grantPlacementLocal(w, r, session, conversation, affinityKey, sourceAccount, p)
 			return
 		}
@@ -1550,7 +1857,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			// other account can serve it. A headroom 429 would be false here
 			// (the source has headroom) and the entry passes a Pool-Full 429
 			// through instead of retrying another hub, so refuse as not-served.
-			if maybe != "" && source != maybe {
+			if maybe != "" && !h.sameAccount(maybe, source) {
 				w.Header().Set(edge.HeaderNotServed, "1")
 				http.Error(w, "the conversation may be served by another account", http.StatusServiceUnavailable)
 				return
@@ -1560,20 +1867,37 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		}
 	}
 	fromName, fromPace := h.oldSide("", false, -1, p)
-	firstMoved := moved || (maybe != "" && p.Node != maybe)
-	h.serveTarget(w, r, session, conversation, body, p.Node, firstMoved, true, p.Self, p.SelfOK, fromName, fromPace, h.placementSummaryFor(placementKindFirst, p, ""))
+	firstMoved := moved || (maybe != "" && !h.sameAccount(maybe, p.Account))
+	h.serveTarget(w, r, session, conversation, body, p.Node, firstMoved, true, p.Self, p.SelfOK, fromName, fromPace, h.placementSummaryFor(placementKindFirst, p, ""), p.Provider)
 }
 
 func (h *Hub) grantPlacementLocal(w http.ResponseWriter, r *http.Request, session, conversation, placementKey, fingerprint string, p placement) {
-	if _, ok := h.reservePlacement(w, r.Context(), session, conversation, p.Node, fingerprint, false); !ok {
+	if _, ok := h.reservePlacement(w, r.Context(), session, conversation, p.Node, p.Provider, fingerprint, false); !ok {
 		return
 	}
-	h.remember(placementKey, p.Node)
-	log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f %s reason=source node; serving locally",
-		p.Node, p.Entry.s.MonthlyPct*100, p.Entry.s.ResetAt.Format("2006-01-02"), p.Pace, p.Entry.s.Headroom,
-		sessionFields(session, conversation))
+	h.remember(placementKey, storedAffinity(p.Account, h.SelfID()))
+	name := p.accountDisplay(h.SelfID())
+	reason := "source node; serving locally"
+	extra := ""
+	if p.Provider != "" || p.Rule == placementRuleOpenDesign {
+		reason += fmt.Sprintf("; rule=%s branch=%s provider=%s hint=%s", p.Rule, p.Branch, p.Provider, p.Provider)
+		if p.Provider != "" {
+			extra = fmt.Sprintf(" provider=%s hint=%s", p.Provider, p.Provider)
+		}
+		if p.Rule != "" {
+			extra += fmt.Sprintf(" rule=%s branch=%s", p.Rule, p.Branch)
+		}
+	}
+	log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f%s %s reason=%s",
+		name, p.Entry.s.MonthlyPct*100, p.Entry.s.ResetAt.Format("2006-01-02"), p.Pace, p.Entry.s.Headroom,
+		extra, sessionFields(session, conversation), reason)
 	w.Header().Set(edge.HeaderServeLocal, "1")
-	attachPlacement(w, r, h.placementSummaryFor(placementKindLocal, p, "source node; serving locally"))
+	if p.Provider != "" {
+		w.Header().Set(edge.HeaderProviderHint, p.Provider)
+	} else {
+		w.Header().Del(edge.HeaderProviderHint)
+	}
+	attachPlacement(w, r, h.placementSummaryFor(placementKindLocal, p, reason))
 	w.WriteHeader(http.StatusConflict)
 }
 
@@ -1597,7 +1921,7 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 		return
 	}
 	oldName, oldPace, summary := h.logNodeMove(session, conversation, old, oldKnown, oldPace, p, "serving account moved")
-	h.serveTarget(w, r, session, conversation, body, p.Node, true, false, p.Self, p.SelfOK, oldName, oldPace, summary)
+	h.serveTarget(w, r, session, conversation, body, p.Node, true, false, p.Self, p.SelfOK, oldName, oldPace, summary, p.Provider)
 }
 
 // serveTarget sends to the chosen account. If that peer fails, an existing
@@ -1606,21 +1930,33 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 // a different account. self is this hub's status already read for the
 // placement, when the caller has it; from and fromPace are the old account of
 // the move this placement replaces, for the refusal outcome line.
-func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool, self statusEntry, selfOK bool, from string, fromPace float64, summary *placementSummary) {
+func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool, self statusEntry, selfOK bool, from string, fromPace float64, summary *placementSummary, provider ...string) {
 	if r.Context().Err() != nil {
 		// The caller is gone; a placement now would only record a move.
 		return
 	}
+	targetProvider := ""
+	if len(provider) > 0 {
+		targetProvider = provider[0]
+	}
 	placement := placementKey(session, conversation, edge.Subagent(r.Header))
+	accountStored := target
+	if targetProvider != "" {
+		node := target
+		if node == "" {
+			node = h.SelfID()
+		}
+		accountStored = node + "/" + targetProvider
+	}
 	if target == "" {
-		served, why := h.serveHere(w, r, session, conversation, body, moved, summary)
+		served, why := h.serveHere(w, r, session, conversation, body, moved, summary, targetProvider)
 		if served {
 			// Mark only once this account has actually served the request. A
 			// refused placement leaves the old affinity intact.
 			if moved && from != h.SelfID() {
 				h.markMoved(session, conversation)
 			}
-			h.remember(placement, "")
+			h.remember(placement, accountStored)
 			return
 		}
 		// Nothing was served: do not record the failed account as the
@@ -1640,7 +1976,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	l := h.links[target]
 	h.mu.Unlock()
 	hubPeer := l != nil && l.kind == config.KindHub
-	handled, sent, reason := h.servePeer(w, r, session, conversation, body, target, moved, hubPeer, summary)
+	handled, sent, reason := h.servePeer(w, r, session, conversation, body, target, moved, hubPeer, summary, targetProvider)
 	if handled {
 		if sent {
 			// The peer wrote a response, so it is the account that served.
@@ -1649,7 +1985,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 			if moved {
 				h.markMoved(session, conversation)
 			}
-			h.remember(placement, target)
+			h.remember(placement, accountStored)
 		} else {
 			// prepare refused (503); nothing was sent and no account saw the
 			// body. Do not record the peer as the serving account. target_pace
@@ -1716,7 +2052,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	if selfOK {
 		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=%s month=%.0f%% reset=%s headroom=%.2f reason=%s",
 			sessionFields(session, conversation), target, h.SelfID(), paceValue(discardedPace),
-			paceValue(health.Pace(self.s, h.targetPct, time.Now())), self.s.MonthlyPct*100,
+			paceValue(health.Pace(self.s, h.targetPct, h.now())), self.s.MonthlyPct*100,
 			self.s.ResetAt.Format("2006-01-02"), self.s.Headroom, reason)
 	} else {
 		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=unknown reason=%s",
@@ -1776,12 +2112,16 @@ func (w *serveWriter) Flush() {
 // can log the real cause. The placement header is set by the writer wrapper
 // after the edge strips the internal headers from the response it writes, and
 // is withheld when the edge reports a local egress failure.
-func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool, summary *placementSummary) (served bool, reason string) {
+func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool, summary *placementSummary, provider ...string) (served bool, reason string) {
+	prov := ""
+	if len(provider) > 0 {
+		prov = provider[0]
+	}
 	next, ok := h.prepare(w, r, session, conversation, body, moved)
 	if !ok {
 		return false, "prepare refused"
 	}
-	undo, allowed := h.reservePlacement(w, r.Context(), session, conversation, h.SelfID(), h.edge.AccountFingerprint(), moved)
+	undo, allowed := h.reservePlacement(w, r.Context(), session, conversation, h.SelfID(), prov, h.edge.AccountFingerprint(), moved)
 	if !allowed {
 		return false, "placement state refused"
 	}
@@ -1790,6 +2130,11 @@ func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, convers
 	clone.Header = r.Header.Clone()
 	clone.Header.Del(edge.HeaderMoved)
 	clone.Header.Del(edge.LegacyHeaderMoved)
+	if prov != "" {
+		clone.Header.Set(edge.HeaderProviderHint, prov)
+	} else {
+		clone.Header.Del(edge.HeaderProviderHint)
+	}
 	placement := ""
 	if summary != nil && placementRequested(r) {
 		placement = summary.encode()
@@ -1836,7 +2181,7 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 		// The sending hub owns the placement decision. The terminal envelope
 		// cannot prove that a later raw request is safe on this account.
 		var ok bool
-		undo, ok = h.reservePlacement(w, r.Context(), session, conversation, "", "", true)
+		undo, ok = h.reservePlacement(w, r.Context(), session, conversation, "", "", "", true)
 		if !ok {
 			return
 		}
@@ -1861,7 +2206,11 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 // is not. handled reports that a response was written; sent reports that the
 // request may have reached the peer (so its account may have seen the prefix).
 // reason says why the peer did not serve, for a caller's fallback line.
-func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool, summary *placementSummary) (handled, sent bool, reason string) {
+func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool, summary *placementSummary, provider ...string) (handled, sent bool, reason string) {
+	prov := ""
+	if len(provider) > 0 {
+		prov = provider[0]
+	}
 	if r.Context().Err() != nil {
 		// The caller is gone before this peer was tried. Keep the account the
 		// session already had instead of recording a failure it did not see.
@@ -1886,6 +2235,11 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 	copyHeader(req.Header, r.Header)
 	req.Header.Del(edge.HeaderMoved)
 	req.Header.Del(edge.LegacyHeaderMoved)
+	if prov != "" {
+		req.Header.Set(edge.HeaderProviderHint, prov)
+	} else {
+		req.Header.Del(edge.HeaderProviderHint)
+	}
 	if hubPeer {
 		// A hub peer is terminal: it serves with its own key and never routes.
 		req.Header.Set(edge.HeaderHop, "1")
@@ -1897,7 +2251,7 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 	}
 	edge.StripHopByHop(req.Header)
 
-	undo, ok := h.reservePlacement(w, r.Context(), session, conversation, id, l.accountFP, moved)
+	undo, ok := h.reservePlacement(w, r.Context(), session, conversation, id, prov, l.accountFP, moved)
 	if !ok {
 		return true, false, "placement state refused"
 	}
