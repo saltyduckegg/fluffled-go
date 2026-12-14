@@ -1352,25 +1352,20 @@ func TestSlow429FallsBackPromptly(t *testing.T) {
 	}
 }
 
-// patternWriter discards a streamed response while verifying every byte at
-// its offset and signalling once a threshold has been written.
+// patternWriter discards a passed-through response while verifying every byte
+// at its offset.
 type patternWriter struct {
-	header     http.Header
-	status     int
-	total      int64
-	mismatch   bool
-	aLen       int64
-	threshold  int64
-	signal     chan struct{}
-	signalOnce sync.Once
+	header   http.Header
+	status   int
+	total    int64
+	mismatch bool
+	aLen     int64
 }
 
-func newPatternWriter(aLen, threshold int64) *patternWriter {
+func newPatternWriter(aLen int64) *patternWriter {
 	return &patternWriter{
-		header:    make(http.Header),
-		aLen:      aLen,
-		threshold: threshold,
-		signal:    make(chan struct{}),
+		header: make(http.Header),
+		aLen:   aLen,
 	}
 }
 
@@ -1390,20 +1385,16 @@ func (w *patternWriter) Write(p []byte) (int, error) {
 		}
 	}
 	w.total += int64(len(p))
-	if w.total >= w.threshold {
-		w.signalOnce.Do(func() { close(w.signal) })
-	}
 	return len(p), nil
 }
 
-// A last provider's very large 429 body streams through with intact headers
-// and content instead of being buffered whole, and a complete body above the
-// buffer cap still reaches a real HTTP client with its Content-Length intact.
+// A last provider's very large 429 body passes through intact with bounded
+// memory (spooled to a temporary file above the in-memory cap) and keeps its
+// headers and Content-Length, including to a real HTTP client.
 func TestLast429LargeBodyStreamsWithBoundedMemory(t *testing.T) {
 	const total = 4 << 20
 	aLen := int64(maxBuffered429Body + 64<<10)
-	probe := newPatternWriter(aLen, int64(maxBuffered429Body)+1)
-	var upstreamTimedOut atomic.Bool
+	probe := newPatternWriter(aLen)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
@@ -1411,28 +1402,17 @@ func TestLast429LargeBodyStreamsWithBoundedMemory(t *testing.T) {
 		w.Header().Set("X-Upstream-Marker", "huge-429")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write(bytes.Repeat([]byte("a"), int(aLen)))
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		select {
-		case <-probe.signal:
-		case <-time.After(2 * time.Second):
-			upstreamTimedOut.Store(true)
-		}
 		_, _ = w.Write(bytes.Repeat([]byte("b"), total-int(aLen)))
 	}))
 	t.Cleanup(up.Close)
 
 	e := newLegacyTestEdge(t, up.URL)
 	e.ServeHTTP(probe, chatRequest("sess-huge-429", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
-	if upstreamTimedOut.Load() {
-		t.Fatal("edge did not start writing the 429 body before the upstream finished sending it (body was buffered whole)")
-	}
 	if probe.status != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429", probe.status)
 	}
 	if probe.total != int64(total) || probe.mismatch {
-		t.Fatalf("streamed body total = %d mismatch = %v, want %d intact", probe.total, probe.mismatch, total)
+		t.Fatalf("passed-through body total = %d mismatch = %v, want %d intact", probe.total, probe.mismatch, total)
 	}
 	if got := probe.Header().Get("Content-Length"); got != strconv.Itoa(total) {
 		t.Fatalf("Content-Length = %q, want %d", got, total)
@@ -1440,6 +1420,35 @@ func TestLast429LargeBodyStreamsWithBoundedMemory(t *testing.T) {
 	if got := probe.Header().Get("X-Upstream-Marker"); got != "huge-429" {
 		t.Fatalf("upstream marker header = %q", got)
 	}
+
+	t.Run("bounded memory spool and cleanup", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("s"), 2<<20)
+		resp := &http.Response{
+			StatusCode:    http.StatusTooManyRequests,
+			Header:        http.Header{"Content-Type": {"application/json"}, "Content-Length": {strconv.Itoa(len(payload))}},
+			Body:          io.NopCloser(bytes.NewReader(payload)),
+			ContentLength: int64(len(payload)),
+		}
+		p := &providerRuntime{cfg: config.Provider{Name: "upstream"}}
+		fail := captureLast429(p, resp, func() {})
+		if len(fail.body) > maxBuffered429Body {
+			t.Fatalf("in-memory 429 prefix = %d bytes, want <= %d", len(fail.body), maxBuffered429Body)
+		}
+		if fail.spool == nil {
+			t.Fatal("large 429 body did not spill to a temporary file")
+		}
+		if fail.length != int64(len(payload)) || !fail.complete {
+			t.Fatalf("captured length/completeness = %d/%v, want %d/true", fail.length, fail.complete, len(payload))
+		}
+		spoolName := fail.spool.Name()
+		if _, err := os.Stat(spoolName); err != nil {
+			t.Fatalf("spool file missing before release: %v", err)
+		}
+		fail.release()
+		if _, err := os.Stat(spoolName); !os.IsNotExist(err) {
+			t.Fatalf("spool file still exists after release: %v", err)
+		}
+	})
 
 	t.Run("real http client above buffer cap", func(t *testing.T) {
 		big := `{"error":{"type":"rate_limit_error","message":"` + strings.Repeat("z", maxBuffered429Body+4096) + `"}}`
@@ -1550,6 +1559,172 @@ func TestTruncated429DropsContentLength(t *testing.T) {
 			t.Fatalf("client ContentLength = %d, want absent or %d", resp.ContentLength, len(partial))
 		}
 	})
+}
+
+// A >256 KiB 429 body whose upstream truncates mid-body must not pass the
+// advertised Content-Length through; the client reads the partial body without
+// an unexpected EOF.
+func TestTruncatedLarge429DropsContentLength(t *testing.T) {
+	const advertised = 1 << 20
+	partial := bytes.Repeat([]byte("p"), maxBuffered429Body+64<<10)
+	if len(partial) <= maxBuffered429Body || len(partial) >= advertised {
+		t.Fatalf("test partial len = %d, want between %d and %d", len(partial), maxBuffered429Body, advertised)
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer does not support hijacking")
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_, _ = rw.WriteString("HTTP/1.1 429 Too Many Requests\r\n" +
+			"Content-Type: application/json\r\n" +
+			"Content-Length: " + strconv.Itoa(advertised) + "\r\n" +
+			"X-Upstream-Marker: truncated-large\r\n" +
+			"Connection: close\r\n\r\n")
+		_, _ = rw.Write(partial)
+		_ = rw.Flush()
+		_ = conn.Close()
+	}))
+	t.Cleanup(up.Close)
+
+	check := func(t *testing.T, status int, header http.Header, body []byte) {
+		t.Helper()
+		if status != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429", status)
+		}
+		if !bytes.Equal(body, partial) {
+			t.Fatalf("body len = %d, want %d", len(body), len(partial))
+		}
+		if got := header.Get("Content-Length"); got != "" && got != strconv.Itoa(len(partial)) {
+			t.Fatalf("Content-Length = %q, want absent or %d", got, len(partial))
+		}
+		if got := header.Get("X-Upstream-Marker"); got != "truncated-large" {
+			t.Fatalf("upstream marker header = %q", got)
+		}
+	}
+
+	t.Run("recorder", func(t *testing.T) {
+		e := newLegacyTestEdge(t, up.URL)
+		rec := serveChat(e, chatRequest("sess-truncated-large-429", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		check(t, rec.Code, rec.Header(), rec.Body.Bytes())
+	})
+
+	t.Run("real http client", func(t *testing.T) {
+		e := newLegacyTestEdge(t, up.URL)
+		srv := httptest.NewServer(e)
+		t.Cleanup(srv.Close)
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Session-Id", "sess-truncated-large-429-http")
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("client request: %v", err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("reading partial 429 response: %v", readErr)
+		}
+		check(t, resp.StatusCode, resp.Header, body)
+		if resp.ContentLength != -1 && resp.ContentLength != int64(len(partial)) {
+			t.Fatalf("client ContentLength = %d, want absent or %d", resp.ContentLength, len(partial))
+		}
+	})
+}
+
+// A >256 KiB burst-limiter 429 must pass through even on a legacy edge with a
+// Forwarder; only a complete, in-memory spent-plan 429 triggers hub failover.
+func TestLargeBurst429PassesThroughWithoutFailover(t *testing.T) {
+	burst := `{"error":{"type":"rate_limit_error","message":"` + strings.Repeat("q", maxBuffered429Body+4096) + `"}}`
+	if len(burst) <= maxBuffered429Body {
+		t.Fatalf("test body len = %d, want > %d", len(burst), maxBuffered429Body)
+	}
+	t.Run("large burst limiter passes through", func(t *testing.T) {
+		up := large429Upstream(t, burst)
+		e := newLegacyTestEdge(t, up.URL)
+		fwd := &recordingFwd{moved: true, failoverTo: "hub"}
+		e.Fwd = fwd
+		req := chatRequest("sess-large-burst-429", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+		rec := serveChat(e, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429", rec.Code)
+		}
+		if rec.Body.String() != burst {
+			t.Fatalf("429 body len = %d, want %d", rec.Body.Len(), len(burst))
+		}
+		if fwd.failover || fwd.called {
+			t.Fatalf("large burst 429 triggered failover=%v forward=%v", fwd.failover, fwd.called)
+		}
+		if got := req.Header.Get(HeaderMoved); got != "" {
+			t.Fatalf("Moved header = %q, want empty", got)
+		}
+	})
+	t.Run("small spent plan still fails over", func(t *testing.T) {
+		up := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":{"type":"quota_exceeded","message":"spent"}}`)
+		e := newLegacyTestEdge(t, up.srv.URL)
+		fwd := &recordingFwd{moved: true, failoverTo: "hub"}
+		e.Fwd = fwd
+		req := chatRequest("sess-spent-plan-429", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+		rec := serveChat(e, req)
+		if rec.Code != http.StatusOK || !fwd.called || !fwd.failover || fwd.header != "1" {
+			t.Fatalf("spent plan failover = status %d called %v failover %v header %q", rec.Code, fwd.called, fwd.failover, fwd.header)
+		}
+	})
+}
+
+// When a provider answers 429 and a later fallback fails before connecting,
+// the earlier 429 is passed through instead of an egress-failure 503, both
+// locally and for relayed requests.
+func TestFallbackEgressFailurePassesThroughPrevious429(t *testing.T) {
+	const p1Body = `{"error":{"type":"quota_exceeded","message":"spent"}}`
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, relayed := range []bool{false, true} {
+		name := "local"
+		if relayed {
+			name = "relayed"
+		}
+		t.Run(name, func(t *testing.T) {
+			p1 := newFakeUpstream(t, http.StatusTooManyRequests, p1Body)
+			e := newMultiProviderEdge(t, p1.srv.URL, "http://"+closedAddr, multiEdgeOptions{})
+			e.retryWindow = 40 * time.Millisecond
+			e.retryBackoff = 5 * time.Millisecond
+			req := chatRequest("sess-429-then-egress", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+			if relayed {
+				req = req.WithContext(tunnel.WithRelayed(req.Context()))
+			}
+			rec := serveChat(e, req)
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("status = %d, want 429 (body %q)", rec.Code, rec.Body.String())
+			}
+			if rec.Body.String() != p1Body {
+				t.Fatalf("body = %q, want %q", rec.Body.String(), p1Body)
+			}
+			for _, h := range []string{HeaderNotServed, HeaderEgressFailed} {
+				if got := rec.Header().Get(h); got != "" {
+					t.Fatalf("429 pass-through carried egress marker %s=%q", h, got)
+				}
+			}
+			if p1.count() != 1 {
+				t.Fatalf("provider 1 requests = %d, want 1", p1.count())
+			}
+		})
+	}
 }
 
 // Very large Retry-After or configured cooldown values saturate instead of

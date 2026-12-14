@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -437,6 +438,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	coldPoint, _ := e.isColdPoint(sessionKey, conversation, tokens)
 	tried := map[string]bool{}
 	egressAttemptFailed := false
+	var pending *pending429
+	defer func() {
+		if pending != nil {
+			pending.close()
+		}
+	}()
 	maxAttempts := len(e.providers)
 	if maxAttempts == 0 {
 		maxAttempts = 1
@@ -446,6 +453,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cold := attempt == 0 && coldPoint
 		p, info := e.selectProvider(sessionKey, conversation, tokens, cold, tried)
 		if p == nil {
+			if pending != nil {
+				prev := pending
+				pending = nil
+				e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(prev.p, prev.resp, prev.cancel))
+				return
+			}
 			if egressAttemptFailed {
 				if e.egress != nil {
 					e.egress.Failure()
@@ -469,6 +482,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Refuse before dialing so the failure costs nothing; the response stays
 		// readable and, when relayed, tells the caller another hub may retry.
 		if e.egress != nil && !e.egress.ServeLocal() {
+			if pending != nil {
+				prev := pending
+				pending = nil
+				e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(prev.p, prev.resp, prev.cancel))
+				return
+			}
 			log.Printf("upstream: egress cooling down; not dialing")
 			e.writeEgressFailure(w, forwarded)
 			return
@@ -520,15 +539,26 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// without reading or draining the 429 body: a large or stalled body
 			// must not delay the retry or grow edge memory.
 			if e.anyOtherProviderUsable(tried) {
-				cancelAttempt()
-				_ = resp.Body.Close()
+				if pending != nil {
+					pending.close()
+				}
+				pending = &pending429{p: p, resp: resp, cancel: cancelAttempt}
 				continue
 			}
-			// This is the last usable provider: pass its 429 through. Small
-			// bodies are buffered to detect truncation; larger ones stream so
-			// memory stays bounded.
+			// This is the last usable provider: pass its 429 through. Bodies
+			// up to maxBuffered429Body stay in memory; larger ones spill to a
+			// temporary file so truncation is known before writing headers
+			// while memory stays bounded.
+			if pending != nil {
+				pending.close()
+				pending = nil
+			}
 			e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(p, resp, cancelAttempt))
 			return
+		}
+		if pending != nil {
+			pending.close()
+			pending = nil
 		}
 
 		e.clearProviderError(p)
@@ -572,6 +602,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if pending != nil {
+		prev := pending
+		pending = nil
+		e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(prev.p, prev.resp, prev.cancel))
+		return
+	}
 	if egressAttemptFailed {
 		if e.egress != nil {
 			e.egress.Failure()
@@ -582,9 +618,25 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.writeNoProvider(w, forwarded, nil)
 }
 
-// maxBuffered429Body bounds how much of the last upstream 429 body is held in
-// memory before passing it through. A larger body is streamed to the client
-// instead, keeping memory bounded without cutting the body short.
+// pending429 keeps a superseded provider's 429 response unread while another
+// provider is tried, so it can still be passed through if the fallback fails
+// without a response of its own. The request body is never drained here, so a
+// slow or stalled 429 body cannot delay the fallback.
+type pending429 struct {
+	p      *providerRuntime
+	resp   *http.Response
+	cancel context.CancelFunc
+}
+
+func (p *pending429) close() {
+	p.cancel()
+	_ = p.resp.Body.Close()
+}
+
+// maxBuffered429Body bounds how much of a last upstream 429 body is kept in
+// memory. A larger body spills to a temporary file instead, so pass-through
+// knows the actual received length (and whether the upstream truncated the
+// body) before writing response headers while memory stays bounded.
 const maxBuffered429Body = 256 << 10
 
 // last429PassThroughTimeout bounds how long the edge waits on the last
@@ -594,40 +646,81 @@ const last429PassThroughTimeout = 30 * time.Second
 
 type provider429Failure struct {
 	header   http.Header
-	body     []byte
-	stream   io.Reader
+	body     []byte // in-memory prefix; the whole body when spool is nil
+	spool    *os.File
+	length   int64
+	complete bool
 	provider string
 	release  func()
 }
 
 // captureLast429 prepares the last usable provider's 429 response for
-// pass-through. It reads at most maxBuffered429Body bytes up front: a complete
-// small body is buffered (and a truncated read drops Content-Length), while a
-// larger body keeps its headers and streams the remainder from the upstream
-// response.
+// pass-through. It reads the body under last429PassThroughTimeout, keeping at
+// most maxBuffered429Body in memory and spilling any excess to a temporary
+// file. A truncated read drops Content-Length before headers are written; a
+// complete body keeps the upstream headers intact.
 func captureLast429(p *providerRuntime, resp *http.Response, cancel context.CancelFunc) *provider429Failure {
 	timer := time.AfterFunc(last429PassThroughTimeout, cancel)
+	header := resp.Header.Clone()
+	fail := &provider429Failure{
+		header:   header,
+		provider: p.cfg.Name,
+	}
 	release := func() {
 		timer.Stop()
 		cancel()
 		_ = resp.Body.Close()
+		if fail.spool != nil {
+			name := fail.spool.Name()
+			_ = fail.spool.Close()
+			_ = os.Remove(name)
+			fail.spool = nil
+		}
 	}
-	var buf bytes.Buffer
-	_, readErr := io.Copy(&buf, io.LimitReader(resp.Body, int64(maxBuffered429Body)+1))
-	header := resp.Header.Clone()
-	fail := &provider429Failure{
-		header:   header,
-		body:     buf.Bytes(),
-		provider: p.cfg.Name,
-		release:  release,
+	fail.release = release
+
+	buf := make([]byte, 32<<10)
+	var readErr error
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			fail.length += int64(n)
+			if len(fail.body) < maxBuffered429Body {
+				take := maxBuffered429Body - len(fail.body)
+				if take > len(chunk) {
+					take = len(chunk)
+				}
+				fail.body = append(fail.body, chunk[:take]...)
+				chunk = chunk[take:]
+			}
+			if len(chunk) > 0 {
+				if fail.spool == nil {
+					f, ferr := os.CreateTemp("", "fluffle-429-*.tmp")
+					if ferr != nil {
+						log.Printf("provider: 429 spool failed provider=%s: %v", p.cfg.Name, ferr)
+						readErr = ferr
+						break
+					}
+					fail.spool = f
+				}
+				if _, werr := fail.spool.Write(chunk); werr != nil {
+					readErr = werr
+					break
+				}
+			}
+		}
+		if err != nil {
+			if err != io.EOF {
+				readErr = err
+			}
+			break
+		}
 	}
-	if len(fail.body) > maxBuffered429Body {
-		fail.stream = resp.Body
-		return fail
-	}
-	if readErr != nil {
-		// The body was cut short; do not advertise a Content-Length larger
-		// than what is passed through.
+	fail.complete = readErr == nil
+	if !fail.complete {
+		// The body was cut short (upstream closed early or the timeout fired);
+		// do not advertise a Content-Length larger than what is passed through.
 		header.Del("Content-Length")
 	}
 	return fail
@@ -707,7 +800,11 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 	if fail.release != nil {
 		defer fail.release()
 	}
-	if fwd != nil && !shortTermLimit(fail.body) {
+	// Only a complete 429 body that fit in memory can be classified for the
+	// legacy spent-plan failover. A spooled large body or a truncated read is
+	// passed through rather than moving the account on an unclassified or
+	// partially parsed 429.
+	if fwd != nil && fail.spool == nil && fail.complete && !shortTermLimit(fail.body) {
 		if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
 			// The plan is spent, so this is a quota move: the hub must leave
 			// this account and summarize the prefix.
@@ -729,8 +826,12 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 			return
 		}
 	}
-	if fail.stream != nil {
-		if _, err := io.Copy(w, fail.stream); err != nil {
+	if fail.spool != nil {
+		if _, err := fail.spool.Seek(0, io.SeekStart); err != nil {
+			log.Printf("provider: 429 pass-through failed provider=%s: %v", fail.provider, err)
+			return
+		}
+		if _, err := io.Copy(w, fail.spool); err != nil {
 			log.Printf("provider: 429 pass-through interrupted provider=%s: %v", fail.provider, err)
 		}
 	}
