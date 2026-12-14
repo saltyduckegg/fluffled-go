@@ -212,6 +212,17 @@ type Edge struct {
 	// Set it through SetForwarder: a node replaces it whenever it rejoins its hub.
 	Fwd   Forwarder
 	fwdMu sync.RWMutex
+	// providers is the configured provider chain in priority order. A legacy
+	// edge built directly in a test (without New) falls back to cfg.Provider.
+	providers []*providerRuntime
+	provMu    sync.Mutex
+	// provSessions maps a session/conversation key to its sticky provider.
+	provSessions         map[string]*providerSession
+	provSessionOrder     []string
+	activeProvider       string
+	activeFallbackReason string
+	// now is injectable for tests; nil uses time.Now.
+	now func() time.Time
 }
 
 // SetForwarder swaps the router, or clears it while the tunnel is down so
@@ -228,9 +239,10 @@ func (e *Edge) forwarder() Forwarder {
 	return e.Fwd
 }
 
-// SessionHeader is the header that identifies a conversation to the upstream.
+// SessionHeader is the node's routing/affinity header: the first configured
+// provider's session_header in multi-provider mode, or the legacy provider's.
 func (e *Edge) SessionHeader() string {
-	return e.cfg.Provider.SessionHeader
+	return e.primaryProviderConfig().SessionHeader
 }
 
 // ID names this process in status, pool and relay identity fields.
@@ -245,29 +257,45 @@ func (e *Edge) AccountFingerprint() string {
 	if e == nil || e.key == "" {
 		return ""
 	}
-	p := e.cfg.Provider
-	// HTTP header names are case-insensitive. The JSON encoder sorts map keys
-	// and frames the names and values, so equivalent configurations match.
-	extra := make(map[string]string, len(p.ExtraHeaders))
-	for name, value := range p.ExtraHeaders {
-		extra[strings.ToLower(name)] = value
-	}
-	fields := struct {
+	type fingerprintProvider struct {
 		BaseURL, PathPrefix, SessionHeader, KeyID, AuthHeader, AuthScheme, Key string
 		ExtraHeaders                                                           map[string]string
-	}{
-		BaseURL:       strings.TrimRight(p.BaseURL, "/"),
-		PathPrefix:    p.PathPrefix,
-		SessionHeader: strings.ToLower(p.SessionHeader),
-		KeyID:         e.cfg.KeyID,
-		AuthHeader:    strings.ToLower(p.AuthHeader),
-		AuthScheme:    p.AuthScheme,
-		Key:           e.key,
-		ExtraHeaders:  extra,
+	}
+	fieldsOf := func(p config.Provider, key string) fingerprintProvider {
+		// HTTP header names are case-insensitive. The JSON encoder sorts map
+		// keys and frames the names and values, so equivalent configurations
+		// match.
+		extra := make(map[string]string, len(p.ExtraHeaders))
+		for name, value := range p.ExtraHeaders {
+			extra[strings.ToLower(name)] = value
+		}
+		return fingerprintProvider{
+			BaseURL:       strings.TrimRight(p.BaseURL, "/"),
+			PathPrefix:    p.PathPrefix,
+			SessionHeader: strings.ToLower(p.SessionHeader),
+			KeyID:         e.cfg.KeyID,
+			AuthHeader:    strings.ToLower(p.AuthHeader),
+			AuthScheme:    p.AuthScheme,
+			Key:           key,
+			ExtraHeaders:  extra,
+		}
 	}
 	mac := hmac.New(sha256.New, e.salt)
 	_, _ = io.WriteString(mac, "fluffle placement account v2\x00")
-	_ = json.NewEncoder(mac).Encode(fields)
+	if len(e.providers) > 1 {
+		list := make([]fingerprintProvider, 0, len(e.providers))
+		for _, p := range e.providers {
+			list = append(list, fieldsOf(p.cfg, p.key))
+		}
+		_ = json.NewEncoder(mac).Encode(list)
+	} else {
+		p := e.primaryProviderConfig()
+		key := e.key
+		if len(e.providers) == 1 {
+			key = e.providers[0].key
+		}
+		_ = json.NewEncoder(mac).Encode(fieldsOf(p, key))
+	}
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -280,11 +308,20 @@ func New(cfg *config.Config, key string) (*Edge, error) {
 	if err != nil {
 		return nil, err
 	}
+	providers, err := buildProviders(cfg, key)
+	if err != nil {
+		return nil, err
+	}
+	if len(providers) > 0 && providers[0].key != "" {
+		key = providers[0].key
+	}
 	return &Edge{
-		cfg:      cfg,
-		key:      key,
-		salt:     salt,
-		identity: clientidentity.New(cfg.ClientIdentity, clientidentity.Deps{}),
+		cfg:          cfg,
+		key:          key,
+		salt:         salt,
+		providers:    providers,
+		provSessions: map[string]*providerSession{},
+		identity:     clientidentity.New(cfg.ClientIdentity, clientidentity.Deps{}),
 		client: &http.Client{
 			Transport: func() *http.Transport {
 				tr := netdial.Transport(http.ProxyFromEnvironment)
@@ -351,11 +388,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			servedByID = e.cfg.KeyID
 		}
 	}
+	sessionHeader := e.SessionHeader()
 	sid := ""
-	if h := e.cfg.Provider.SessionHeader; h != "" {
-		sid = r.Header.Get(h)
+	if sessionHeader != "" {
+		sid = r.Header.Get(sessionHeader)
 	}
-	conversation := Conversation(r.Header, e.cfg.Provider.SessionHeader)
+	conversation := Conversation(r.Header, sessionHeader)
 	var fwd Forwarder
 	if !forwarded && (sid != "" || conversation != "") {
 		fwd = e.forwarder()
@@ -394,18 +432,176 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.rewriteSessionHeaders(r.Header)
 	}
 
-	target := strings.TrimRight(e.cfg.Provider.BaseURL, "/") + e.cfg.Provider.PathPrefix + r.URL.Path
+	sessionKey := providerSessionKey(sid, conversation)
+	tokens := len(body) / 4
+	coldPoint, _ := e.isColdPoint(sessionKey, conversation, tokens)
+	tried := map[string]bool{}
+	var last429 *provider429Failure
+	egressAttemptFailed := false
+	maxAttempts := len(e.providers)
+	if maxAttempts == 0 {
+		maxAttempts = 1
+	}
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		cold := attempt == 0 && coldPoint
+		p, info := e.selectProvider(sessionKey, conversation, tokens, cold, tried)
+		if p == nil {
+			if last429 != nil {
+				e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, last429)
+				return
+			}
+			if egressAttemptFailed {
+				if e.egress != nil {
+					e.egress.Failure()
+				}
+				e.writeEgressFailure(w, forwarded)
+				return
+			}
+			_ = info
+			e.writeNoProvider(w, forwarded, info.unavailable)
+			return
+		}
+		tried[p.cfg.Name] = true
+
+		req, outBody, err := e.buildProviderRequest(r, body, p, forwarded, sid, conversation, sessionHeader)
+		if err != nil {
+			http.Error(w, "invalid upstream request", http.StatusBadGateway)
+			return
+		}
+
+		// A cooldown means this account's upstream path just failed repeatedly.
+		// Refuse before dialing so the failure costs nothing; the response stays
+		// readable and, when relayed, tells the caller another hub may retry.
+		if e.egress != nil && !e.egress.ServeLocal() {
+			log.Printf("upstream: egress cooling down; not dialing")
+			e.writeEgressFailure(w, forwarded)
+			return
+		}
+
+		// A pre-connect egress failure left the upstream untouched, so retrying
+		// the same account cannot duplicate the request and avoids a summary and
+		// a move to another account. Keep trying until the retry window ends;
+		// only then report the failure as not served so the relay can move the
+		// session.
+		resp, wroteRequest, attempts, err := e.doUpstream(r.Context(), req, outBody)
+		if err != nil {
+			log.Printf("upstream: %v", err)
+			// A caller that went away (client abort, tunnel close) says nothing
+			// about the upstream path: it is not a dial/DNS/TLS failure of this
+			// account, so it must neither count toward the cooldown nor be
+			// marked retryable.
+			if req.Context().Err() != nil {
+				http.Error(w, "upstream request failed", http.StatusBadGateway)
+				return
+			}
+			// Only a failure before the write attempt counts toward the egress
+			// cooldown. A post-write failure may have reached the upstream and
+			// is not a health signal about the path.
+			if retryableEgress(wroteRequest) {
+				if attempts > 1 {
+					log.Printf("upstream: same-account retry gave up after %d attempts", attempts)
+				}
+				e.markProviderError(p, reasonEgressFailed, err.Error())
+				egressAttemptFailed = true
+				continue
+			}
+			http.Error(w, "upstream request failed", http.StatusBadGateway)
+			return
+		}
+		// Any response, including a 5xx or a 429, proves the provider was
+		// reached.
+		if e.egress != nil {
+			e.egress.Success()
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+			_ = resp.Body.Close()
+			last429 = &provider429Failure{header: resp.Header.Clone(), body: peek, provider: p.cfg.Name}
+			e.recordRateLimit(p, resp.Header)
+			// The buffered request is retried on the next usable provider. If
+			// none is usable the last upstream 429 is passed through below.
+			continue
+		}
+
+		e.clearProviderError(p)
+		defer resp.Body.Close()
+		log.Printf("%s %s -> %d in %s (forwarded=%v provider=%s)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded, p.cfg.Name)
+
+		copyHeader(w.Header(), resp.Header)
+		StripHopByHop(w.Header())
+		stripInternal(w.Header())
+		if wantServedBy {
+			w.Header().Set(HeaderServedBy, servedByID)
+		}
+		w.WriteHeader(resp.StatusCode)
+
+		flusher, _ := w.(http.Flusher)
+		tail := &ring{max: tailLimit}
+		buf := make([]byte, 32*1024)
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 {
+				tail.Write(buf[:n])
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					break
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+
+		if e.OnReport != nil {
+			if rep, ok := meter.ParseReport(tail.Bytes(), p.cfg.UsageKey); ok {
+				e.OnReport(rep)
+				log.Printf("usage allowance=%.8f list=%.8f in=%d out=%d cache=%d", rep.Allowance, rep.ListCost, rep.Input, rep.Output, rep.CacheRead)
+			}
+		}
+		return
+	}
+
+	if last429 != nil {
+		e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, last429)
+		return
+	}
+	if egressAttemptFailed {
+		if e.egress != nil {
+			e.egress.Failure()
+		}
+		e.writeEgressFailure(w, forwarded)
+		return
+	}
+	e.writeNoProvider(w, forwarded, nil)
+}
+
+type provider429Failure struct {
+	header   http.Header
+	body     []byte
+	provider string
+}
+
+// buildProviderRequest builds the outbound request for one provider: its own
+// base URL/path prefix, model rewrite, request encoding, auth and extra
+// headers, and its own outbound session header.
+func (e *Edge) buildProviderRequest(r *http.Request, body []byte, p *providerRuntime, forwarded bool, sid, conversation, primaryHeader string) (*http.Request, []byte, error) {
+	target := strings.TrimRight(p.cfg.BaseURL, "/") + p.cfg.PathPrefix + r.URL.Path
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
 
+	plain := rewriteRequestModel(body, p.cfg.Model)
 	// A real client gzips JSON requests to an OpenCode host. The client cannot
 	// do that here (its base URL is this node), so the edge compresses on the
 	// way out and leaves the body plain inside the network.
-	outBody := body
+	outBody := plain
 	gzipped := false
-	if e.shouldGzip(r.Method, r.Header, body) {
-		if compressed, gerr := gzipBody(body); gerr == nil {
+	if shouldGzipFor(p.cfg, r.Method, r.Header, plain) {
+		if compressed, gerr := gzipBody(plain); gerr == nil {
 			outBody = compressed
 			gzipped = true
 		} else {
@@ -415,8 +611,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(outBody))
 	if err != nil {
-		http.Error(w, "invalid upstream request", http.StatusBadGateway)
-		return
+		return nil, nil, err
 	}
 	copyHeader(req.Header, r.Header)
 	req.Header.Del("Host")
@@ -429,123 +624,102 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
 
-	// The client's credential is a placeholder. Replace it with this node's key
-	// in whatever header the upstream expects, then add any configured extras.
+	// The client's credential is a placeholder. Replace it with this provider's
+	// own local key in whatever header it expects, then add its extras.
 	req.Header.Del("Authorization")
-	if h := e.cfg.Provider.AuthHeader; h != "" {
-		req.Header.Set(h, e.cfg.Provider.AuthValue(e.key))
+	if h := p.cfg.AuthHeader; h != "" {
+		req.Header.Set(h, p.cfg.AuthValue(p.key))
 	}
-	for k, v := range e.cfg.Provider.ExtraHeaders {
+	for k, v := range p.cfg.ExtraHeaders {
 		req.Header.Set(k, v)
 	}
 
-	// A cooldown means this account's upstream path just failed repeatedly.
-	// Refuse before dialing so the failure costs nothing; the response stays
-	// readable and, when relayed, tells the caller another hub may retry.
-	if e.egress != nil && !e.egress.ServeLocal() {
-		log.Printf("upstream: egress cooling down; not dialing")
-		e.writeEgressFailure(w, forwarded)
-		return
-	}
-
-	// A pre-connect egress failure left the upstream untouched, so retrying the
-	// same account cannot duplicate the request and avoids a summary and a move
-	// to another account. Keep trying until the retry window ends; only then
-	// report the failure as not served so the relay can move the session.
-	resp, wroteRequest, attempts, err := e.doUpstream(r.Context(), req, outBody)
-	if err != nil {
-		log.Printf("upstream: %v", err)
-		// A caller that went away (client abort, tunnel close) says nothing
-		// about the upstream path: it is not a dial/DNS/TLS failure of this
-		// account, so it must neither count toward the cooldown nor be marked
-		// retryable.
-		if req.Context().Err() != nil {
-			http.Error(w, "upstream request failed", http.StatusBadGateway)
-			return
-		}
-		// Only a failure before the write attempt counts toward the egress
-		// cooldown. A post-write failure may have reached the upstream and is
-		// not a health signal about the path.
-		if retryableEgress(wroteRequest) {
-			if attempts > 1 {
-				log.Printf("upstream: same-account retry gave up after %d attempts", attempts)
+	// A provider whose session header differs from the node's affinity header
+	// still receives a conversation id in its own header.
+	if p.cfg.SessionHeader != "" && !strings.EqualFold(p.cfg.SessionHeader, primaryHeader) {
+		if req.Header.Get(p.cfg.SessionHeader) == "" {
+			value := sid
+			if value == "" {
+				value = conversation
 			}
-			if e.egress != nil {
-				e.egress.Failure()
-			}
-			e.writeEgressFailure(w, forwarded)
-			return
-		}
-		http.Error(w, "upstream request failed", http.StatusBadGateway)
-		return
-	}
-	// Any response, including a 5xx or a 429, proves the provider was reached.
-	if e.egress != nil {
-		e.egress.Success()
-	}
-	defer resp.Body.Close()
-
-	// A 429 is either the burst limiter or a spent plan. The first clears by
-	// waiting, so it goes back untouched; the second needs another account.
-	if resp.StatusCode == http.StatusTooManyRequests && fwd != nil {
-		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		_ = resp.Body.Close()
-		if !shortTermLimit(peek) {
-			if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
-				// The plan is spent, so this is a quota move: the hub must
-				// leave this account and summarize the prefix.
-				SetMoved(r.Header)
-				if fwd.Forward(w, r, body, peer) {
-					return
+			if value != "" {
+				if forwarded {
+					value = e.upstreamSession(value, true)
 				}
+				req.Header.Set(p.cfg.SessionHeader, value)
 			}
 		}
-		copyHeader(w.Header(), resp.Header)
-		StripHopByHop(w.Header())
-		stripInternal(w.Header())
-		if wantServedBy {
-			w.Header().Set(HeaderServedBy, servedByID)
-		}
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(peek)
-		return
 	}
+	return req, outBody, nil
+}
 
-	log.Printf("%s %s -> %d in %s (forwarded=%v)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded)
-
-	copyHeader(w.Header(), resp.Header)
+// finish429 passes the last upstream 429 through. For the legacy single-provider
+// spent-plan path, the existing hub failover still runs before pass-through.
+func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wantServedBy bool, servedByID, sid, conversation string, subagent bool, fwd Forwarder, fail *provider429Failure) {
+	if fwd != nil && !shortTermLimit(fail.body) {
+		if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
+			// The plan is spent, so this is a quota move: the hub must leave
+			// this account and summarize the prefix.
+			SetMoved(r.Header)
+			if fwd.Forward(w, r, body, peer) {
+				return
+			}
+		}
+	}
+	copyHeader(w.Header(), fail.header)
 	StripHopByHop(w.Header())
 	stripInternal(w.Header())
 	if wantServedBy {
 		w.Header().Set(HeaderServedBy, servedByID)
 	}
-	w.WriteHeader(resp.StatusCode)
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = w.Write(fail.body)
+}
 
-	flusher, _ := w.(http.Flusher)
-	tail := &ring{max: tailLimit}
-	buf := make([]byte, 32*1024)
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			tail.Write(buf[:n])
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				break
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
+func providerReasonText(reason string) string {
+	switch reason {
+	case reasonWeeklyFull:
+		return "weekly quota full (weekly_full)"
+	case reasonRateLimited:
+		return "rate limited / cooling down (rate_limited)"
+	case reasonEgressCool:
+		return "egress cooling down (egress_cooling)"
+	case reasonEgressFailed:
+		return "egress failed (egress_failed)"
+	case reasonUnavailable:
+		return "unavailable"
+	default:
+		if reason == "" {
+			return reasonUnavailable
 		}
-		if rerr != nil {
-			break
+		return reason
+	}
+}
+
+// writeNoProvider answers a request when no configured provider is usable
+// before sending: a readable 503 naming every provider and its reason, without
+// dialing any upstream.
+func (e *Edge) writeNoProvider(w http.ResponseWriter, forwarded bool, unavailable []providerSkip) {
+	parts := make([]string, 0, len(unavailable))
+	allEgress := len(unavailable) > 0
+	for _, s := range unavailable {
+		parts = append(parts, s.name+": "+providerReasonText(s.reason))
+		if s.reason != reasonEgressCool {
+			allEgress = false
 		}
 	}
-
-	if e.OnReport != nil {
-		if rep, ok := meter.ParseReport(tail.Bytes(), e.cfg.Provider.UsageKey); ok {
-			e.OnReport(rep)
-			log.Printf("usage allowance=%.8f list=%.8f in=%d out=%d cache=%d", rep.Allowance, rep.ListCost, rep.Input, rep.Output, rep.CacheRead)
-		}
+	message := "no provider is available"
+	if len(parts) > 0 {
+		message += ": " + strings.Join(parts, "; ")
 	}
+	if allEgress {
+		if forwarded {
+			w.Header().Set(HeaderNotServed, "1")
+			w.Header().Set(HeaderEgressFailed, "1")
+		}
+		message += "; upstream egress failed: the upstream could not be reached before the request was sent"
+	}
+	http.Error(w, message, http.StatusServiceUnavailable)
 }
 
 // upstreamSession returns the id this node sends upstream for a session.
@@ -573,8 +747,11 @@ var sessionHeaders = []string{
 // the id this key derives from it. Derivation is deterministic, so a header
 // pair that was equal stays equal and a parent/child relation is preserved.
 func (e *Edge) rewriteSessionHeaders(h http.Header) {
-	seen := make(map[string]bool, len(sessionHeaders)+1)
-	names := append([]string{e.cfg.Provider.SessionHeader}, sessionHeaders...)
+	seen := make(map[string]bool, len(sessionHeaders)+len(e.providers)+1)
+	names := append([]string{e.SessionHeader()}, sessionHeaders...)
+	for _, p := range e.providers {
+		names = append(names, p.cfg.SessionHeader)
+	}
 	for _, name := range names {
 		if name == "" {
 			continue
@@ -616,16 +793,20 @@ func DecodeRequestBody(h http.Header, body []byte) []byte {
 // A real client gzips every JSON POST to an OpenCode host; request_encoding
 // can force or disable that for another upstream or for diagnosis.
 func (e *Edge) shouldGzip(method string, h http.Header, body []byte) bool {
+	return shouldGzipFor(e.primaryProviderConfig(), method, h, body)
+}
+
+func shouldGzipFor(p config.Provider, method string, h http.Header, body []byte) bool {
 	if len(body) == 0 || h.Get("Content-Encoding") != "" {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(e.cfg.Provider.RequestEncoding)) {
+	switch strings.ToLower(strings.TrimSpace(p.RequestEncoding)) {
 	case "none":
 		return false
 	case "gzip":
 		return true
 	}
-	return method == http.MethodPost && isOpencodeHost(e.cfg.Provider.BaseURL) && isJSONHeader(h.Get("Content-Type"))
+	return method == http.MethodPost && isOpencodeHost(p.BaseURL) && isJSONHeader(h.Get("Content-Type"))
 }
 
 // isJSONHeader reports whether a Content-Type is JSON, with or without a

@@ -479,7 +479,7 @@ func TestLegacyHubFieldIsOneHub(t *testing.T) {
 }
 
 func TestExampleConfigsParse(t *testing.T) {
-	for _, path := range []string{"../../config.example.json", "../../config.hub.example.json"} {
+	for _, path := range []string{"../../config.example.json", "../../config.hub.example.json", "../../config.multi-provider.example.json"} {
 		b, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -501,7 +501,12 @@ func TestExampleConfigsParse(t *testing.T) {
 				c.Compact.Providers[i].KeyFile = key
 			}
 		}
-		c.KeyFile = key
+		for i := range c.Providers {
+			c.Providers[i].KeyFile = key
+		}
+		if len(c.Providers) == 0 {
+			c.KeyFile = key
+		}
 		c.applyDefaults()
 		if err := c.validate(); err != nil {
 			t.Fatalf("%s: %v", path, err)
@@ -783,5 +788,328 @@ func TestCompactProviderKeysSealed(t *testing.T) {
 	t.Setenv(PassphraseEnv, "")
 	if _, err := c.ProviderKeys(); err == nil {
 		t.Fatal("a sealed key without the passphrase was accepted")
+	}
+}
+
+func writeMultiProviderConfig(t *testing.T, dir string, providers string, extra string) string {
+	t.Helper()
+	key1 := writeKeyFile(t, dir, "open-design.key", "sk-open-design-dummy\n")
+	key2 := writeKeyFile(t, dir, "opencode-go.key", "sk-opencode-dummy\n")
+	jsonKey1 := strings.ReplaceAll(key1, `\`, `\\`)
+	jsonKey2 := strings.ReplaceAll(key2, `\`, `\\`)
+	providers = strings.ReplaceAll(providers, "$KEY1", jsonKey1)
+	providers = strings.ReplaceAll(providers, "$KEY2", jsonKey2)
+	body := fmt.Sprintf(`{
+		"id": "laptop",
+		"role": "node",
+		"listen": "127.0.0.1:0",
+		%q: %s,
+		"key_id": "laptop",
+		"session_salt": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"%s
+	}`, "providers", providers, extra)
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestMultiProviderConfigPreservesPriorityOrder(t *testing.T) {
+	dir := t.TempDir()
+	providers := `[
+		{
+			"name": "open-design",
+			"base_url": "https://amr-link.open-design.ai/",
+			"path_prefix": "",
+			"session_header": "X-Opencode-Session",
+			"request_encoding": "auto",
+			"usage_url": "",
+			"usage_key": "",
+			"auth_header": "Authorization",
+			"auth_scheme": "Bearer",
+			"extra_headers": {"X-Tenant": "primary"},
+			"key_file": "$KEY1",
+			"model": "deepseek-v4.1-flash-eco",
+			"cooldown_seconds": 75
+		},
+		{
+			"name": "opencode-go",
+			"base_url": "https://opencode.ai",
+			"path_prefix": "/inference/go/openai",
+			"session_header": "X-Opencode-Session",
+			"request_encoding": "auto",
+			"usage_url": "/inference/go/v1/usage",
+			"usage_key": "opencode",
+			"auth_header": "Authorization",
+			"auth_scheme": "Bearer",
+			"key_file": "$KEY2"
+		}
+	]`
+	path := writeMultiProviderConfig(t, dir, providers, "")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	resolved := c.ResolvedProviders()
+	if len(resolved) != 2 {
+		t.Fatalf("providers = %d, want 2", len(resolved))
+	}
+	if resolved[0].Name != "open-design" || resolved[1].Name != "opencode-go" {
+		t.Fatalf("priority order = %q, %q", resolved[0].Name, resolved[1].Name)
+	}
+	p0, p1 := resolved[0], resolved[1]
+	if p0.BaseURL != "https://amr-link.open-design.ai" || p0.Model != "deepseek-v4.1-flash-eco" {
+		t.Fatalf("primary = %+v", p0)
+	}
+	if p0.PathPrefix != "" || p0.UsageURL != "" || p0.UsageKey != "" {
+		t.Fatalf("primary path/usage = %+v", p0)
+	}
+	if p0.CooldownSeconds != 75 || !strings.HasSuffix(p0.KeyFile, "open-design.key") {
+		t.Fatalf("primary cooldown/key = %+v", p0)
+	}
+	if p0.AuthHeader != "Authorization" || p0.AuthScheme != "Bearer" || p0.ExtraHeaders["X-Tenant"] != "primary" {
+		t.Fatalf("primary auth/headers = %+v", p0)
+	}
+	if p1.BaseURL != "https://opencode.ai" || p1.PathPrefix != "/inference/go/openai" ||
+		p1.UsageURL != "/inference/go/v1/usage" || p1.UsageKey != "opencode" ||
+		p1.CooldownSeconds != DefaultProviderCooldownSeconds || !strings.HasSuffix(p1.KeyFile, "opencode-go.key") ||
+		p1.Model != "" {
+		t.Fatalf("fallback = %+v", p1)
+	}
+	if p1.UsageEndpoint() != "https://opencode.ai/inference/go/v1/usage" {
+		t.Fatalf("fallback usage endpoint = %q", p1.UsageEndpoint())
+	}
+	if c.PrimaryProvider().Name != "open-design" {
+		t.Fatalf("primary helper = %q", c.PrimaryProvider().Name)
+	}
+	if got := c.Providers[0].AuthValue("k"); got != "Bearer k" {
+		t.Fatalf("auth value = %q", got)
+	}
+}
+
+func TestMultiProviderConfigAcceptedForHubRole(t *testing.T) {
+	dir := t.TempDir()
+	providers := `[
+		{"name": "open-design", "base_url": "https://amr-link.open-design.ai", "path_prefix": "", "session_header": "X-Opencode-Session", "auth_header": "Authorization", "auth_scheme": "Bearer", "key_file": "$KEY1", "model": "deepseek-v4.1-flash-eco"},
+		{"name": "opencode-go", "base_url": "https://opencode.ai", "path_prefix": "/inference/go/openai", "session_header": "X-Opencode-Session", "usage_url": "/inference/go/v1/usage", "usage_key": "opencode", "auth_header": "Authorization", "auth_scheme": "Bearer", "key_file": "$KEY2"}
+	]`
+	path := writeMultiProviderConfig(t, dir, providers, `,
+		"forward_listen": "0.0.0.0:9443",
+		"tls_cert": "hub-cert.pem",
+		"tls_key": "hub-key.pem"`)
+	// switch the base node role to hub
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(string(raw), `"role": "node"`, `"role": "hub"`, 1)
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("hub multi-provider config: %v", err)
+	}
+	if c.Role != "hub" || len(c.ResolvedProviders()) != 2 {
+		t.Fatalf("hub config = role %q providers %d", c.Role, len(c.ResolvedProviders()))
+	}
+}
+
+func TestMultiProviderValidationFieldErrors(t *testing.T) {
+	dir := t.TempDir()
+	key1 := writeKeyFile(t, dir, "one.key", "k1\n")
+	key2 := writeKeyFile(t, dir, "two.key", "k2\n")
+	missing := filepath.Join(dir, "missing.key")
+
+	valid := func() *Config {
+		return &Config{
+			ID: "n", Role: "node", Listen: "127.0.0.1:8787",
+			SessionSalt: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+			Providers: []Provider{
+				{Name: "p1", BaseURL: "https://a.example.com", SessionHeader: "X-Session-Id", KeyFile: key1},
+				{Name: "p2", BaseURL: "https://b.example.com", SessionHeader: "X-Session-Id", KeyFile: key2},
+			},
+		}
+	}
+	base := valid()
+	base.applyDefaults()
+	if err := base.validate(); err != nil {
+		t.Fatalf("valid multi-provider config: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		edit func(*Config)
+		want string
+	}{
+		{"missing name", func(c *Config) { c.Providers[0].Name = "" }, "providers[0].name is required"},
+		{"duplicate name", func(c *Config) { c.Providers[1].Name = "p1" }, "providers[1].name \"p1\" is configured more than once"},
+		{"missing base url", func(c *Config) { c.Providers[0].BaseURL = "" }, "providers[0].base_url is required"},
+		{"invalid base url", func(c *Config) { c.Providers[1].BaseURL = "https://x/path" }, "providers[1].base_url"},
+		{"missing session header", func(c *Config) { c.Providers[0].SessionHeader = "" }, "providers[0].session_header is required"},
+		{"invalid session header", func(c *Config) { c.Providers[1].SessionHeader = "X Bad" }, "providers[1].session_header"},
+		{"invalid auth header", func(c *Config) { c.Providers[0].AuthHeader = "X API" }, "providers[0].auth_header"},
+		{"missing key file", func(c *Config) { c.Providers[0].KeyFile = "" }, "providers[0].key_file is required"},
+		{"missing key file path", func(c *Config) { c.Providers[1].KeyFile = missing }, "providers[1].key_file"},
+		{"invalid usage url", func(c *Config) { c.Providers[1].UsageURL = "v1/usage" }, "providers[1].usage_url"},
+		{"invalid path prefix", func(c *Config) { c.Providers[0].PathPrefix = "v1" }, "providers[0].path_prefix"},
+		{"invalid extra header", func(c *Config) { c.Providers[0].ExtraHeaders = map[string]string{"X-Fluffle-Moved": "1"} }, "providers[0].extra_headers"},
+		{"negative cooldown", func(c *Config) { c.Providers[1].CooldownSeconds = -1 }, "providers[1].cooldown_seconds"},
+		{"provider and providers", func(c *Config) { c.Provider = testProvider() }, "mutually exclusive"},
+		{"root key_file with providers", func(c *Config) { c.KeyFile = key1 }, "mutually exclusive"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := valid()
+			c.applyDefaults()
+			tc.edit(c)
+			err := c.validate()
+			if err == nil {
+				t.Fatalf("accepted invalid config")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not name %q", err, tc.want)
+			}
+		})
+	}
+
+	// Both JSON forms present, even with an empty provider object, are rejected.
+	raw := `{
+		"id": "n", "role": "node", "listen": "127.0.0.1:0",
+		"provider": {},
+		"providers": [{"name":"p1","base_url":"https://a.example.com","session_header":"X-Session-Id","key_file":"` + strings.ReplaceAll(key1, `\`, `\\`) + `"}],
+		"session_salt": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	}`
+	var both Config
+	if err := json.Unmarshal([]byte(raw), &both); err != nil {
+		t.Fatal(err)
+	}
+	both.applyDefaults()
+	if err := both.validate(); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("provider + providers validation = %v; want mutually exclusive", err)
+	}
+}
+
+func TestLegacyConfigStillValidatesAndResolvesOneProvider(t *testing.T) {
+	dir := t.TempDir()
+	key := writeKeyFile(t, dir, "key.txt", "legacy-k\n")
+	body := fmt.Sprintf(`{
+		"id": "laptop", "role": "node", "listen": "127.0.0.1:0",
+		"provider": {"name": "upstream", "base_url": "https://upstream.example.com", "path_prefix": "/v1", "session_header": "X-Session-Id", "usage_url": "/v1/usage", "usage_key": "provider", "auth_header": "Authorization", "auth_scheme": "Bearer"},
+		"key_file": %q,
+		"key_id": "laptop",
+		"session_salt": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	}`, key)
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("legacy Load: %v", err)
+	}
+	providers := c.ResolvedProviders()
+	if len(providers) != 1 || providers[0].Name != "upstream" || providers[0].PathPrefix != "/v1" {
+		t.Fatalf("resolved = %+v", providers)
+	}
+	if providers[0].KeyFile != key || c.PrimaryProvider().BaseURL != "https://upstream.example.com" {
+		t.Fatalf("legacy primary = %+v", providers[0])
+	}
+	got, err := c.Key()
+	if err != nil || got != "legacy-k" {
+		t.Fatalf("Key = %q, %v", got, err)
+	}
+	// auth_scheme omitted defaults to Bearer; explicit empty stays raw even in providers[].
+	providersRaw := `[{"name":"raw","base_url":"https://a.example.com","session_header":"X-Session-Id","auth_header":"X-API-Key","auth_scheme":"","key_file":"` + strings.ReplaceAll(key, `\`, `\\`) + `"}]`
+	rawBody := fmt.Sprintf(`{"id":"n","role":"node","listen":"127.0.0.1:0","providers":%s,"session_salt":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}`, providersRaw)
+	rawPath := filepath.Join(dir, "raw.json")
+	if err := os.WriteFile(rawPath, []byte(rawBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawCfg, err := Load(rawPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rawCfg.ResolvedProviders()[0].AuthValue("k"); got != "k" {
+		t.Fatalf("explicit empty auth_scheme = %q", got)
+	}
+}
+
+func TestMultiProviderExampleMatchesVerifiedShape(t *testing.T) {
+	b, err := os.ReadFile("../../config.multi-provider.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		Providers []struct {
+			Name          string `json:"name"`
+			BaseURL       string `json:"base_url"`
+			PathPrefix    string `json:"path_prefix"`
+			SessionHeader string `json:"session_header"`
+			UsageURL      string `json:"usage_url"`
+			UsageKey      string `json:"usage_key"`
+			AuthScheme    string `json:"auth_scheme"`
+			KeyFile       string `json:"key_file"`
+			Model         string `json:"model"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw.Providers) != 2 {
+		t.Fatalf("providers = %d, want 2", len(raw.Providers))
+	}
+	p0, p1 := raw.Providers[0], raw.Providers[1]
+	if p0.Name != "open-design" || p0.BaseURL != "https://amr-link.open-design.ai" || p0.PathPrefix != "" ||
+		p0.Model != "deepseek-v4.1-flash-eco" || p0.AuthScheme != "Bearer" || p0.KeyFile != "open-design.key" ||
+		p0.UsageURL != "" || p0.UsageKey != "" || p0.SessionHeader != p1.SessionHeader {
+		t.Fatalf("open-design example = %+v", p0)
+	}
+	if p1.Name != "opencode-go" || p1.BaseURL != "https://opencode.ai" ||
+		p1.PathPrefix != "/inference/go/openai" || p1.UsageURL != "/inference/go/v1/usage" ||
+		p1.UsageKey != "opencode" || p1.SessionHeader != "X-Opencode-Session" ||
+		p1.AuthScheme != "Bearer" || p1.KeyFile != "opencode-go.key" {
+		t.Fatalf("opencode-go example = %+v", p1)
+	}
+	if strings.Contains(string(b), "sk-") {
+		t.Fatal("multi-provider example contains something key-shaped")
+	}
+}
+
+// AC20: README and DEPLOY document the multi-provider schema and behaviors,
+// and the examples carry the verified OpenDesign shape with placeholder keys.
+func TestDocsDescribeMultiProviderBehavior(t *testing.T) {
+	docs := map[string][]string{
+		"../../README.md": {
+			"providers", "priority", "weekly", "429", "Retry-After", "cooldown",
+			"stick", "cold point", "compaction", "503", "OpenDesign",
+			"deepseek-v4.1-flash-eco", "https://amr-link.open-design.ai",
+			"https://opencode.ai", "/inference/go/openai", "CC Switch",
+			"activeProvider", "fallbackReason", "config.multi-provider.example.json",
+		},
+		"../../DEPLOY.md": {
+			"providers", "priority", "weekly", "429", "Retry-After", "cooldown_seconds",
+			"sticks", "cold point", "compaction", "503", "OpenDesign",
+			"deepseek-v4.1-flash-eco", "https://amr-link.open-design.ai",
+			"https://opencode.ai", "/inference/go/openai", "CC Switch",
+			"activeProvider", "fallbackReason", "config.multi-provider.example.json",
+		},
+	}
+	for path, wants := range docs {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(b)
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s does not mention %q", path, want)
+			}
+		}
+		for _, bad := range []string{"sk-", "Bearer eyJ", "secret-key-value"} {
+			if strings.Contains(text, bad) {
+				t.Errorf("%s contains key-shaped text %q", path, bad)
+			}
+		}
 	}
 }

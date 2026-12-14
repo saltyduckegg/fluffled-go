@@ -6,12 +6,36 @@
 // three.
 package meter
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type Window struct {
 	Status   string    `json:"status"`
 	Percent  int       `json:"percent"`
 	ResetsAt time.Time `json:"resetsAt"`
+	// Remaining is an optional remaining allowance reported by some usage
+	// endpoints. Nil means the endpoint did not report one.
+	Remaining *float64 `json:"remaining,omitempty"`
+}
+
+// Exhausted reports whether a window has no allowance left: its percent is
+// 100 or more, its status says exhausted/depleted/full, or a reported
+// remaining amount is zero or less.
+func (w Window) Exhausted() bool {
+	if w.Percent >= 100 {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(w.Status)) {
+	case "exhausted", "depleted", "full", "empty", "used_up", "used-up", "no_remaining",
+		"no-remaining", "limit_reached", "limit-reached", "out_of_quota", "out-of-quota":
+		return true
+	}
+	if w.Remaining != nil && *w.Remaining <= 0 {
+		return true
+	}
+	return false
 }
 
 type Snapshot struct {
@@ -19,6 +43,12 @@ type Snapshot struct {
 	Weekly    Window    `json:"weekly"`
 	Monthly   Window    `json:"monthly"`
 	FetchedAt time.Time `json:"fetchedAt"`
+}
+
+// WeeklyFull reports whether the weekly window is exhausted. A snapshot
+// without a weekly field (zero Window) is not full.
+func (s Snapshot) WeeklyFull() bool {
+	return s.Weekly.Exhausted()
 }
 
 // Headroom is how much of the tightest window is left, from 0 to 1.

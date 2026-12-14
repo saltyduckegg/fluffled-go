@@ -97,6 +97,29 @@ type HubPlacement struct {
 	Capacity int  `json:"capacity"`
 }
 
+// ProviderStatus is one entry of the configured provider chain in /status.
+// Order is 1-based priority (1 is tried first). Active marks the provider that
+// last served a request. No credential or header value is ever included.
+type ProviderStatus struct {
+	Name           string         `json:"name"`
+	Order          int            `json:"order"`
+	Model          string         `json:"model,omitempty"`
+	Usable         bool           `json:"usable"`
+	Active         bool           `json:"active"`
+	Cooling        bool           `json:"cooling"`
+	CooldownUntil  string         `json:"cooldownUntil,omitempty"`
+	WeeklyFull     bool           `json:"weeklyFull"`
+	Headroom       float64        `json:"headroom"`
+	Windows        meter.Snapshot `json:"windows"`
+	OK             bool           `json:"ok"`
+	Fresh          bool           `json:"fresh"`
+	Error          string         `json:"error,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
+	LastSelectedAt string         `json:"lastSelectedAt,omitempty"`
+	Selections     int            `json:"selections"`
+	FallbackReason string         `json:"fallbackReason,omitempty"`
+}
+
 // egressView is the local upstream health, always present so a reader can tell
 // "healthy" from "an older node that did not report it".
 type egressView struct {
@@ -126,6 +149,11 @@ type view struct {
 	Spend        Spend          `json:"spend"`
 	Compact      *Compact       `json:"compact,omitempty"`
 	HubPlacement *HubPlacement  `json:"hubPlacement,omitempty"`
+	// Additive provider-chain fields; existing top-level fields stay as they
+	// were for compatibility.
+	ActiveProvider string           `json:"activeProvider,omitempty"`
+	FallbackReason string           `json:"fallbackReason,omitempty"`
+	Providers      []ProviderStatus `json:"providers,omitempty"`
 }
 
 // Options adds this process's identity to the status view. KeyID stays the
@@ -143,6 +171,12 @@ type Options struct {
 	Compact func() *Compact
 	// HubPlacement reports the durable Hub placement journal's status.
 	HubPlacement func() *HubPlacement
+	// Providers reports the configured provider chain and each provider's
+	// quota, cooldown and usability state. Nil omits the additive field.
+	Providers func() []ProviderStatus
+	// ActiveProvider reports the active provider name and, when a session is
+	// served by a fallback provider, the reason it is on fallback.
+	ActiveProvider func() (name, fallbackReason string)
 }
 
 // Handler returns the status endpoint.
@@ -202,6 +236,14 @@ func HandlerWithOptions(opts Options, keyID string, st *Store) http.HandlerFunc 
 		}
 		if opts.HubPlacement != nil {
 			v.HubPlacement = opts.HubPlacement()
+		}
+		if opts.ActiveProvider != nil {
+			v.ActiveProvider, v.FallbackReason = opts.ActiveProvider()
+		}
+		if opts.Providers != nil {
+			if providers := opts.Providers(); len(providers) > 0 {
+				v.Providers = providers
+			}
 		}
 
 		w.Header().Set("Content-Type", "application/json")

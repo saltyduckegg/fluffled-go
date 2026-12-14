@@ -288,3 +288,81 @@ func TestCompactStatusNilClosureValueIsOmitted(t *testing.T) {
 		t.Fatal("/status included a nil compact object")
 	}
 }
+
+// AC15: /status adds the active provider, fallback reason and per-provider
+// state while keeping every existing top-level field.
+func TestStatusProviderChainFieldsAreAdditive(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	st := &Store{}
+	st.Set(snapshot(now, 40))
+	providers := []ProviderStatus{
+		{
+			Name: "open-design", Order: 1, Model: "deepseek-v4.1-flash-eco",
+			Usable: false, Active: false, Cooling: true,
+			CooldownUntil: now.Add(time.Minute).Format(time.RFC3339),
+			WeeklyFull:    true, Headroom: 0.10, Windows: snapshot(now, 90),
+			OK: true, Fresh: true, Reason: "rate_limited",
+			Error: "rate limited (HTTP 429)", Selections: 2,
+			LastSelectedAt: now.Add(-time.Minute).Format(time.RFC3339),
+		},
+		{
+			Name: "opencode-go", Order: 2, Usable: true, Active: true,
+			WeeklyFull: false, Headroom: 0.40, Windows: snapshot(now, 60),
+			OK: true, Fresh: true, Selections: 3,
+			LastSelectedAt: now.Format(time.RFC3339),
+			FallbackReason: "rate_limited",
+		},
+	}
+	h := HandlerWithOptions(Options{
+		ID:             "node-1",
+		Role:           "node",
+		MaxAge:         5 * time.Minute,
+		Now:            func() time.Time { return now },
+		Providers:      func() []ProviderStatus { return providers },
+		ActiveProvider: func() (string, string) { return "opencode-go", "rate_limited" },
+	}, "node-1", st)
+	v := decodeStatus(t, h)
+
+	for _, key := range []string{"id", "role", "draining", "key", "ok", "fresh", "headroom",
+		"binding", "ageSeconds", "serveLocal", "egress", "windows", "spend",
+		"activeProvider", "fallbackReason", "providers"} {
+		if _, ok := v[key]; !ok {
+			t.Fatalf("status is missing %q: %v", key, v)
+		}
+	}
+	if v["activeProvider"] != "opencode-go" || v["fallbackReason"] != "rate_limited" {
+		t.Fatalf("active/fallback = %v/%v", v["activeProvider"], v["fallbackReason"])
+	}
+	raw, ok := v["providers"].([]any)
+	if !ok || len(raw) != 2 {
+		t.Fatalf("providers = %v", v["providers"])
+	}
+	first := raw[0].(map[string]any)
+	for _, key := range []string{"name", "order", "usable", "active", "cooling", "cooldownUntil",
+		"weeklyFull", "headroom", "windows", "ok", "fresh", "error", "reason",
+		"lastSelectedAt", "selections", "fallbackReason"} {
+		if key == "fallbackReason" {
+			if _, ok := first[key]; ok {
+				t.Fatalf("inactive provider should not carry fallbackReason: %v", first)
+			}
+			continue
+		}
+		if _, ok := first[key]; !ok {
+			t.Fatalf("provider entry missing %q: %v", key, first)
+		}
+	}
+	second := raw[1].(map[string]any)
+	if second["active"] != true || second["fallbackReason"] != "rate_limited" || second["usable"] != true {
+		t.Fatalf("provider 2 status = %v", second)
+	}
+}
+
+func TestStatusWithoutProvidersKeepsOldShape(t *testing.T) {
+	h := HandlerWithOptions(Options{ID: "node", Role: "node"}, "k", &Store{})
+	v := decodeStatus(t, h)
+	for _, key := range []string{"activeProvider", "fallbackReason", "providers"} {
+		if _, ok := v[key]; ok {
+			t.Fatalf("status included %q without a provider chain", key)
+		}
+	}
+}

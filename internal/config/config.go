@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -327,10 +328,19 @@ func validateCompactBase(base string) error {
 	return nil
 }
 
+// DefaultProviderCooldownSeconds is how long a provider stays cooling after an
+// upstream HTTP 429 when it sends no valid Retry-After.
+const DefaultProviderCooldownSeconds = 60
+
 // Provider describes the upstream an OpenAI-compatible client talks to. Every
 // upstream-specific value lives here, so the daemon itself names no vendor.
+// The legacy single-provider form uses Config.Provider and the top-level
+// key_file; a providers[] entry carries its own key_file, optional model and
+// cooldown_seconds.
 type Provider struct {
-	// Name labels the upstream in logs. It carries no vendor meaning.
+	// Name labels the upstream in logs and status. It carries no vendor
+	// meaning. A providers[] entry must name itself; the legacy provider
+	// defaults to "upstream".
 	Name string `json:"name,omitempty"`
 	// BaseURL is the upstream's scheme and host, with no path.
 	BaseURL string `json:"base_url"`
@@ -356,6 +366,16 @@ type Provider struct {
 	// ExtraHeaders are set on every upstream request, including the usage
 	// request, after the client's headers.
 	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
+	// KeyFile holds this provider's own local credential. Only used inside a
+	// providers[] entry; the legacy form uses the top-level key_file.
+	KeyFile string `json:"key_file,omitempty"`
+	// Model, when set on a provider, replaces the top-level "model" field of
+	// outbound JSON request bodies sent to that provider.
+	Model string `json:"model,omitempty"`
+	// CooldownSeconds is how long this provider stays cooling after an upstream
+	// HTTP 429 when no valid Retry-After is present. Zero means the default
+	// (60); a negative value is rejected.
+	CooldownSeconds int `json:"cooldown_seconds,omitempty"`
 
 	// authSchemeSet records that the JSON contained auth_scheme, so an explicit
 	// empty value survives defaulting while an omitted one still becomes Bearer.
@@ -416,10 +436,16 @@ type Config struct {
 	ClusterID string `json:"cluster_id,omitempty"`
 	// Listen is the address the local client connects to.
 	Listen string `json:"listen"`
-	// Provider is the upstream this node serves.
+	// Provider is the upstream this node serves in the legacy single-provider
+	// form. Mutually exclusive with Providers.
 	Provider Provider `json:"provider"`
-	// KeyFile holds the node's own upstream credential, one line, nothing else.
+	// KeyFile holds the legacy single provider's upstream credential, one line,
+	// nothing else. Mutually exclusive with Providers.
 	KeyFile string `json:"key_file"`
+	// Providers is the ordered multi-provider priority list: index 0 is tried
+	// first, later entries are fallbacks. Mutually exclusive with Provider and
+	// the top-level KeyFile; each entry names its own local key_file.
+	Providers []Provider `json:"providers,omitempty"`
 	// KeyID names the credential in logs, affinity records and session derivation.
 	KeyID string `json:"key_id"`
 	// SessionSalt is the hex key used to derive session ids for relayed traffic.
@@ -481,6 +507,81 @@ type Config struct {
 	ClientIdentity ClientIdentity `json:"client_identity"`
 	// Network controls the address family of outbound dials.
 	Network Network `json:"network,omitempty"`
+
+	// providerPresent records that the JSON contained a provider key, so an
+	// explicit provider block beside providers is rejected even when empty.
+	providerPresent bool
+}
+
+// UnmarshalJSON parses the config and remembers whether the legacy provider
+// block was present in the document.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	type configAlias Config
+	*c = Config{}
+	if err := json.Unmarshal(data, (*configAlias)(c)); err != nil {
+		return err
+	}
+	var probe struct {
+		Provider json.RawMessage `json:"provider"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(probe.Provider)
+	c.providerPresent = len(trimmed) > 0 && string(trimmed) != "null"
+	return nil
+}
+
+// legacyProviderFieldsSet reports whether any legacy single-provider field is
+// non-zero. It is checked before defaulting so an explicitly present block
+// cannot be confused with the defaulted one.
+func (c *Config) legacyProviderFieldsSet() bool {
+	p := c.Provider
+	return c.providerPresent || p.Name != "" || p.BaseURL != "" || p.PathPrefix != "" ||
+		p.SessionHeader != "" || p.RequestEncoding != "" || p.UsageURL != "" ||
+		p.UsageKey != "" || p.AuthHeader != "" || p.AuthScheme != "" || p.authSchemeSet ||
+		len(p.ExtraHeaders) > 0 || p.KeyFile != "" || p.Model != "" || p.CooldownSeconds != 0
+}
+
+// ResolvedProviders returns the configured providers in priority order. The
+// legacy single-provider form resolves to one provider named from its block,
+// carrying the top-level key_file.
+func (c *Config) ResolvedProviders() []Provider {
+	if c == nil {
+		return nil
+	}
+	if len(c.Providers) > 0 {
+		out := make([]Provider, len(c.Providers))
+		copy(out, c.Providers)
+		return out
+	}
+	p := c.Provider
+	p.KeyFile = c.KeyFile
+	return []Provider{p}
+}
+
+// PrimaryProvider is the first configured provider in priority order. It is
+// the legacy provider or providers[0], and is used by hub compaction as the
+// primary route for go_fallback.
+func (c *Config) PrimaryProvider() Provider {
+	providers := c.ResolvedProviders()
+	if len(providers) == 0 {
+		return Provider{}
+	}
+	return providers[0]
+}
+
+// Effective returns a provider copy with defaults applied. It is used for
+// providers[] entries built directly in code (loaded configs are already
+// defaulted); the explicit-empty auth_scheme recorded by UnmarshalJSON is kept.
+func (p Provider) Effective() Provider {
+	name := p.Name
+	p.applyDefaults()
+	p.Name = name
+	if p.CooldownSeconds == 0 {
+		p.CooldownSeconds = DefaultProviderCooldownSeconds
+	}
+	return p
 }
 
 // HubList returns the configured hubs, treating the legacy single hub as a
@@ -521,7 +622,23 @@ func (c *Config) applyDefaults() {
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8787"
 	}
-	c.Provider.applyDefaults()
+	if len(c.Providers) > 0 {
+		for i := range c.Providers {
+			name := c.Providers[i].Name
+			c.Providers[i].applyDefaults()
+			// A providers[] entry must name itself; validation reports a
+			// missing name instead of defaulting it to "upstream".
+			c.Providers[i].Name = name
+			if c.Providers[i].CooldownSeconds == 0 {
+				c.Providers[i].CooldownSeconds = DefaultProviderCooldownSeconds
+			}
+		}
+	} else {
+		c.Provider.applyDefaults()
+		if c.Provider.CooldownSeconds == 0 {
+			c.Provider.CooldownSeconds = DefaultProviderCooldownSeconds
+		}
+	}
 	if c.KeyID == "" {
 		c.KeyID = c.ID
 	}
@@ -634,61 +751,66 @@ func (p *Provider) applyDefaults() {
 	}
 }
 
-func (p *Provider) validate() error {
+func (p *Provider) validate() error { return p.validateWith("provider") }
+
+func (p *Provider) validateWith(prefix string) error {
 	if p.BaseURL == "" {
-		return fmt.Errorf("provider.base_url is required")
+		return fmt.Errorf("%s.base_url is required", prefix)
 	}
 	u, err := url.Parse(p.BaseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
 		u.User != nil || u.Opaque != "" || (u.Path != "" && u.Path != "/") ||
 		u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("provider.base_url must be an absolute http(s) URL with no path, query or fragment, got %q", p.BaseURL)
+		return fmt.Errorf("%s.base_url must be an absolute http(s) URL with no path, query or fragment, got %q", prefix, p.BaseURL)
 	}
 	if p.SessionHeader == "" {
-		return fmt.Errorf("provider.session_header is required")
+		return fmt.Errorf("%s.session_header is required", prefix)
 	}
 	if !validHeaderName(p.SessionHeader) || reservedHeader(p.SessionHeader) {
-		return fmt.Errorf("provider.session_header must be a usable HTTP header name, got %q", p.SessionHeader)
+		return fmt.Errorf("%s.session_header must be a usable HTTP header name, got %q", prefix, p.SessionHeader)
 	}
 	if p.AuthHeader != "" {
 		if !validHeaderName(p.AuthHeader) || reservedHeader(p.AuthHeader) {
-			return fmt.Errorf("provider.auth_header must be a usable HTTP header name, got %q", p.AuthHeader)
+			return fmt.Errorf("%s.auth_header must be a usable HTTP header name, got %q", prefix, p.AuthHeader)
 		}
 		if strings.EqualFold(p.SessionHeader, p.AuthHeader) {
-			return fmt.Errorf("provider.auth_header must differ from provider.session_header")
+			return fmt.Errorf("%s.auth_header must differ from %s.session_header", prefix, prefix)
 		}
 	}
 	if p.UsageURL != "" {
 		uu, err := url.Parse(p.UsageURL)
 		if err != nil || uu.Fragment != "" {
-			return fmt.Errorf("provider.usage_url must be an absolute http(s) URL or a path beginning with /, got %q", p.UsageURL)
+			return fmt.Errorf("%s.usage_url must be an absolute http(s) URL or a path beginning with /, got %q", prefix, p.UsageURL)
 		}
 		if uu.IsAbs() {
 			if uu.Host == "" || (uu.Scheme != "http" && uu.Scheme != "https") {
-				return fmt.Errorf("provider.usage_url must be an absolute http(s) URL or a path beginning with /, got %q", p.UsageURL)
+				return fmt.Errorf("%s.usage_url must be an absolute http(s) URL or a path beginning with /, got %q", prefix, p.UsageURL)
 			}
 		} else if uu.Host != "" || !strings.HasPrefix(p.UsageURL, "/") {
-			return fmt.Errorf("provider.usage_url must be an absolute http(s) URL or a path beginning with /, got %q", p.UsageURL)
+			return fmt.Errorf("%s.usage_url must be an absolute http(s) URL or a path beginning with /, got %q", prefix, p.UsageURL)
 		}
 	}
 	if p.PathPrefix != "" {
 		pu, err := url.Parse(p.PathPrefix)
 		if err != nil || !strings.HasPrefix(p.PathPrefix, "/") || strings.HasPrefix(p.PathPrefix, "//") ||
 			pu.Scheme != "" || pu.Host != "" || pu.RawQuery != "" || pu.Fragment != "" {
-			return fmt.Errorf("provider.path_prefix must be a URL path beginning with /, got %q", p.PathPrefix)
+			return fmt.Errorf("%s.path_prefix must be a URL path beginning with /, got %q", prefix, p.PathPrefix)
 		}
+	}
+	if p.CooldownSeconds < 0 {
+		return fmt.Errorf("%s.cooldown_seconds must not be negative, got %d", prefix, p.CooldownSeconds)
 	}
 	seen := make(map[string]string, len(p.ExtraHeaders))
 	for k, v := range p.ExtraHeaders {
 		if !validHeaderName(k) || !validHeaderValue(v) || reservedHeader(k) {
-			return fmt.Errorf("provider.extra_headers has an unusable HTTP header %q", k)
+			return fmt.Errorf("%s.extra_headers has an unusable HTTP header %q", prefix, k)
 		}
 		if strings.EqualFold(k, p.SessionHeader) || (p.AuthHeader != "" && strings.EqualFold(k, p.AuthHeader)) {
-			return fmt.Errorf("provider.extra_headers must not replace configured auth or session headers, got %q", k)
+			return fmt.Errorf("%s.extra_headers must not replace configured auth or session headers, got %q", prefix, k)
 		}
 		canonical := strings.ToLower(k)
 		if prev, ok := seen[canonical]; ok {
-			return fmt.Errorf("provider.extra_headers repeats header %q as %q and %q", canonical, prev, k)
+			return fmt.Errorf("%s.extra_headers repeats header %q as %q and %q", prefix, canonical, prev, k)
 		}
 		seen[canonical] = k
 	}
@@ -779,14 +901,44 @@ func (c *Config) validate() error {
 	if c.Role != "node" && c.Role != "hub" {
 		return fmt.Errorf("role must be node or hub, got %q", c.Role)
 	}
-	if err := c.Provider.validate(); err != nil {
-		return fmt.Errorf("%w (see config.example.json: provider replaces the old upstream/path_prefix)", err)
-	}
-	if c.KeyFile == "" {
-		return fmt.Errorf("key_file is required")
-	}
-	if _, err := os.Stat(c.KeyFile); err != nil {
-		return fmt.Errorf("key_file: %w", err)
+	if len(c.Providers) > 0 {
+		if c.legacyProviderFieldsSet() {
+			return fmt.Errorf("provider and providers are mutually exclusive; use either the single provider with key_file or the providers list")
+		}
+		if c.KeyFile != "" {
+			return fmt.Errorf("key_file is mutually exclusive with providers; set key_file on each provider entry")
+		}
+		seen := make(map[string]bool, len(c.Providers))
+		for i := range c.Providers {
+			p := &c.Providers[i]
+			field := fmt.Sprintf("providers[%d]", i)
+			if p.Name == "" {
+				return fmt.Errorf("%s.name is required", field)
+			}
+			if seen[p.Name] {
+				return fmt.Errorf("%s.name %q is configured more than once", field, p.Name)
+			}
+			seen[p.Name] = true
+			if err := p.validateWith(field); err != nil {
+				return err
+			}
+			if p.KeyFile == "" {
+				return fmt.Errorf("%s.key_file is required", field)
+			}
+			if _, err := os.Stat(p.KeyFile); err != nil {
+				return fmt.Errorf("%s.key_file: %w", field, err)
+			}
+		}
+	} else {
+		if err := c.Provider.validate(); err != nil {
+			return fmt.Errorf("%w (see config.example.json: provider replaces the old upstream/path_prefix)", err)
+		}
+		if c.KeyFile == "" {
+			return fmt.Errorf("key_file is required")
+		}
+		if _, err := os.Stat(c.KeyFile); err != nil {
+			return fmt.Errorf("key_file: %w", err)
+		}
 	}
 	if c.SessionSalt == "" {
 		return fmt.Errorf("session_salt is required: 32 random bytes as hex")
@@ -1086,7 +1238,11 @@ func ReadSecret(path string) (string, error) {
 	return s, nil
 }
 
-// Key reads the node's credential.
+// Key reads the primary credential: the legacy top-level key_file, or the
+// first provider entry's key_file for a providers list.
 func (c *Config) Key() (string, error) {
+	if len(c.Providers) > 0 {
+		return ReadSecret(c.Providers[0].KeyFile)
+	}
 	return ReadSecret(c.KeyFile)
 }
