@@ -1284,6 +1284,274 @@ func TestLast429PassesThroughLargeBody(t *testing.T) {
 	})
 }
 
+// A slow or stalled 429 body from a higher-priority provider must not delay
+// the transparent retry on the next provider: the cooldown is recorded and the
+// body is dropped without reading it to the end.
+func TestSlow429FallsBackPromptly(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	hits := atomic.Int32{}
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(1<<30))
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 8<<10))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		unblock()
+		slow.Close()
+	})
+	p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMultiProviderEdge(t, slow.URL, p2.srv.URL, multiEdgeOptions{})
+	e.SetNow(fixedNow(base))
+	logs := captureLogs(t)
+
+	type outcome struct {
+		rec *httptest.ResponseRecorder
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		done <- outcome{rec: serveChat(e, chatRequest("sess-slow-429", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))}
+	}()
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(2 * time.Second):
+		unblock()
+		t.Fatal("request blocked on slow 429 body instead of falling back")
+	}
+	if got.rec.Code != http.StatusOK || got.rec.Body.String() != `{"provider":"opencode-go"}` {
+		t.Fatalf("response = %d %q", got.rec.Code, got.rec.Body.String())
+	}
+	if hits.Load() != 1 || p2.count() != 1 {
+		t.Fatalf("requests = p1:%d p2:%d, want 1/1", hits.Load(), p2.count())
+	}
+	states := statusMap(t, e)
+	p1s := states["open-design"]
+	if p1s["cooling"] != true || p1s["usable"] != false || p1s["reason"] != "rate_limited" ||
+		p1s["cooldownUntil"] != base.Add(60*time.Second).Format(time.RFC3339) {
+		t.Fatalf("provider 1 after slow 429 = %v", p1s)
+	}
+	if states["opencode-go"]["active"] != true || states["opencode-go"]["fallbackReason"] != "rate_limited" {
+		t.Fatalf("provider 2 after fallback = %v", states["opencode-go"])
+	}
+	if !strings.Contains(logs.String(), "rate_limited") {
+		t.Fatalf("logs missing rate_limited: %s", logs.String())
+	}
+}
+
+// patternWriter discards a streamed response while verifying every byte at
+// its offset and signalling once a threshold has been written.
+type patternWriter struct {
+	header     http.Header
+	status     int
+	total      int64
+	mismatch   bool
+	aLen       int64
+	threshold  int64
+	signal     chan struct{}
+	signalOnce sync.Once
+}
+
+func newPatternWriter(aLen, threshold int64) *patternWriter {
+	return &patternWriter{
+		header:    make(http.Header),
+		aLen:      aLen,
+		threshold: threshold,
+		signal:    make(chan struct{}),
+	}
+}
+
+func (w *patternWriter) Header() http.Header { return w.header }
+
+func (w *patternWriter) WriteHeader(code int) { w.status = code }
+
+func (w *patternWriter) Write(p []byte) (int, error) {
+	start := w.total
+	for i, b := range p {
+		want := byte('a')
+		if start+int64(i) >= w.aLen {
+			want = 'b'
+		}
+		if b != want {
+			w.mismatch = true
+		}
+	}
+	w.total += int64(len(p))
+	if w.total >= w.threshold {
+		w.signalOnce.Do(func() { close(w.signal) })
+	}
+	return len(p), nil
+}
+
+// A last provider's very large 429 body streams through with intact headers
+// and content instead of being buffered whole, and a complete body above the
+// buffer cap still reaches a real HTTP client with its Content-Length intact.
+func TestLast429LargeBodyStreamsWithBoundedMemory(t *testing.T) {
+	const total = 4 << 20
+	aLen := int64(maxBuffered429Body + 64<<10)
+	probe := newPatternWriter(aLen, int64(maxBuffered429Body)+1)
+	var upstreamTimedOut atomic.Bool
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(total))
+		w.Header().Set("X-Upstream-Marker", "huge-429")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write(bytes.Repeat([]byte("a"), int(aLen)))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-probe.signal:
+		case <-time.After(2 * time.Second):
+			upstreamTimedOut.Store(true)
+		}
+		_, _ = w.Write(bytes.Repeat([]byte("b"), total-int(aLen)))
+	}))
+	t.Cleanup(up.Close)
+
+	e := newLegacyTestEdge(t, up.URL)
+	e.ServeHTTP(probe, chatRequest("sess-huge-429", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	if upstreamTimedOut.Load() {
+		t.Fatal("edge did not start writing the 429 body before the upstream finished sending it (body was buffered whole)")
+	}
+	if probe.status != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", probe.status)
+	}
+	if probe.total != int64(total) || probe.mismatch {
+		t.Fatalf("streamed body total = %d mismatch = %v, want %d intact", probe.total, probe.mismatch, total)
+	}
+	if got := probe.Header().Get("Content-Length"); got != strconv.Itoa(total) {
+		t.Fatalf("Content-Length = %q, want %d", got, total)
+	}
+	if got := probe.Header().Get("X-Upstream-Marker"); got != "huge-429" {
+		t.Fatalf("upstream marker header = %q", got)
+	}
+
+	t.Run("real http client above buffer cap", func(t *testing.T) {
+		big := `{"error":{"type":"rate_limit_error","message":"` + strings.Repeat("z", maxBuffered429Body+4096) + `"}}`
+		if len(big) <= maxBuffered429Body {
+			t.Fatalf("test body len = %d, want > %d", len(big), maxBuffered429Body)
+		}
+		large := large429Upstream(t, big)
+		edge := newLegacyTestEdge(t, large.URL)
+		srv := httptest.NewServer(edge)
+		t.Cleanup(srv.Close)
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Session-Id", "sess-huge-429-http")
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("client request: %v", err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("reading 429 response: %v", readErr)
+		}
+		if resp.StatusCode != http.StatusTooManyRequests || string(body) != big {
+			t.Fatalf("response = %d body len %d, want 429 len %d", resp.StatusCode, len(body), len(big))
+		}
+		if resp.ContentLength != int64(len(big)) || resp.Header.Get("Content-Length") != strconv.Itoa(len(big)) {
+			t.Fatalf("Content-Length = %d/%q, want %d", resp.ContentLength, resp.Header.Get("Content-Length"), len(big))
+		}
+		if got := resp.Header.Get("X-Upstream-Marker"); got != "large-429" {
+			t.Fatalf("upstream marker header = %q", got)
+		}
+	})
+}
+
+// A last provider that advertises a Content-Length larger than the bytes it
+// sends must not have the mismatched length passed through to the client.
+func TestTruncated429DropsContentLength(t *testing.T) {
+	const advertised = 1040
+	partial := strings.Repeat("p", 50)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer does not support hijacking")
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_, _ = rw.WriteString("HTTP/1.1 429 Too Many Requests\r\n" +
+			"Content-Type: application/json\r\n" +
+			"Content-Length: " + strconv.Itoa(advertised) + "\r\n" +
+			"X-Upstream-Marker: truncated\r\n" +
+			"Connection: close\r\n\r\n" + partial)
+		_ = rw.Flush()
+		_ = conn.Close()
+	}))
+	t.Cleanup(up.Close)
+
+	check := func(t *testing.T, status int, header http.Header, body []byte) {
+		t.Helper()
+		if status != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429", status)
+		}
+		if string(body) != partial {
+			t.Fatalf("body = %q (len %d), want %q", body, len(body), partial)
+		}
+		if got := header.Get("Content-Length"); got != "" && got != strconv.Itoa(len(partial)) {
+			t.Fatalf("Content-Length = %q, want absent or %d", got, len(partial))
+		}
+		if got := header.Get("X-Upstream-Marker"); got != "truncated" {
+			t.Fatalf("upstream marker header = %q", got)
+		}
+	}
+
+	t.Run("recorder", func(t *testing.T) {
+		e := newLegacyTestEdge(t, up.URL)
+		rec := serveChat(e, chatRequest("sess-truncated-429", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		check(t, rec.Code, rec.Header(), rec.Body.Bytes())
+	})
+
+	t.Run("real http client", func(t *testing.T) {
+		e := newLegacyTestEdge(t, up.URL)
+		srv := httptest.NewServer(e)
+		t.Cleanup(srv.Close)
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Session-Id", "sess-truncated-429-http")
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("client request: %v", err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("reading 429 response: %v", readErr)
+		}
+		check(t, resp.StatusCode, resp.Header, body)
+		if resp.ContentLength != -1 && resp.ContentLength != int64(len(partial)) {
+			t.Fatalf("client ContentLength = %d, want absent or %d", resp.ContentLength, len(partial))
+		}
+	})
+}
+
 // Very large Retry-After or configured cooldown values saturate instead of
 // overflowing time.Duration into a past deadline.
 func TestRateLimitOverflowStaysCooling(t *testing.T) {

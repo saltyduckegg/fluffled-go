@@ -436,7 +436,6 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tokens := len(body) / 4
 	coldPoint, _ := e.isColdPoint(sessionKey, conversation, tokens)
 	tried := map[string]bool{}
-	var last429 *provider429Failure
 	egressAttemptFailed := false
 	maxAttempts := len(e.providers)
 	if maxAttempts == 0 {
@@ -447,10 +446,6 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cold := attempt == 0 && coldPoint
 		p, info := e.selectProvider(sessionKey, conversation, tokens, cold, tried)
 		if p == nil {
-			if last429 != nil {
-				e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, last429)
-				return
-			}
 			if egressAttemptFailed {
 				if e.egress != nil {
 					e.egress.Failure()
@@ -484,8 +479,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// a move to another account. Keep trying until the retry window ends;
 		// only then report the failure as not served so the relay can move the
 		// session.
-		resp, wroteRequest, attempts, err := e.doUpstream(r.Context(), req, outBody)
+		attemptCtx, cancelAttempt := context.WithCancel(r.Context())
+		resp, wroteRequest, attempts, err := e.doUpstream(attemptCtx, req, outBody)
 		if err != nil {
+			cancelAttempt()
 			log.Printf("upstream: %v", err)
 			// A caller that went away (client abort, tunnel close) says nothing
 			// about the upstream path: it is not a dial/DNS/TLS failure of this
@@ -516,16 +513,26 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			peek, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			last429 = &provider429Failure{header: resp.Header.Clone(), body: peek, provider: p.cfg.Name}
+			// Record the cooldown before touching the body so the provider is
+			// immediately skipped by the next selection.
 			e.recordRateLimit(p, resp.Header)
-			// The buffered request is retried on the next usable provider. If
-			// none is usable the last upstream 429 is passed through below.
-			continue
+			// If another provider can take the buffered request, fall back now
+			// without reading or draining the 429 body: a large or stalled body
+			// must not delay the retry or grow edge memory.
+			if e.anyOtherProviderUsable(tried) {
+				cancelAttempt()
+				_ = resp.Body.Close()
+				continue
+			}
+			// This is the last usable provider: pass its 429 through. Small
+			// bodies are buffered to detect truncation; larger ones stream so
+			// memory stays bounded.
+			e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(p, resp, cancelAttempt))
+			return
 		}
 
 		e.clearProviderError(p)
+		defer cancelAttempt()
 		defer resp.Body.Close()
 		log.Printf("%s %s -> %d in %s (forwarded=%v provider=%s)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded, p.cfg.Name)
 
@@ -565,10 +572,6 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if last429 != nil {
-		e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, last429)
-		return
-	}
 	if egressAttemptFailed {
 		if e.egress != nil {
 			e.egress.Failure()
@@ -579,10 +582,55 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.writeNoProvider(w, forwarded, nil)
 }
 
+// maxBuffered429Body bounds how much of the last upstream 429 body is held in
+// memory before passing it through. A larger body is streamed to the client
+// instead, keeping memory bounded without cutting the body short.
+const maxBuffered429Body = 256 << 10
+
+// last429PassThroughTimeout bounds how long the edge waits on the last
+// provider's 429 body before abandoning the pass-through. The client's request
+// context also cancels it if the client goes away.
+const last429PassThroughTimeout = 30 * time.Second
+
 type provider429Failure struct {
 	header   http.Header
 	body     []byte
+	stream   io.Reader
 	provider string
+	release  func()
+}
+
+// captureLast429 prepares the last usable provider's 429 response for
+// pass-through. It reads at most maxBuffered429Body bytes up front: a complete
+// small body is buffered (and a truncated read drops Content-Length), while a
+// larger body keeps its headers and streams the remainder from the upstream
+// response.
+func captureLast429(p *providerRuntime, resp *http.Response, cancel context.CancelFunc) *provider429Failure {
+	timer := time.AfterFunc(last429PassThroughTimeout, cancel)
+	release := func() {
+		timer.Stop()
+		cancel()
+		_ = resp.Body.Close()
+	}
+	var buf bytes.Buffer
+	_, readErr := io.Copy(&buf, io.LimitReader(resp.Body, int64(maxBuffered429Body)+1))
+	header := resp.Header.Clone()
+	fail := &provider429Failure{
+		header:   header,
+		body:     buf.Bytes(),
+		provider: p.cfg.Name,
+		release:  release,
+	}
+	if len(fail.body) > maxBuffered429Body {
+		fail.stream = resp.Body
+		return fail
+	}
+	if readErr != nil {
+		// The body was cut short; do not advertise a Content-Length larger
+		// than what is passed through.
+		header.Del("Content-Length")
+	}
+	return fail
 }
 
 // buildProviderRequest builds the outbound request for one provider: its own
@@ -656,6 +704,9 @@ func (e *Edge) buildProviderRequest(r *http.Request, body []byte, p *providerRun
 // finish429 passes the last upstream 429 through. For the legacy single-provider
 // spent-plan path, the existing hub failover still runs before pass-through.
 func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wantServedBy bool, servedByID, sid, conversation string, subagent bool, fwd Forwarder, fail *provider429Failure) {
+	if fail.release != nil {
+		defer fail.release()
+	}
 	if fwd != nil && !shortTermLimit(fail.body) {
 		if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
 			// The plan is spent, so this is a quota move: the hub must leave
@@ -673,7 +724,16 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 		w.Header().Set(HeaderServedBy, servedByID)
 	}
 	w.WriteHeader(http.StatusTooManyRequests)
-	_, _ = w.Write(fail.body)
+	if len(fail.body) > 0 {
+		if _, err := w.Write(fail.body); err != nil {
+			return
+		}
+	}
+	if fail.stream != nil {
+		if _, err := io.Copy(w, fail.stream); err != nil {
+			log.Printf("provider: 429 pass-through interrupted provider=%s: %v", fail.provider, err)
+		}
+	}
 }
 
 func providerReasonText(reason string) string {

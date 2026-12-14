@@ -466,6 +466,25 @@ func sessionKeyOrDash(key string) string {
 	return key
 }
 
+// anyOtherProviderUsable reports whether a provider not yet tried by this
+// request is currently usable. It only reads state, so the caller can decide to
+// fall back without changing selection or session bookkeeping.
+func (e *Edge) anyOtherProviderUsable(tried map[string]bool) bool {
+	now := e.nowTime()
+	e.provMu.Lock()
+	defer e.provMu.Unlock()
+	egressOK := e.egress == nil || e.egress.ServeLocal()
+	for _, p := range e.providers {
+		if tried[p.cfg.Name] {
+			continue
+		}
+		if e.providerReasonLocked(p, now, egressOK) == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // recordRateLimit marks a provider cooling after an upstream 429. A valid
 // Retry-After delays the cooldown; otherwise the provider's configured
 // cooldown (default 60s) applies.
