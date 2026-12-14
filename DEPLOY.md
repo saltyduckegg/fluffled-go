@@ -358,8 +358,9 @@ spill, peering and compaction behavior is unchanged, and hub compaction's
 provider chain runs in the edge whenever that process serves a request; a node
 still spills to hubs exactly as before.
 
-`GET /status` keeps all existing top-level fields (the top-level snapshot stays
-the primary/legacy provider's) and adds `activeProvider`, `fallbackReason`, and
+`GET /status` keeps all existing top-level fields (the top-level snapshot comes
+from the first provider with a usage endpoint, or the legacy/primary provider
+when that is the only one) and adds `activeProvider`, `fallbackReason`, and
 `providers[]` with `name`, `order` (1 is highest priority), `model`, `usable`,
 `active`, `cooling`, `cooldownUntil`, `weeklyFull`, `headroom`, `windows`, `ok`,
 `fresh`, `error`, `reason`, `lastSelectedAt`, `selections` and, on the active
