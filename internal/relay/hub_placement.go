@@ -450,7 +450,7 @@ func (h *Hub) restoredPlacementAccount(ctx context.Context, entry placementJourn
 	if entry.route == j.digest("route", self) {
 		if e, ok := h.entryOf(ctx, ""); ok && h.edge != nil {
 			fp := h.edge.AccountFingerprint()
-			for _, acct := range h.accountsForEntry("", e, h.now(), false) {
+			for _, acct := range h.accountsForEntry("", e, h.now()) {
 				if acct.Provider == "" {
 					continue
 				}
@@ -482,8 +482,7 @@ func (h *Hub) restoredPlacementAccount(ctx context.Context, entry placementJourn
 		if !ok {
 			continue
 		}
-		odAnyBlocked, _ := h.openDesignBlockState()
-		for _, acct := range h.accountsForEntry(l.id, e, h.now(), odAnyBlocked) {
+		for _, acct := range h.accountsForEntry(l.id, e, h.now()) {
 			if acct.Provider == "" {
 				continue
 			}

@@ -185,7 +185,9 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(c
 		h.priority = append(h.priority, p.ID)
 	}
 	if e != nil {
-		e.SetOpenDesignBlockChecker(func() (bool, time.Time) { return h.openDesignBlockedAny() })
+		e.SetOpenDesignBlockChecker(func(provider string) (bool, time.Time) {
+			return h.openDesignAccountBlock(h.SelfID() + "/" + provider)
+		})
 		e.SetOpenDesignBlockReporter(func(provider string, at time.Time) {
 			if provider == openDesignProviderName {
 				h.RecordOpenDesignBlock(h.SelfID()+"/"+provider, at)
@@ -524,8 +526,6 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 	h.mu.Lock()
 	ids := append([]string{""}, h.priority...)
 	h.mu.Unlock()
-	odAnyBlocked, _ := h.openDesignBlockState()
-
 	fields := sessionFields(session, conversation)
 	var usable []hubAccount
 	var summaryCands []placementNode
@@ -551,7 +551,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		}
 		if skip != "" && id == skip {
 			if e, ok := h.cachedEntry(id); ok {
-				accts := h.accountsForEntry(id, e, now, odAnyBlocked)
+				accts := h.accountsForEntry(id, e, now)
 				for _, acct := range accts {
 					pace := accountPace(acct, h.targetPct, now)
 					sn := placementNodeForAccount(acct, pace, "source")
@@ -577,7 +577,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		if id == "" {
 			self, selfOK, selfPace = e, true, health.Pace(e.s, h.targetPct, now)
 		}
-		accts := h.accountsForEntry(id, e, now, odAnyBlocked)
+		accts := h.accountsForEntry(id, e, now)
 		if len(accts) == 0 {
 			summaryCands = append(summaryCands, placementNode{ID: name, Reason: "status unavailable"})
 			log.Printf("hub: place candidate %s %s reason=status unavailable", name, fields)
@@ -833,8 +833,7 @@ func (h *Hub) cachedAccountPace(account string) float64 {
 	if prov == "" {
 		return health.Pace(e.s, h.targetPct, h.now())
 	}
-	odAnyBlocked, _ := h.openDesignBlockState()
-	for _, acct := range h.accountsForEntry(raw, e, h.now(), odAnyBlocked) {
+	for _, acct := range h.accountsForEntry(raw, e, h.now()) {
 		if acct.Provider == prov {
 			return accountPace(acct, h.targetPct, h.now())
 		}
@@ -986,7 +985,7 @@ func (h *Hub) oldSide(old string, oldKnown bool, oldPace float64, p placement) (
 					// the placement's self status read, not the legacy self
 					// pace of possibly another provider.
 					oldPace = -1
-					for _, acct := range h.accountsForEntry("", p.Self, h.now(), false) {
+					for _, acct := range h.accountsForEntry("", p.Self, h.now()) {
 						if acct.Provider == prov {
 							oldPace = accountPace(acct, h.targetPct, h.now())
 							break
@@ -1048,8 +1047,7 @@ func (h *Hub) targetPlacementFor(ctx context.Context, affinityKey, session, conv
 		// target equal to the source, so skip the kept log and let the single
 		// selectNode pass below exclude the source itself.
 		if e, ok := h.entryOf(ctx, curRaw); ok {
-			odAnyBlocked, _ := h.openDesignBlockState()
-			accts := h.accountsForEntry(curRaw, e, h.now(), odAnyBlocked)
+			accts := h.accountsForEntry(curRaw, e, h.now())
 			for i := range accts {
 				acct := accts[i]
 				if acct.Provider != curProv {

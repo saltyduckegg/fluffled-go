@@ -106,7 +106,7 @@ func TestProviderSnapshotHeadroomZeroAndFreshness(t *testing.T) {
 		providers:  decodeProviderStatuses(json.RawMessage(raw)),
 	}
 	h := newProviderTestHub(now, nil)
-	accts := h.accountsForEntry("node", e, now, false)
+	accts := h.accountsForEntry("node", e, now)
 	var backup *hubAccount
 	for i := range accts {
 		if accts[i].AccountID == "node/backup-go" {
@@ -123,7 +123,7 @@ func TestProviderSnapshotHeadroomZeroAndFreshness(t *testing.T) {
 	staleRaw := `[{"name":"backup-go","usable":true,"ok":true,"headroom":0.8,"fresh":false,"windows":{"monthly":{"percent":10,"resetsAt":"` + reset + `"}}}]`
 	stale := e
 	stale.providers = decodeProviderStatuses(json.RawMessage(staleRaw))
-	staleAccts := h.accountsForEntry("node", stale, now, false)
+	staleAccts := h.accountsForEntry("node", stale, now)
 	if len(staleAccts) != 1 || staleAccts[0].Usable || staleAccts[0].Reason != "unusable" || !staleAccts[0].Status.Stale {
 		t.Fatalf("stale provider snapshot treated as usable: %+v", staleAccts)
 	}
@@ -172,7 +172,7 @@ func TestLegacyMinimalProviderStaysNodeLevel(t *testing.T) {
 		if len(entry.providers) != 0 {
 			t.Fatalf("%s: hub decoded provider accounts from legacy status: %+v", label, entry.providers)
 		}
-		accts := h.accountsForEntry("old", entry, now, false)
+		accts := h.accountsForEntry("old", entry, now)
 		if len(accts) != 1 || accts[0].AccountID != "old" || accts[0].Provider != "" || !accts[0].Usable {
 			t.Fatalf("%s: hub accounts = %+v; want one legacy old account with no provider", label, accts)
 		}
@@ -267,7 +267,7 @@ func TestOpenDesignBlockedProviderStatusUnavailable(t *testing.T) {
 				at:         time.Now(),
 				providers:  provs,
 			}
-			accts := h.accountsForEntry("laptop", e, now, false)
+			accts := h.accountsForEntry("laptop", e, now)
 			if len(accts) != 1 || !accts[0].IsOpenDesign || accts[0].Usable || accts[0].Reason != tc.reason {
 				t.Fatalf("accounts = %+v; want unavailable %q", accts, tc.reason)
 			}
@@ -288,7 +288,7 @@ func TestOpenDesignBlockedProviderStatusUnavailable(t *testing.T) {
 		at:         time.Now(),
 		providers:  localBlocked,
 	}
-	accts := h.accountsForEntry("laptop", e, now, false)
+	accts := h.accountsForEntry("laptop", e, now)
 	if len(accts) != 1 || accts[0].Usable || accts[0].Reason != "open-design blocked" {
 		t.Fatalf("local blocked status accounts = %+v", accts)
 	}
@@ -337,7 +337,7 @@ func TestHubSelfProviderMoveResolvesOldPace(t *testing.T) {
 		t.Fatalf("hub did not read its own provider status: %+v", p.Self)
 	}
 	expected := -1.0
-	for _, acct := range h.accountsForEntry("", p.Self, now, false) {
+	for _, acct := range h.accountsForEntry("", p.Self, now) {
 		if acct.Provider == "opencode-go" {
 			expected = health.Pace(acct.Status, h.targetPct, now)
 		}

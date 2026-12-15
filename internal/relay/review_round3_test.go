@@ -242,7 +242,7 @@ func TestStaleProviderRefusalStatus(t *testing.T) {
 	if !ok {
 		t.Fatal("status fetch failed")
 	}
-	accts := h.accountsForEntry("laptop", e, time.Now(), false)
+	accts := h.accountsForEntry("laptop", e, time.Now())
 	if len(accts) != 1 || accts[0].Usable || accts[0].Reason != "unusable" || !accts[0].Status.Stale {
 		t.Fatalf("stale provider account = %+v; want unusable with stale status", accts)
 	}

@@ -110,29 +110,18 @@ func (h *Hub) dueProbeCount(now time.Time) int {
 	return n
 }
 
-func (h *Hub) openDesignBlockState() (bool, map[string]openDesignAccountState) {
+// openDesignAccountBlock returns the shared block state for exactly one
+// canonical OpenDesign account. A block on another node's OpenDesign account
+// never makes this account unavailable.
+func (h *Hub) openDesignAccountBlock(account string) (bool, time.Time) {
+	_, _, _, canonical := h.parseAccountID(account)
 	h.providerMu.Lock()
 	defer h.providerMu.Unlock()
-	out := make(map[string]openDesignAccountState, len(h.odStates))
-	any := false
-	for k, st := range h.odStates {
-		out[k] = *st
-		if st.Blocked {
-			any = true
-		}
+	st := h.odStates[canonical]
+	if st == nil || !st.Blocked {
+		return false, time.Time{}
 	}
-	return any, out
-}
-
-func (h *Hub) openDesignBlockedAny() (bool, time.Time) {
-	any, states := h.openDesignBlockState()
-	var until time.Time
-	for _, st := range states {
-		if st.Blocked && (until.IsZero() || (!st.BlockedUntil.IsZero() && st.BlockedUntil.Before(until))) {
-			until = st.BlockedUntil
-		}
-	}
-	return any, until
+	return true, st.BlockedUntil
 }
 
 func (h *Hub) stateByAccountLocked(account string) *openDesignAccountState {
@@ -192,16 +181,40 @@ type probeOutcome struct {
 	StatusCode int
 }
 
-// applyProbeResult applies one completed probe result at completedAt. Success
-// clears the block and records recovery; any failure keeps the block and
-// schedules the next probe one block interval after completion.
-func (h *Hub) applyProbeResult(account string, res probeOutcome, completedAt time.Time) {
+// probeClaimCurrent reports whether a probe claim still belongs to the
+// account's current block generation. A newer 429, peer state update or
+// another claim advances the state, so an older probe result must not clear or
+// reschedule the newer block.
+func probeClaimCurrent(st *openDesignAccountState, claim openDesignAccountState) bool {
+	return st != nil && st.Blocked && st.Revision == claim.Revision &&
+		st.ProbeClaimedBy == claim.ProbeClaimedBy &&
+		st.ProbeClaimWindow.Equal(claim.ProbeClaimWindow) &&
+		st.NextProbeAt.Equal(claim.NextProbeAt) &&
+		st.LastBlockedAt.Equal(claim.LastBlockedAt)
+}
+
+// applyProbeResult applies one completed probe result at completedAt. A result
+// whose claim no longer matches the current block generation is discarded.
+// Success clears the block and records recovery; any failure keeps the block
+// and schedules the next probe one block interval after completion.
+func (h *Hub) applyProbeResult(claim openDesignAccountState, res probeOutcome, completedAt time.Time) {
+	account := claim.Account
 	if completedAt.IsZero() {
 		completedAt = h.now()
 	}
 	dur := h.openDesignBlockDurationValue()
 	h.providerMu.Lock()
 	st := h.stateByAccountLocked(account)
+	if !probeClaimCurrent(st, claim) {
+		rev := st.Revision
+		blockedUntil := st.BlockedUntil
+		next := st.NextProbeAt
+		h.providerMu.Unlock()
+		log.Printf("hub: open-design probe result=stale account=%s status=%d claimed_revision=%d revision=%d blocked_until=%s next_probe_at=%s",
+			account, res.StatusCode, claim.Revision, rev,
+			blockedUntil.UTC().Format(time.RFC3339), next.UTC().Format(time.RFC3339))
+		return
+	}
 	st.Revision++
 	st.UpdatedAt = h.now()
 	st.LastProbeAt = completedAt
@@ -563,7 +576,7 @@ func (h *Hub) ProviderTick(ctx context.Context) {
 		h.broadcastProviderState()
 		res := h.runProbe(ctx, claim.Account)
 		completed := h.now()
-		h.applyProbeResult(claim.Account, res, completed)
+		h.applyProbeResult(claim, res, completed)
 	}
 }
 

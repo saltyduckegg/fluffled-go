@@ -350,7 +350,7 @@ func TestProviderPlacementNinetyTenDistribution(t *testing.T) {
 		if !ok {
 			t.Fatalf("entryOf(%q) missing", id)
 		}
-		for _, acct := range h.accountsForEntry(id, e, now, false) {
+		for _, acct := range h.accountsForEntry(id, e, now) {
 			if acct.IsOpenDesign {
 				continue
 			}
@@ -412,7 +412,7 @@ func TestProviderPlacementBlockedOpenDesignFallsBackToOriginalPool(t *testing.T)
 		if !ok {
 			t.Fatalf("entryOf(%q) missing", id)
 		}
-		for _, acct := range h.accountsForEntry(id, e, now, true) {
+		for _, acct := range h.accountsForEntry(id, e, now) {
 			if acct.IsOpenDesign {
 				if acct.Usable {
 					t.Fatal("blocked OpenDesign account is still usable")

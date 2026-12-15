@@ -292,13 +292,15 @@ pace-weighted draw over every non-OpenDesign account, including the laptop's
 90/10 share wins. When no OpenDesign account is usable, placement is 100% the
 unchanged original non-OpenDesign pool.
 
-Any HTTP `429` from `open-design` (real traffic or probe) blocks OpenDesign for
-five hours from detection (`open_design_block_seconds`, default 18000), ignoring
-`Retry-After`, while the same buffered request still retries the next provider
-transparently. A later turn of a locally served OpenDesign session whose local
-account is blocked is sent to a hub for the normal not-kept and
-summarize/move-or-refuse handling instead of continuing raw on another local
-provider. The block and probe state (blocked, blockedUntil, nextProbeAt,
+Any HTTP `429` from `open-design` (real traffic or probe) blocks that provider
+account (`node/open-design`) for five hours from detection
+(`open_design_block_seconds`, default 18000), ignoring `Retry-After`, while the
+same buffered request still retries the next provider transparently. Other
+OpenDesign accounts on other nodes or the hub stay independent and usable
+according to their own state. A later turn of a locally served OpenDesign
+session whose local account is blocked is sent to a hub for the normal not-kept
+and summarize/move-or-refuse handling instead of continuing raw on another
+local provider. The block and probe state (blocked, blockedUntil, nextProbeAt,
 last probe result/attempt, revision, update time) is shared between peer hubs
 over the peer tunnel, reconciled on change, reconnect and periodic sync, and is
 in memory only. The requesting node reports its 429 promptly over the tunnel.
@@ -307,10 +309,12 @@ host node (deduplicated across communicating hubs with a shared claim); the
 node performs one minimal OpenAI-compatible chat completion with OpenDesign's
 own base URL, path prefix, model, auth, extra headers and key file using an
 ephemeral probe session that does not touch client session stickiness. A 2xx
-clears the block, records recovery and resumes 90/10 placement; any non-2xx,
-transport error or timeout keeps it blocked and schedules the next probe one
-block interval after the failed probe completes. `open_design_probe_timeout_seconds`
-bounds the probe request (default 10).
+from a probe claimed against the current block clears the block, records
+recovery and resumes 90/10 placement; a result from an older block generation is
+discarded so it cannot clear a newer 429 block. Any non-2xx, transport error or
+timeout keeps it blocked and schedules the next probe one block interval after
+the failed probe completes. `open_design_probe_timeout_seconds` bounds the
+probe request (default 10).
 
 `/status` adds an `openDesign` object on hubs (shared block state per account)
 and on nodes (local edge state), a `placement` object on hubs with the last

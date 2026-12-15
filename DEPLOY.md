@@ -378,24 +378,28 @@ accounts including `laptop/opencode-go`. No separate numeric 10x weight is
 applied. When OpenDesign is blocked or absent, placement is 100% the original
 non-OpenDesign pool.
 
-Any HTTP `429` from OpenDesign blocks it for five hours from detection
-(`open_design_block_seconds`, default 18000), ignoring `Retry-After`; the same
-request still transparently retries the next provider. Hubs promptly receive
-the block report, stop assigning OpenDesign for new sessions, re-placement and
-serve-local grants, and re-place existing hinted OpenDesign sessions under the
-normal summarize/move rules. A later turn of a locally served OpenDesign
+Any HTTP `429` from OpenDesign blocks that provider account (`node/open-design`)
+for five hours from detection (`open_design_block_seconds`, default 18000),
+ignoring `Retry-After`; the same request still transparently retries the next
+provider. Other OpenDesign accounts on other nodes or the hub stay independent
+and usable according to their own state. Hubs promptly receive the block
+report, stop assigning the blocked account for new sessions, re-placement and
+serve-local grants, and re-place existing hinted sessions on that account under
+the normal summarize/move rules. A later turn of a locally served OpenDesign
 session after the block is handed to a hub for that not-kept and summarize/move
 or refusal handling rather than served raw by another local provider. Shared
-block/probe state is replicated between
-peer hubs (in memory) and reconciled on change, reconnect and periodic sync.
-After expiry a hub sends a probe control message to the OpenDesign host over the
-tunnel; communicating hubs deduplicate it with a shared claim. The host runs
-one minimal OpenAI-compatible chat completion with OpenDesign's own base URL,
-path prefix, model, auth, extra headers and key file in an ephemeral probe
-session that does not touch client stickiness. A 2xx clears the block and
-resumes 90/10 placement; any non-2xx, transport error or timeout keeps it
-blocked and schedules the next probe one block interval after the failed probe
-completes. `open_design_probe_timeout_seconds` bounds the probe (default 10).
+block/probe state is replicated between peer hubs (in memory) and reconciled on
+change, reconnect and periodic sync. After expiry a hub sends a probe control
+message to the OpenDesign host over the tunnel; communicating hubs deduplicate
+it with a shared claim. The host runs one minimal OpenAI-compatible chat
+completion with OpenDesign's own base URL, path prefix, model, auth, extra
+headers and key file in an ephemeral probe session that does not touch client
+stickiness. A 2xx from a probe claimed against the current block clears the
+block and resumes 90/10 placement; a result from an older block generation is
+discarded so it cannot clear a newer 429 block. Any non-2xx, transport error or
+timeout keeps it blocked and schedules the next probe one block interval after
+the failed probe completes. `open_design_probe_timeout_seconds` bounds the
+probe (default 10).
 OpenDesign block state is not persisted across a simultaneous full-cluster
 restart.
 

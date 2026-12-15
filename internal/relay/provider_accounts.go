@@ -184,7 +184,7 @@ func decodeProviderStatuses(raw json.RawMessage) []providerStatusEntry {
 // accountsForEntry turns one node/hub status into its placement accounts.
 // A legacy status without providers[] yields one legacy account with no
 // provider hint; a providers[] status yields one account per provider.
-func (h *Hub) accountsForEntry(nodeRaw string, e statusEntry, now time.Time, odAnyBlocked bool) []hubAccount {
+func (h *Hub) accountsForEntry(nodeRaw string, e statusEntry, now time.Time) []hubAccount {
 	self := h.SelfID()
 	nodeDisplay := nodeRaw
 	if nodeRaw == "" {
@@ -204,7 +204,7 @@ func (h *Hub) accountsForEntry(nodeRaw string, e statusEntry, now time.Time, odA
 	}
 	out := make([]hubAccount, 0, len(e.providers))
 	for _, ps := range e.providers {
-		acct := h.accountFromProvider(nodeRaw, nodeDisplay, e, ps, now, odAnyBlocked)
+		acct := h.accountFromProvider(nodeRaw, nodeDisplay, e, ps, now)
 		if acct.AccountID != "" {
 			out = append(out, acct)
 		}
@@ -212,7 +212,7 @@ func (h *Hub) accountsForEntry(nodeRaw string, e statusEntry, now time.Time, odA
 	return out
 }
 
-func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps providerStatusEntry, now time.Time, odAnyBlocked bool) hubAccount {
+func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps providerStatusEntry, now time.Time) hubAccount {
 	id := accountCanonicalID(nodeRaw, ps.Name, h.SelfID())
 	acct := hubAccount{
 		Node:         nodeRaw,
@@ -229,13 +229,14 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 			Headroom:   ps.Headroom,
 		}
 		acct.Status = st
+		sharedBlocked, _ := h.openDesignAccountBlock(id)
 		reason := ""
 		switch {
 		case e.draining:
 			reason = "draining"
 		case !e.serveLocal || e.egressFailed || e.s.EgressFailed:
 			reason = "egress failed"
-		case odAnyBlocked:
+		case sharedBlocked:
 			reason = "open-design blocked"
 		case ps.Blocked || ps.Reason == "open_design_blocked":
 			reason = "open-design blocked"
@@ -379,8 +380,7 @@ func (h *Hub) lookupAccount(ctx context.Context, nodeRaw, provider string) (hubA
 	if !ok {
 		return hubAccount{}, statusEntry{}, false
 	}
-	odAnyBlocked, _ := h.openDesignBlockState()
-	accounts := h.accountsForEntry(nodeRaw, e, h.now(), odAnyBlocked)
+	accounts := h.accountsForEntry(nodeRaw, e, h.now())
 	for _, acct := range accounts {
 		if acct.Provider == provider {
 			return acct, e, true
@@ -395,8 +395,7 @@ func (h *Hub) accountsForNode(ctx context.Context, nodeRaw string, now time.Time
 	if !ok {
 		return nil, statusEntry{}, false
 	}
-	odAnyBlocked, _ := h.openDesignBlockState()
-	return h.accountsForEntry(nodeRaw, e, now, odAnyBlocked), e, true
+	return h.accountsForEntry(nodeRaw, e, now), e, true
 }
 
 // logCandidate is kept separate so selectNode's existing log format stays

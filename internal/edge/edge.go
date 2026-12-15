@@ -256,8 +256,8 @@ type Edge struct {
 	// DefaultProbeTimeout.
 	probeTimeout time.Duration
 	// openDesignBlockChecker, when set, lets a hub apply its shared OpenDesign
-	// block state to its own local edge.
-	openDesignBlockChecker func() (bool, time.Time)
+	// block state for this edge's own provider account to its local edge.
+	openDesignBlockChecker func(provider string) (bool, time.Time)
 	// openDesignBlockReporter, when set, is called after an OpenDesign 429 so
 	// the node can promptly tell its hubs.
 	openDesignBlockReporter func(provider string, at time.Time)

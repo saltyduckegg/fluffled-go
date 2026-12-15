@@ -51,8 +51,10 @@ func (e *Edge) SetProbeTimeout(d time.Duration) {
 }
 
 // SetOpenDesignBlockChecker installs a shared-state check used by a hub's own
-// edge so a block observed on another hub is honoured locally too.
-func (e *Edge) SetOpenDesignBlockChecker(check func() (bool, time.Time)) {
+// edge so a block on this edge's own provider account observed on another hub
+// is honoured locally too. The check receives the provider name and must not
+// apply another account's block to this edge.
+func (e *Edge) SetOpenDesignBlockChecker(check func(provider string) (bool, time.Time)) {
 	if e != nil {
 		e.openDesignBlockChecker = check
 	}
@@ -123,6 +125,7 @@ func (e *Edge) markOpenDesignBlocked(p *providerRuntime, now time.Time) time.Tim
 	p.odBlockedUntil = until
 	p.odNextProbeAt = until
 	p.odLastBlockedAt = now
+	p.odBlockGen++
 	e.provMu.Unlock()
 	log.Printf("provider: open-design blocked reason=rate_limited block=%s blocked_until=%s next_probe_at=%s",
 		dur.Round(time.Second), until.UTC().Format(time.RFC3339), until.UTC().Format(time.RFC3339))
@@ -149,6 +152,10 @@ func (e *Edge) ProbeProvider(ctx context.Context, provider string) ProbeResult {
 	}
 	e.provMu.Lock()
 	p, _ := e.providerByNameLocked(provider)
+	var probeGen uint64
+	if p != nil {
+		probeGen = p.odBlockGen
+	}
 	e.provMu.Unlock()
 	if p == nil || p.cfg.Name != OpenDesignProviderName {
 		res.Error = "unsupported_provider"
@@ -169,7 +176,7 @@ func (e *Edge) ProbeProvider(ctx context.Context, provider string) ProbeResult {
 	if err != nil {
 		res.At = e.nowTime()
 		res.Error = "encode"
-		e.applyProbeResult(provider, res)
+		e.applyProbeResult(provider, probeGen, res)
 		return res
 	}
 	target := strings.TrimRight(p.cfg.BaseURL, "/") + p.cfg.PathPrefix + "/v1/chat/completions"
@@ -179,7 +186,7 @@ func (e *Edge) ProbeProvider(ctx context.Context, provider string) ProbeResult {
 	if err != nil {
 		res.At = e.nowTime()
 		res.Error = "transport"
-		e.applyProbeResult(provider, res)
+		e.applyProbeResult(provider, probeGen, res)
 		return res
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -197,7 +204,7 @@ func (e *Edge) ProbeProvider(ctx context.Context, provider string) ProbeResult {
 	if err != nil {
 		res.At = e.nowTime()
 		res.Error = probeErrorReason(probeCtx, err)
-		e.applyProbeResult(provider, res)
+		e.applyProbeResult(provider, probeGen, res)
 		return res
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -209,7 +216,7 @@ func (e *Edge) ProbeProvider(ctx context.Context, provider string) ProbeResult {
 	} else {
 		res.Error = fmt.Sprintf("http_%d", resp.StatusCode)
 	}
-	e.applyProbeResult(provider, res)
+	e.applyProbeResult(provider, probeGen, res)
 	return res
 }
 
@@ -233,9 +240,11 @@ func ephemeralProbeSession() string {
 }
 
 // applyProbeResult records one completed probe on the provider's local block
-// state. A 2xx clears the block and records recovery; any failure keeps the
-// block and schedules the next probe one block interval after completion.
-func (e *Edge) applyProbeResult(provider string, res ProbeResult) {
+// state. A result from an older block generation is discarded so a stale 2xx
+// cannot clear a newer 429 block. A current 2xx clears the block and records
+// recovery; any failure keeps the block and schedules the next probe one block
+// interval after completion.
+func (e *Edge) applyProbeResult(provider string, probeGen uint64, res ProbeResult) {
 	now := e.nowTime()
 	if !res.At.IsZero() {
 		now = res.At
@@ -247,6 +256,17 @@ func (e *Edge) applyProbeResult(provider string, res ProbeResult) {
 		e.provMu.Unlock()
 		return
 	}
+	if p.odBlockGen != probeGen {
+		gen := p.odBlockGen
+		blockedUntil := p.odBlockedUntil
+		next := p.odNextProbeAt
+		e.provMu.Unlock()
+		log.Printf("provider: open-design probe result=stale status=%d claimed_gen=%d gen=%d blocked_until=%s next_probe_at=%s",
+			res.StatusCode, probeGen, gen,
+			blockedUntil.UTC().Format(time.RFC3339), next.UTC().Format(time.RFC3339))
+		return
+	}
+	p.odBlockGen++
 	p.odProbeAttempts++
 	p.odLastProbeResult = "failed"
 	p.odLastProbeError = res.Error
@@ -296,7 +316,7 @@ func (e *Edge) OpenDesignStatus() *status.OpenDesignStatus {
 	blocked := p.odBlocked
 	blockedUntil := p.odBlockedUntil
 	if !blocked && e.openDesignBlockChecker != nil {
-		if b, u := e.openDesignBlockChecker(); b {
+		if b, u := e.openDesignBlockChecker(p.cfg.Name); b {
 			blocked = true
 			blockedUntil = u
 		}

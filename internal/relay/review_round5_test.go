@@ -56,7 +56,7 @@ func TestNoSnapshotProviderUsesOwnStatusAndNeutralWeight(t *testing.T) {
 			h.priority = []string{"laptop"}
 			h.status = func(context.Context) (health.Status, bool) { return health.Status{}, false }
 
-			accts := h.accountsForEntry("laptop", entry, now, false)
+			accts := h.accountsForEntry("laptop", entry, now)
 			var backup, primary *hubAccount
 			for i := range accts {
 				switch accts[i].Provider {

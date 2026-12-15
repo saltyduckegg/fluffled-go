@@ -56,7 +56,7 @@ func TestProviderOwnSnapshotNotPoisonedByNodeLevel(t *testing.T) {
 				s: tc.status, key: "laptop", role: config.KindNode, serveLocal: true,
 				stale: tc.stale, at: time.Now(), providers: provs,
 			}
-			accts := h.accountsForEntry("laptop", e, now, false)
+			accts := h.accountsForEntry("laptop", e, now)
 			var backup, primary *hubAccount
 			for i := range accts {
 				switch accts[i].Provider {

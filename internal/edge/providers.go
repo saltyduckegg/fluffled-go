@@ -60,6 +60,9 @@ type providerRuntime struct {
 	odProbeAttempts   int
 	odRecoveredAt     time.Time
 	odLastBlockedAt   time.Time
+	// odBlockGen advances on every new block and every applied probe result.
+	// A probe only applies to the generation it was started against.
+	odBlockGen uint64
 }
 
 // providerSession records the provider a session/conversation is stuck to.
@@ -220,7 +223,7 @@ func (e *Edge) openDesignUnavailableLocked(p *providerRuntime) bool {
 		return true
 	}
 	if e.openDesignBlockChecker != nil {
-		if blocked, _ := e.openDesignBlockChecker(); blocked {
+		if blocked, _ := e.openDesignBlockChecker(p.cfg.Name); blocked {
 			return true
 		}
 	}
@@ -720,7 +723,7 @@ func (e *Edge) ProviderStatuses() []status.ProviderStatus {
 			blocked := p.odBlocked
 			blockedUntil := p.odBlockedUntil
 			if e.openDesignBlockChecker != nil {
-				if sharedBlocked, sharedUntil := e.openDesignBlockChecker(); sharedBlocked {
+				if sharedBlocked, sharedUntil := e.openDesignBlockChecker(p.cfg.Name); sharedBlocked {
 					blocked = true
 					if sharedUntil.After(blockedUntil) {
 						blockedUntil = sharedUntil
