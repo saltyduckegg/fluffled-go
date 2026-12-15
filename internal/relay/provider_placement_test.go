@@ -517,19 +517,19 @@ func TestProviderAccountJournalIdentity(t *testing.T) {
 	if j.account("laptop", fp, "open-design") == j.account("laptop", fp, "opencode-go") {
 		t.Fatal("provider accounts share one journal account digest")
 	}
-	if _, err := j.reserve("conv", "laptop", fp, false, true, "open-design"); err != nil {
+	if _, err := j.reserve("conv", "laptop", fp, false, true, false, "open-design"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.reserve("conv", "laptop", fp, false, false, "open-design"); err != nil {
+	if _, err := j.reserve("conv", "laptop", fp, false, false, false, "open-design"); err != nil {
 		t.Fatalf("same provider account refused: %v", err)
 	}
-	if _, err := j.reserve("conv", "laptop", fp, false, false, "opencode-go"); err == nil {
+	if _, err := j.reserve("conv", "laptop", fp, false, false, false, "opencode-go"); err == nil {
 		t.Fatal("moving between provider accounts without a summarized move was allowed")
 	}
-	if _, err := j.reserve("conv", "laptop", fp, true, false, "opencode-go"); err != nil {
+	if _, err := j.reserve("conv", "laptop", fp, true, false, false, "opencode-go"); err != nil {
 		t.Fatalf("summarized move between provider accounts refused: %v", err)
 	}
-	if _, err := j.reserve("conv", "laptop", fp, false, false, "opencode-go"); err != nil {
+	if _, err := j.reserve("conv", "laptop", fp, false, false, false, "opencode-go"); err != nil {
 		t.Fatalf("staying on the moved-to provider account refused: %v", err)
 	}
 }

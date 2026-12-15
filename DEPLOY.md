@@ -153,14 +153,29 @@ its whole mux over the tunnel, not only the proxy.
 
 ## When a move is summarized
 A session keeps its full prefix while it stays on the account serving it. When
-the router moves an existing session to another account because that account ran
-low, the next account gets a summary plus the recent turns instead.
+the router moves an existing session to another account for any reason other
+than a rate or allowance limit — the owner hub is unreachable, the serving link
+is lost, a restored or unknown account is re-placed, a peer fails without a
+`429` — the next account gets a summary plus the recent turns instead.
+
+A rate or allowance switch is the exception. When the old account is unusable
+because of a burst or plan-spent `429`, an OpenDesign five-hour block, or a
+weekly-full window, and the switch crosses OpenCode and another provider in
+either direction, the conversation is forwarded as it stands: a cached summary
+is reused, a never-summarized conversation stays raw, and no summariser runs.
+This covers the node's same-request retry, a blocked local provider on the next
+turn, the hub's next-turn re-placement and its in-request fallback after a peer
+`429`. Later turns on the new account stay raw while it is usable; only a later
+move for a non-rate-limit reason summarizes again. An older hub that ignores the
+new `X-Fluffle-Direct-Switch` marker still sees `X-Fluffle-Moved` and summarizes,
+so a rolling upgrade keeps working.
 
 A model switched by hand in the client is not a move: the session arrives at the
 router for the first time and keeps its full conversation.
 
-The summariser is an ordered chain; if every provider fails, the hub falls back
-to its own Go key and `hy4-flash` by default (see Compaction below).
+The summariser is an ordered chain: MiniMax `DeepSeek-Flash` behind its quota
+probe, then OpenDesign `deepseek-v4.1-flash-1214`, then the hub's own OpenCode Go
+key with `deepseek-v4.1-flash` (see Compaction below).
 
 ```json
 "compact": {
@@ -168,23 +183,23 @@ to its own Go key and `hy4-flash` by default (see Compaction below).
     {
       "name": "minimax",
       "base": "https://api.minimaxi.com/v1",
-      "model": "MiniMax-M3.1-Flash",
+      "model": "DeepSeek-Flash",
       "key_file": "minimax.txt",
       "quota_floor": 0.2,
       "max_input_tokens": 500000
     },
     {
-      "name": "future",
-      "base": "https://future.example.com/v1",
-      "model": "future-model",
-      "key_file": "future.txt",
-      "quota_floor": 0.2,
+      "name": "open-design",
+      "base": "https://amr-link.open-design.ai/v1",
+      "model": "deepseek-v4.1-flash-1214",
+      "key_file": "open-design.key",
+      "quota_floor": 0,
       "max_input_tokens": 500000
     }
   ],
   "go_fallback": {
     "enabled": true,
-    "model": "hy4-flash",
+    "model": "deepseek-v4.1-flash",
     "max_input_tokens": 500000
   },
   "keep_recent": 8,
@@ -313,6 +328,14 @@ Keep the real keys in local files such as `open-design.key` and
 its own file through the existing `ReadSecret` path; no provider key appears in
 logs, `/status`, hub handshakes or requests to another provider.
 
+On a hub the shipped priority is MiniMax `DeepSeek-Flash` → OpenDesign
+`deepseek-v4.1-flash-eco` (only on a hub that holds `open-design.key`) →
+OpenCode Go. MiniMax's node entry uses `base_url: "https://api.minimaxi.com"`,
+an empty `path_prefix` (the client's OpenAI path already carries `/v1`),
+`model: "DeepSeek-Flash"`, `request_encoding: "auto"` and its own
+`minimax.txt`. The laptop and node-c do not carry the MiniMax key or entry.
+`config.hub.example.json` is the complete hub example.
+
 How selection behaves:
 
 - **Priority.** New sessions/conversations and cold points pick the first usable
@@ -353,7 +376,9 @@ How selection behaves:
   is dialed.
 
 `providers` is accepted for both `node` and `hub` roles; hub compaction's
-`go_fallback` uses the primary/first provider's route settings. The local
+`go_fallback` uses the configured `opencode-go` provider's route settings and key
+(or the legacy provider on a single-provider hub), never whichever provider is
+first; a hub with no `opencode-go` entry disables the fallback. The local
 provider chain runs in the edge whenever that process serves a request and no
 hub-selected provider hint applies; a node still spills to hubs exactly as
 before.
@@ -432,17 +457,47 @@ upstreams behind the local router.
   "role": "hub",
   "cluster_id": "<same 32-byte hex on every machine>",
   "listen": "127.0.0.1:8787",
-  "provider": {
-    "name": "upstream",
-    "base_url": "https://upstream.example.com",
-    "path_prefix": "",
-    "session_header": "X-Session-Id",
-    "usage_url": "/v1/usage",
-    "usage_key": "provider",
-    "auth_header": "Authorization",
-    "auth_scheme": "Bearer"
-  },
-  "key_file": "key.txt",
+  "providers": [
+    {
+      "name": "minimax",
+      "base_url": "https://api.minimaxi.com",
+      "path_prefix": "",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "minimax.txt",
+      "model": "DeepSeek-Flash",
+      "cooldown_seconds": 60
+    },
+    {
+      "name": "open-design",
+      "base_url": "https://amr-link.open-design.ai",
+      "path_prefix": "",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "open-design.key",
+      "model": "deepseek-v4.1-flash-eco",
+      "cooldown_seconds": 60
+    },
+    {
+      "name": "opencode-go",
+      "base_url": "https://opencode.ai",
+      "path_prefix": "/inference/go/openai",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "/inference/go/v1/usage",
+      "usage_key": "opencode",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "opencode-go.key",
+      "cooldown_seconds": 60
+    }
+  ],
   "key_id": "hub-a-go",
   "session_salt": "<hex>",
   "spill_below": 0.15,
@@ -463,9 +518,41 @@ upstreams behind the local router.
     { "id": "node-c", "kind": "node", "token": "<random>" }
   ],
   "tls_cert": "hub-cert.pem",
-  "tls_key": "hub-key.pem"
+  "tls_key": "hub-key.pem",
+  "compact": {
+    "providers": [
+      {
+        "name": "minimax",
+        "base": "https://api.minimaxi.com/v1",
+        "model": "DeepSeek-Flash",
+        "key_file": "minimax.txt",
+        "quota_floor": 0.2,
+        "max_input_tokens": 500000
+      },
+      {
+        "name": "open-design",
+        "base": "https://amr-link.open-design.ai/v1",
+        "model": "deepseek-v4.1-flash-1214",
+        "key_file": "open-design.key",
+        "quota_floor": 0,
+        "max_input_tokens": 500000
+      }
+    ],
+    "go_fallback": {
+      "enabled": true,
+      "model": "deepseek-v4.1-flash",
+      "max_input_tokens": 500000
+    },
+    "keep_recent": 8,
+    "cache_size": 256
+  }
 }
 ```
+
+The MiniMax provider and compact entry go on the hubs only. A hub that does not
+hold `open-design.key` omits that provider and compact entry and runs
+MiniMax → OpenCode Go. The laptop and node-c keep their OpenDesign → OpenCode Go
+chain and their own keys; never copy a MiniMax key to them.
 
 The first run creates the certificate and prints its fingerprint:
 
@@ -695,7 +782,10 @@ session, transport is the path the request takes to reach it.
   the peer hub's key it sets `X-Fluffle-Hop: 1` and `X-Fluffle-From`; the
   receiving hub serves with its own key and never routes or compacts again
   (`Hop >= 2` is refused). `X-Fluffle-Moved` marks a quota move so the hub
-  summarizes it. `X-Fluffle-Want-Served-By` asks a relay to report the serving
+  summarizes it. `X-Fluffle-Direct-Switch` marks a rate-limit switch whose
+  conversation keeps its representation; it always travels with
+  `X-Fluffle-Moved`, so an older hub still summarizes as before, and both are
+  stripped before an upstream or a client sees them. `X-Fluffle-Want-Served-By` asks a relay to report the serving
   node/hub, and `X-Fluffle-Served-By` carries its answer back to the entry node,
   which logs it and strips it before the response reaches the client.
   `X-Fluffle-Want-Placement` asks the owner hub for its placement result, and
@@ -725,29 +815,36 @@ earlier prefix to hide, so the body is forwarded unchanged instead of refused �
 a client-side compaction that shrinks the conversation is served, not stranded
 in a `503` loop. A first placement and a hub-peer egress are never summarized.
 
+A switch forced by a rate or allowance limit (burst or plan-spent `429`,
+OpenDesign five-hour block, weekly-full) is also never summarized when it
+crosses OpenCode and another provider: the conversation is forwarded as it
+stands. A cached summary is reused; a never-summarized conversation stays raw.
+This applies to the same-request retry, the next-turn re-placement and the in-
+request fallback after a peer `429`; other moves keep the fail-closed rule.
+
 ```json
 "compact": {
   "providers": [
     {
       "name": "minimax",
       "base": "https://api.minimaxi.com/v1",
-      "model": "MiniMax-M3.1-Flash",
+      "model": "DeepSeek-Flash",
       "key_file": "minimax.txt",
       "quota_floor": 0.2,
       "max_input_tokens": 500000
     },
     {
-      "name": "future",
-      "base": "https://future.example.com/v1",
-      "model": "future-model",
-      "key_file": "future.txt",
-      "quota_floor": 0.2,
+      "name": "open-design",
+      "base": "https://amr-link.open-design.ai/v1",
+      "model": "deepseek-v4.1-flash-1214",
+      "key_file": "open-design.key",
+      "quota_floor": 0,
       "max_input_tokens": 500000
     }
   ],
   "go_fallback": {
     "enabled": true,
-    "model": "hy4-flash",
+    "model": "deepseek-v4.1-flash",
     "max_input_tokens": 500000
   },
   "keep_recent": 8,
@@ -782,25 +879,33 @@ in a `503` loop. A first placement and a hub-peer egress are never summarized.
   hints and 256 moved/sent entries per session).
 - `providers` is an ordered chain, tried top to bottom. A provider is used only
   when its quota probe passes and its summary succeeds; the first success ends
-  the chain, so no later provider is contacted. Prepend a provider to make it
-  preferred.
-- Every hub uses the same MiniMax M3.1 Flash key. Create one key, write it as a
-  single line to `minimax.txt`, `chmod 0600` (or seal it, below), copy the same
-  content to every hub, and never commit it. Each hub's Go key stays only on
-  that machine. To rotate, issue a new MiniMax key, install it on every hub,
-  restart each hub (there is no hot reload), then revoke the old key.
+  the chain, so no later provider is contacted. The shipped hub chain is MiniMax
+  `DeepSeek-Flash` (probe, floor 0.2) → OpenDesign
+  `deepseek-v4.1-flash-1214` (no probe, floor 0; list it only on hubs that hold
+  `open-design.key`) → OpenCode Go `deepseek-v4.1-flash`. Prepend a provider to
+  make it preferred.
+- Hubs use MiniMax `DeepSeek-Flash` for compaction. Each hub that holds
+  the key uses the same MiniMax key: create one key, write it as a single line
+  to `minimax.txt`, `chmod 0600` (or seal it, below), copy the same content
+  only to the hubs, and never commit it. The laptop and node-c do not receive
+  the key and keep their OpenDesign → OpenCode Go traffic chain. Each hub's Go
+  key stays only on that machine. To rotate, issue a new MiniMax key, install it
+  on every hub, restart each hub (there is no hot reload), then revoke the old
+  key.
 - If every provider fails (low quota, HTTP error, empty content, timeout), the
-  hub falls back by default to its own Go key and `hy4-flash`. The summarized
-  conversation text is then sent to this hub's Go account: the startup log and
-  every fallback WARN say so, and `/status.compact.fallback` reports it. Set
-  `"go_fallback": {"enabled": false}` for strict privacy; a moved request is
-  then refused with `503` instead of reaching the Go account. The fallback uses
-  `go_fallback.max_input_tokens` and the hub's primary/first provider (the
-  legacy `provider` block, or `providers[0]` with its own `key_file` when the
-  hub uses a `providers` list) base URL, path prefix, auth header/scheme and
-  extra headers, and posts to
-  `<base_url><path_prefix>/v1/chat/completions` - the same path the edge uses
-  for a client's `/v1/chat/completions` request.
+  hub falls back by default to its own OpenCode Go key and
+  `deepseek-v4.1-flash`. The summarized conversation text is then sent to this
+  hub's Go account: the startup log and every fallback WARN say so, and
+  `/status.compact.fallback` reports it. Set `"go_fallback": {"enabled": false}`
+  for strict privacy; a moved request is then refused with `503` instead of
+  reaching the Go account. The fallback uses `go_fallback.max_input_tokens` and
+  the configured `opencode-go` provider's own base URL, path prefix, auth
+  header/scheme, extra headers and key — never the first provider's — and posts
+  to `<base_url><path_prefix>/v1/chat/completions`, the same path the edge uses
+  for a client's `/v1/chat/completions` request. A hub whose `providers` list
+  has no `opencode-go` entry disables the fallback rather than borrowing another
+  provider's route or key. An explicit legacy `go_fallback.model: "hy4-flash"`
+  is still honoured.
 - `cache_size` bounds that cache. When it is full the least recently used
   conversation is dropped, so memory does not grow with the number of
   conversations.

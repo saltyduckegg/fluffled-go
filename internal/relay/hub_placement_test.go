@@ -269,7 +269,7 @@ func TestHubPlacementBoundsAndDegradedState(t *testing.T) {
 	fp := newEdge(t, "entry", "http://entry.test").AccountFingerprint()
 	j := openHubPlacementJournal(path, hubID, testSalt, 2)
 	for _, id := range []string{"old", "middle", "next", "recent", "latest"} {
-		if _, err := j.reserve(id, "entry", fp, false, true); err != nil {
+		if _, err := j.reserve(id, "entry", fp, false, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -277,19 +277,19 @@ func TestHubPlacementBoundsAndDegradedState(t *testing.T) {
 	if entries, capacity, healthy := j.Snapshot(); entries != 2 || capacity != 2 || !healthy {
 		t.Fatalf("journal state = %d/%d healthy=%t", entries, capacity, healthy)
 	}
-	if _, err := j.reserve("old", "entry", fp, false, false); !errors.Is(err, errPlacementMove) {
+	if _, err := j.reserve("old", "entry", fp, false, false, false); !errors.Is(err, errPlacementMove) {
 		t.Fatalf("evicted record must compact or refuse, got %v", err)
 	}
-	if _, err := j.reserve("latest", "entry", fp, false, false); err != nil {
+	if _, err := j.reserve("latest", "entry", fp, false, false, false); err != nil {
 		t.Fatalf("kept record should continue on its account: %v", err)
 	}
-	if _, err := j.reserve("latest", "other", fp, false, false); !errors.Is(err, errPlacementMove) {
+	if _, err := j.reserve("latest", "other", fp, false, false, false); !errors.Is(err, errPlacementMove) {
 		t.Fatalf("recorded account must disallow different route: %v", err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.reserve("latest", "entry", fp, false, false); !errors.Is(err, errPlacementState) {
+	if _, err := j.reserve("latest", "entry", fp, false, false, false); !errors.Is(err, errPlacementState) {
 		t.Fatalf("missing file during an existing reservation = %v", err)
 	}
 	if j.healthy() {
@@ -326,23 +326,23 @@ func TestHubPlacementUndoKeepsOtherAttempts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "placement.jsonl")
 	j := openHubPlacementJournal(path, "hub-a", testSalt, 2)
 	fp := newEdge(t, "entry", "http://entry.test").AccountFingerprint()
-	undo, err := j.reserve("shared", "entry", fp, false, true)
+	undo, err := j.reserve("shared", "entry", fp, false, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.reserve("shared", "entry", fp, false, false); err != nil {
+	if _, err := j.reserve("shared", "entry", fp, false, false, false); err != nil {
 		t.Fatal(err)
 	}
 	undo()
 	if _, found := j.lookup("shared"); !found {
 		t.Fatal("a later attempt may already have reached the same account")
 	}
-	oldUndo, err := j.reserve("evicted", "entry", fp, false, true)
+	oldUndo, err := j.reserve("evicted", "entry", fp, false, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"other-a", "other-b", "evicted"} {
-		if _, err := j.reserve(id, "entry", fp, false, true); err != nil {
+		if _, err := j.reserve(id, "entry", fp, false, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -430,11 +430,11 @@ func TestHubPlacementRejectsTruncationAtRecordBoundary(t *testing.T) {
 	hubID := "hub-a"
 	fp := newEdge(t, "entry", "http://entry.test").AccountFingerprint()
 	j := OpenHubPlacementJournal(path, hubID, testSalt)
-	if _, err := j.reserve("previous", "entry", fp, false, true); err != nil {
+	if _, err := j.reserve("previous", "entry", fp, false, true, false); err != nil {
 		t.Fatal(err)
 	}
 	oldSize := j.size
-	if _, err := j.reserve("previous", "other", fp, true, false); err != nil {
+	if _, err := j.reserve("previous", "other", fp, true, false, false); err != nil {
 		t.Fatal(err)
 	}
 	reopened := OpenHubPlacementJournal(path, hubID, testSalt)
@@ -448,7 +448,7 @@ func TestHubPlacementRejectsTruncationAtRecordBoundary(t *testing.T) {
 	if reopened.healthy() {
 		t.Fatal("a complete-record truncation resurrected earlier raw placement proof")
 	}
-	if _, err := reopened.reserve("previous", "entry", fp, false, true); !errors.Is(err, errPlacementState) {
+	if _, err := reopened.reserve("previous", "entry", fp, false, true, false); !errors.Is(err, errPlacementState) {
 		t.Fatalf("reservation after truncation = %v", err)
 	}
 }
@@ -482,7 +482,7 @@ func TestHubPlacementRowWithoutAccountIsNoEvidence(t *testing.T) {
 		t.Fatal("journal is not healthy")
 	}
 	key := movedKey("s1", "conv1")
-	if _, err := j.reserve(key, "node-c", "", false, true); err != nil {
+	if _, err := j.reserve(key, "node-c", "", false, true, false); err != nil {
 		t.Fatalf("first placement reservation: %v", err)
 	}
 	entry, found := j.lookup(key)
@@ -492,7 +492,7 @@ func TestHubPlacementRowWithoutAccountIsNoEvidence(t *testing.T) {
 	if _, same := (&Hub{PlacementJournal: j}).restoredAccount(entry); same {
 		t.Fatal("a row without an account fingerprint reported a verified account")
 	}
-	if _, err := j.reserve(key, "node-c", "", false, false); err != nil {
+	if _, err := j.reserve(key, "node-c", "", false, false, false); err != nil {
 		t.Fatalf("a later turn was refused on a row without an account fingerprint: %v", err)
 	}
 }

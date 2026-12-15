@@ -239,7 +239,7 @@ func TestPeerEgressFailureFirstPlacementFallsBackHere(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("X-Opencode-Session", "sess")
-	h.serveTarget(rec, req, "sess", "conv", []byte(body), "peer", false, true, statusEntry{}, false, "", -1, nil)
+	h.serveTarget(rec, req, "sess", "conv", []byte(body), "peer", false, true, statusEntry{}, false, "", -1, nil, false)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d; want 200 from the hub key (body %s)", rec.Code, rec.Body.String())
@@ -275,7 +275,7 @@ func TestPeerEgressFailureMovedSummarizesHere(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("X-Opencode-Session", "sess")
-	h.serveTarget(rec, req, "sess", "conv", []byte(body), "peer", true, false, statusEntry{}, false, "", -1, nil)
+	h.serveTarget(rec, req, "sess", "conv", []byte(body), "peer", true, false, statusEntry{}, false, "", -1, nil, false)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d; want 200 after a summary (body %s)", rec.Code, rec.Body.String())
@@ -318,7 +318,7 @@ func TestSelfEgressFailureIsNotRemembered(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set("X-Opencode-Session", "sess")
 	req.Header.Set(edge.HeaderWantPlacement, "1")
-	h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "", false, true, statusEntry{}, false, "", -1, summary)
+	h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "", false, true, statusEntry{}, false, "", -1, summary, false)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d; want 503 (body %s)", rec.Code, rec.Body.String())
@@ -537,7 +537,7 @@ func TestKnownAffinityFailedPeerIsNotRemembered(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 		req.Header.Set("X-Opencode-Session", "sess")
-		h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "peer", false, true, statusEntry{}, false, "", -1, nil)
+		h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "peer", false, true, statusEntry{}, false, "", -1, nil, false)
 		return rec
 	}
 
@@ -594,7 +594,7 @@ func TestHubPeerMarked503StaysOneHop(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set("X-Opencode-Session", "sess")
-	h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "peer", false, true, statusEntry{}, false, "", -1, nil)
+	h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "peer", false, true, statusEntry{}, false, "", -1, nil, false)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d; want 200 after the local fallback", rec.Code)
@@ -640,7 +640,7 @@ func TestPeerNotServedWithoutEgressMarkerFallsBack(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set("X-Opencode-Session", "sess")
-	h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "peer", false, true, statusEntry{}, false, "", -1, nil)
+	h.serveTarget(rec, req, "sess", "conv", []byte(`{"model":"m"}`), "peer", false, true, statusEntry{}, false, "", -1, nil, false)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d; want 200 from the fallback (body %s)", rec.Code, rec.Body.String())

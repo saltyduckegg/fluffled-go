@@ -36,8 +36,9 @@ the node serves locally.
 | Context collapses (>50%) | that conversation compacted; the session stays on its account; the provider chain treats it as a cold point and re-evaluates provider priority |
 | A plan is spent (`429`) | the session may move to another account, or once to the other hub; with multiple providers the edge first cools the provider, retries the same buffered request on the next usable provider, and sticks the session there |
 | Burst rate limit (`rate_limit_error`) | with a multiple-provider chain it is handled like any upstream `429` (cooling, then fallback); with no usable next/last provider the upstream `429` is passed through after the cooldown is recorded |
+| Rate or allowance switch (OpenCode ↔ another provider) | the conversation is forwarded as it stands (a cached summary is reused, a never-summarized conversation stays raw) with no new summary and no `503`; later turns on the new account stay raw while it is usable. Every allowance signal counts: burst and plan-spent `429`, OpenDesign's five-hour block, and a weekly-full window |
 | Owner hub down/unhealthy | the node promotes the other hub, advances the epoch, and keeps the `Home`/`Served-By` hint; the old hub never reclaims |
-| A session moves | the receiving account gets a summary when one can be made; if every provider and the fallback fail, the request is refused with `503` and the original prefix is never forwarded |
+| A session moves for any other reason | the receiving account gets a summary when one can be made; if every provider and the fallback fail, the request is refused with `503` and the original prefix is never forwarded |
 
 Deadline pressure is `pace = (target − monthly used) / days until reset`. A node
 that must spend to reach `target` before its reset attracts traffic; one that is
@@ -79,6 +80,17 @@ earlier prefix to hide: it is forwarded as it is instead of being refused, which
 would strand the conversation. The old hub does not reclaim an existing session
 when it comes back; new sessions may pick it again.
 
+A rate or allowance switch is different from that move rule. When the old account
+is unusable because of a rate or allowance signal — a burst or plan-spent `429`,
+OpenDesign's five-hour block, or a weekly-full window — and the switch crosses
+OpenCode and another provider, the request is forwarded as it stands: a cached
+summary is reused, a never-summarized conversation stays raw, and no summariser
+runs. The same rule covers the node's same-request retry, a blocked local provider
+on the next turn, the hub's next-turn re-placement and its in-request fallback
+after a peer `429`. The internal `X-Fluffle-Direct-Switch` marker travels with
+`X-Fluffle-Moved`, so an older hub that ignores the new marker summarizes exactly
+as before; both are stripped before an upstream or a client sees them.
+
 The summary that stands in for a moved conversation is cached per conversation
 (up to a few prefixes each, LRU bounded by `compact.cache_size`), so later turns
 reuse it instead of calling the summariser again. A subagent has its own
@@ -98,14 +110,23 @@ new subagent. A legacy client without a conversation id falls back to the sessio
 id, so its move and placement state are session-level.
 
 The summariser is an ordered provider chain (`compact.providers` in the hub's
-configuration). Providers are tried in order with their own quota floor and
-input limit, and the first success ends the chain. If every provider fails, the
-hub falls back by default to its own OpenCode Go key and `hy4-flash`; that sends
-the summarized conversation text to the hub's Go account, which the startup and
-request logs warn about and `/status.compact` reports. Set
-`compact.go_fallback.enabled` to `false` to disable it. A moved request whose
-chain and fallback both fail is refused with `503`; the original prefix is never
-forwarded. The previous single-provider `compact` block is still accepted.
+configuration). A hub ships MiniMax `DeepSeek-Flash` (base
+`https://api.minimaxi.com/v1`, behind its five-hour quota probe), then
+OpenDesign `deepseek-v4.1-flash-1214` (base
+`https://amr-link.open-design.ai/v1`, `quota_floor: 0`, on hubs that hold its
+key), then the hub's own OpenCode Go account with model
+`deepseek-v4.1-flash`. Providers are tried in order with their own quota floor
+and input limit, and the first success ends the chain. If every provider fails,
+the hub falls back to its own OpenCode Go key and `deepseek-v4.1-flash`; that
+sends the summarized conversation text to the hub's Go account, which the startup
+and request logs warn about and `/status.compact` reports. Set
+`compact.go_fallback.enabled` to `false` to disable it. The fallback is bound to
+the configured `opencode-go` provider (its base, path, auth and key), never to
+whichever provider happens to be first; an explicit legacy
+`go_fallback.model: "hy4-flash"` is still honoured. A moved request whose chain
+and fallback both fail is refused with `503`; the original prefix is never
+forwarded. The raw-switch rule above is the exception. The previous
+single-provider `compact` block is still accepted.
 
 **Known limitation.** The node persists the affinity ids it has already placed
 in `session_state_file` (`session-state.jsonl` by default, a bounded FIFO of
@@ -186,15 +207,21 @@ usage endpoint/key, and optional model and cooldown:
 }
 ```
 
-`config.multi-provider.example.json` is the complete example (OpenDesign /
+`config.multi-provider.example.json` is the complete node example (OpenDesign /
 Open Design Go first, OpenCode Go fallback); `config.example.json` remains the legacy
-single-provider form. The legacy `provider` block plus top-level `key_file` is
-still valid and behaves as a one-provider chain. Setting `provider` (or the
-top-level `key_file`) together with `providers` is rejected at startup as
+single-provider form. `config.hub.example.json` shows the hub chain, where MiniMax
+is first: MiniMax `DeepSeek-Flash` (its own `minimax.txt`) → OpenDesign
+`deepseek-v4.1-flash-eco` (on hubs that hold `open-design.key`) → OpenCode Go.
+MiniMax is deployed on the hubs only; the laptop and node-c keep their
+OpenDesign → OpenCode Go chain and never receive the MiniMax key. The legacy
+`provider` block plus top-level `key_file` is still valid and behaves as a
+one-provider chain. Setting `provider` (or the top-level `key_file`) together
+with `providers` is rejected at startup as
 ambiguous. `providers[]` entries must each have a unique `name`, `base_url`,
 `session_header`, auth/usage fields as needed, and an existing local
 `key_file`. `providers` is accepted for both `node` and `hub` roles; hub
-compaction's `go_fallback` uses the first/primary provider's route settings.
+compaction's `go_fallback` uses the configured `opencode-go` provider's route
+settings and key, not the first provider's.
 Hub placement treats each configured provider deployment as its own placement
 account, as described below.
 
@@ -425,7 +452,9 @@ files still start with `trinity-key-v1`, and the passphrase variable is still
 
 On the wire, a relayed request is identified by the authenticated tunnel rather
 than by a synthetic header. Internal headers are `X-Fluffle-Moved` (a quota
-move), `X-Fluffle-Owner`/`Epoch`/`Home` (the session's owner and its failover
+move), `X-Fluffle-Direct-Switch` (a rate-limit switch that keeps the
+conversation's representation; it always travels with `X-Fluffle-Moved`),
+`X-Fluffle-Owner`/`Epoch`/`Home` (the session's owner and its failover
 generation), `X-Fluffle-Served-By`/`Want-Served-By` (the account that really
 served it), `X-Fluffle-Placement`/`Want-Placement` (the owner hub's placement
 result, sent only when the entry node asks for it), `X-Fluffle-Serve-Local` (the

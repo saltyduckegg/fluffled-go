@@ -114,16 +114,22 @@ func (c *Client) Quota(ctx context.Context) (Quota, error) {
 }
 
 // Summarize turns text into a brief. Thinking is disabled: a summary does not
-// need it, and the saved tokens matter.
+// need it, and the saved tokens matter. The MiniMax-specific thinking field is
+// sent only for the M3 models whose request contract defines it; the DeepSeek
+// models served by MiniMax and OpenDesign do not receive a vendor field they do
+// not document.
 func (c *Client) Summarize(ctx context.Context, text string) (string, error) {
-	body, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"model":      c.Model,
 		"max_tokens": 6000,
-		"thinking":   map[string]string{"type": thinkingMode(c.Model)},
 		"messages": []map[string]string{
 			{"role": "user", "content": text + "\n\n" + instruction},
 		},
-	})
+	}
+	if needsThinkingField(c.Model) {
+		payload["thinking"] = map[string]string{"type": thinkingMode(c.Model)}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
@@ -387,6 +393,14 @@ func failureClass(err error) string {
 		return "malformed response"
 	}
 	return "unavailable"
+}
+
+// needsThinkingField reports whether the model is a MiniMax M3 model whose
+// request contract defines the thinking field. Other summariser models (the
+// DeepSeek ones MiniMax and OpenDesign serve) get no vendor-specific field.
+func needsThinkingField(model string) bool {
+	lower := strings.ToLower(model)
+	return strings.Contains(lower, "minimax") || strings.Contains(lower, "m3")
 }
 
 // thinkingMode returns the value the configured model accepts. MiniMax-M3

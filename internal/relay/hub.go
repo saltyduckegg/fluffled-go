@@ -1589,6 +1589,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	hint := r.Header.Get(edge.HeaderServedBy)
 	home := r.Header.Get(edge.HeaderHome)
 	explicitMoved := edge.Moved(r.Header)
+	// A direct-switch marker says the account changed because of a rate or
+	// allowance limit; the conversation then keeps its current representation.
+	explicitDirect := edge.DirectSwitch(r.Header)
 	journalRequiresMove := false
 	sourceAccount := ""
 	if j := h.PlacementJournal; j != nil {
@@ -1633,7 +1636,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			}
 		}
 	}
-	if explicitMoved {
+	if explicitMoved && !explicitDirect {
+		// A direct switch does not mark the conversation moved: its later turns
+		// stay raw while the new account is usable.
 		h.markMoved(session, conversation)
 	}
 	// Once an existing conversation has changed accounts, every later turn is
@@ -1665,6 +1670,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	if hint != "" {
 		oldPace := -1.0
 		excludedHint := ""
+		hintAllowance := false
 		hintRaw, hintDisplay, hintProv, hintCanon := h.parseAccountID(hint)
 		// Serve-local grant when the hint names an account on the request
 		// source. The grant carries the provider hint so the source node serves
@@ -1689,6 +1695,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				}
 				if reason != "" {
 					log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hintDisplay, reason)
+					hintAllowance = hintAllowance || acct.allowanceLimited
 				}
 			}
 		}
@@ -1707,8 +1714,9 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				}
 				if reason != "" {
 					log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hintDisplay, reason)
+					hintAllowance = hintAllowance || acct.allowanceLimited
 				} else {
-					served, why := h.serveHere(w, r, session, conversation, body, selfMoved, nil, hintProv)
+					served, why := h.serveHere(w, r, session, conversation, body, selfMoved, nil, false, hintProv)
 					if served {
 						if selfMoved {
 							h.markMoved(session, conversation)
@@ -1724,7 +1732,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			} else {
 				// An unknown legacy status is not proof of a bad account; keep
 				// the old hint behavior.
-				served, why := h.serveHere(w, r, session, conversation, body, selfMoved, nil)
+				served, why := h.serveHere(w, r, session, conversation, body, selfMoved, nil, false)
 				if served {
 					if selfMoved {
 						h.markMoved(session, conversation)
@@ -1746,9 +1754,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 					// the same reason instead of serving a session on an
 					// account nothing knows enough about.
 					log.Printf("hub: place %s not kept %s reason=%s", sessionFields(session, conversation), hintDisplay, reason)
+					hintAllowance = hintAllowance || acct.allowanceLimited
 				} else {
 					hintMoved := moved || (maybe != "" && !h.sameAccount(maybe, hintCanon))
-					handled, sent, why := h.servePeer(w, r, session, conversation, body, hintRaw, hintMoved, e.role == config.KindHub, nil, hintProv)
+					handled, sent, why := h.servePeer(w, r, session, conversation, body, hintRaw, hintMoved, e.role == config.KindHub, nil, false, hintProv)
 					if handled {
 						if sent {
 							if hintMoved {
@@ -1784,10 +1793,11 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				}
 			}
 		}
-		// The serving account is gone or unusable: summarize before another
-		// key sees the prefix. Do not mark the move yet: if placement is
-		// refused, no account has served and the old account keeps its
-		// affinity.
+		// The serving account is gone or unusable. A rate-limit switch between
+		// OpenCode and another provider is forwarded as it stands; every other
+		// cause summarizes before another key sees the prefix. Do not mark the
+		// move yet: if placement is refused, no account has served and the old
+		// account keeps its affinity.
 		if r.Context().Err() != nil {
 			// The caller left during the lookup: an unreachable status is not
 			// proof that the account is gone, so keep its affinity.
@@ -1803,7 +1813,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		if excludedHint != "" {
 			exclude = append(exclude, excludedHint)
 		}
-		h.placeMoved(w, r, session, conversation, body, source, hintCanon, true, oldPace, exclude...)
+		h.placeMoved(w, r, session, conversation, body, source, hintCanon, true, oldPace, hintAllowance || explicitDirect, exclude...)
 		return
 	}
 
@@ -1833,7 +1843,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		if previouslyMoved || (home != "" && home != h.SelfID()) {
 			h.forget(affinityKey)
 		}
-		h.placeMoved(w, r, session, conversation, body, source, old, oldKnown, -1)
+		h.placeMoved(w, r, session, conversation, body, source, old, oldKnown, -1, explicitDirect)
 		return
 	}
 
@@ -1858,11 +1868,13 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		}
 		// The hub already placed this conversation, but the node sent no serving
 		// hint. Re-placing it on a different account is a move: summarize (or
-		// refuse) before another account sees the raw prefix.
+		// refuse) before another account sees the raw prefix. A direct marker
+		// that crosses the OpenCode boundary keeps the conversation instead.
 		// A new conversation under a known affinity is still a first placement:
 		// only the session-level target change is not enough to call it moved.
 		fromName, fromPace := h.oldSide(prev, true, -1, p)
 		targetMoved := moved || (!h.sameAccount(prev, p.Account) && !newConversation) || (maybe != "" && !h.sameAccount(maybe, p.Account))
+		direct := explicitDirect && crossesOpencodeSwitch(prev, p.Account)
 		var summary *placementSummary
 		if !p.Kept {
 			kind := placementKindFirst
@@ -1876,7 +1888,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				summary = h.moveSummaryFor(kind, p, fromName, fromPace, summary.Selected.ID, p.Pace, moveReason)
 			}
 		}
-		h.serveTarget(w, r, session, conversation, body, p.Node, targetMoved, newConversation && !moved, p.Self, p.SelfOK, fromName, fromPace, summary, p.Provider)
+		h.serveTarget(w, r, session, conversation, body, p.Node, targetMoved, newConversation && !moved, p.Self, p.SelfOK, fromName, fromPace, summary, direct, p.Provider)
 		return
 	}
 
@@ -1919,11 +1931,11 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	}
 	fromName, fromPace := h.oldSide("", false, -1, p)
 	firstMoved := moved || (maybe != "" && !h.sameAccount(maybe, p.Account))
-	h.serveTarget(w, r, session, conversation, body, p.Node, firstMoved, true, p.Self, p.SelfOK, fromName, fromPace, h.placementSummaryFor(placementKindFirst, p, ""), p.Provider)
+	h.serveTarget(w, r, session, conversation, body, p.Node, firstMoved, true, p.Self, p.SelfOK, fromName, fromPace, h.placementSummaryFor(placementKindFirst, p, ""), false, p.Provider)
 }
 
 func (h *Hub) grantPlacementLocal(w http.ResponseWriter, r *http.Request, session, conversation, placementKey, fingerprint string, p placement) {
-	if _, ok := h.reservePlacement(w, r.Context(), session, conversation, p.Node, p.Provider, fingerprint, false); !ok {
+	if _, ok := h.reservePlacement(w, r.Context(), session, conversation, p.Node, p.Provider, fingerprint, false, false); !ok {
 		return
 	}
 	h.remember(placementKey, storedAffinity(p.Account, h.SelfID()))
@@ -1953,10 +1965,13 @@ func (h *Hub) grantPlacementLocal(w http.ResponseWriter, r *http.Request, sessio
 }
 
 // placeMoved places an existing session that must leave its previous account.
-// The prefix is summarized first; if that is impossible the request is refused.
-// oldKnown is false when the previous serving account is not known. exclude
-// names accounts that must not be drawn (an account that just failed to serve).
-func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source, old string, oldKnown bool, oldPace float64, exclude ...string) {
+// The prefix is summarized first; a rate-limit switch between OpenCode and
+// another provider is forwarded as it stands instead. If that is impossible the
+// request is refused. oldKnown is false when the previous serving account is not
+// known. allowance reports that the move is forced by a rate or allowance
+// signal. exclude names accounts that must not be drawn (an account that just
+// failed to serve).
+func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source, old string, oldKnown bool, oldPace float64, allowance bool, exclude ...string) {
 	if r.Context().Err() != nil {
 		// The caller is gone; do not record a move it did not ask for.
 		return
@@ -1971,17 +1986,32 @@ func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conver
 		// log a move that did not happen.
 		return
 	}
-	oldName, oldPace, summary := h.logNodeMove(session, conversation, old, oldKnown, oldPace, p, "serving account moved")
-	h.serveTarget(w, r, session, conversation, body, p.Node, true, false, p.Self, p.SelfOK, oldName, oldPace, summary, p.Provider)
+	oldAccount := old
+	if !oldKnown {
+		oldAccount = ""
+	} else if oldAccount == "" {
+		// Home naming this hub with no affinity record means the hub itself
+		// served: its own key is the OpenCode Go account.
+		oldAccount = h.SelfID()
+	}
+	direct := allowance && crossesOpencodeSwitch(oldAccount, p.Account)
+	moveReason := "serving account moved"
+	if direct {
+		moveReason = "rate-limit switch"
+	}
+	oldName, oldPace, summary := h.logNodeMove(session, conversation, old, oldKnown, oldPace, p, moveReason)
+	h.serveTarget(w, r, session, conversation, body, p.Node, true, false, p.Self, p.SelfOK, oldName, oldPace, summary, direct, p.Provider)
 }
 
 // serveTarget sends to the chosen account. If that peer fails, an existing
 // session is moved (compressed) and a first placement may be served by the
 // hub's own key without compaction; neither case may forward the raw prefix to
-// a different account. self is this hub's status already read for the
-// placement, when the caller has it; from and fromPace are the old account of
-// the move this placement replaces, for the refusal outcome line.
-func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool, self statusEntry, selfOK bool, from string, fromPace float64, summary *placementSummary, provider ...string) {
+// a different account. A direct rate-limit switch between OpenCode and another
+// provider is the exception: it forwards the conversation as it stands.
+// self is this hub's status already read for the placement, when the caller has
+// it; from and fromPace are the old account of the move this placement replaces,
+// for the refusal outcome line.
+func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, target string, moved, first bool, self statusEntry, selfOK bool, from string, fromPace float64, summary *placementSummary, direct bool, provider ...string) {
 	if r.Context().Err() != nil {
 		// The caller is gone; a placement now would only record a move.
 		return
@@ -2000,11 +2030,11 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 		accountStored = node + "/" + targetProvider
 	}
 	if target == "" {
-		served, why := h.serveHere(w, r, session, conversation, body, moved, summary, targetProvider)
+		served, why := h.serveHere(w, r, session, conversation, body, moved && !direct, summary, direct, targetProvider)
 		if served {
 			// Mark only once this account has actually served the request. A
 			// refused placement leaves the old affinity intact.
-			if moved && from != h.SelfID() {
+			if moved && !direct && from != h.SelfID() {
 				h.markMoved(session, conversation)
 			}
 			h.remember(placement, accountStored)
@@ -2027,13 +2057,13 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	l := h.links[target]
 	h.mu.Unlock()
 	hubPeer := l != nil && l.kind == config.KindHub
-	handled, sent, reason := h.servePeer(w, r, session, conversation, body, target, moved, hubPeer, summary, targetProvider)
+	handled, sent, reason := h.servePeer(w, r, session, conversation, body, target, moved && !direct, hubPeer, summary, direct, targetProvider)
 	if handled {
 		if sent {
 			// The peer wrote a response, so it is the account that served.
 			// Mark the move before the request ends: bytes may have reached the
 			// peer even if its response later fails.
-			if moved {
+			if moved && !direct {
 				h.markMoved(session, conversation)
 			}
 			h.remember(placement, accountStored)
@@ -2050,7 +2080,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	// The peer was in the pool a moment ago but did not serve. It may still
 	// have received the request (a transport error or a rate limit), so a
 	// moved conversation is marked before the fallback can refuse.
-	if moved && sent {
+	if moved && !direct && sent {
 		h.markMoved(session, conversation)
 	}
 	// Drop its cached status so a later placement does not pick it again.
@@ -2117,18 +2147,22 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	// seen this conversation, the fallback must summarize even when the failed
 	// target was the recorded account: only that same account may stay raw.
 	maybe := h.maybeServed(session, conversation)
-	summarized := !(first && !sent && !moved) || (maybe != "" && h.SelfID() != maybe)
-	if !summarized {
-		// No account has seen this conversation yet: the hub's own key is a
-		// safe first placement and needs no summary.
-		served, why = h.serveHere(w, r, session, conversation, body, false, fallback, fallbackProvider)
-	} else {
-		// The session already has a serving account, or the peer may have
-		// received the prefix before failing (a transport error or a 429).
-		// Serving here is a move either way: prepare must summarize it or
-		// refuse with 503.
-		served, why = h.serveHere(w, r, session, conversation, body, true, fallback, fallbackProvider)
+	summarize := !(first && !sent && !moved) || (maybe != "" && h.SelfID() != maybe)
+	// A plan-spent 429 on the chosen account is a rate-limit switch. When it
+	// crosses the OpenCode boundary, the fallback forwards the conversation as
+	// it stands instead of summarizing it.
+	fallbackDirect := false
+	if reason == "peer rate limited" {
+		newAccount := fallbackAccount
+		if newAccount == "" {
+			newAccount = h.SelfID()
+		}
+		fallbackDirect = crossesOpencodeSwitch(accountStored, newAccount)
 	}
+	if fallbackDirect {
+		summarize = false
+	}
+	served, why = h.serveHere(w, r, session, conversation, body, summarize, fallback, fallbackDirect, fallbackProvider)
 	// Log the fallback at its outcome: a 503 is not a completed transition.
 	if !served {
 		if why == "" {
@@ -2142,7 +2176,7 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	}
 	// Only a successful serve marks the move and records this hub as the
 	// session's account. A refused fallback leaves both untouched.
-	if summarized {
+	if summarize {
 		h.markMoved(session, conversation)
 	}
 	h.remember(placement, fallbackAccount)
@@ -2219,7 +2253,7 @@ func (w *serveWriter) Flush() {
 // can log the real cause. The placement header is set by the writer wrapper
 // after the edge strips the internal headers from the response it writes, and
 // is withheld when the edge reports a local egress failure.
-func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool, summary *placementSummary, provider ...string) (served bool, reason string) {
+func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, moved bool, summary *placementSummary, direct bool, provider ...string) (served bool, reason string) {
 	prov := ""
 	if len(provider) > 0 {
 		prov = provider[0]
@@ -2228,7 +2262,7 @@ func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, convers
 	if !ok {
 		return false, "prepare refused"
 	}
-	undo, allowed := h.reservePlacement(w, r.Context(), session, conversation, h.SelfID(), prov, h.edge.AccountFingerprint(), moved)
+	undo, allowed := h.reservePlacement(w, r.Context(), session, conversation, h.SelfID(), prov, h.edge.AccountFingerprint(), moved, direct)
 	if !allowed {
 		return false, "placement state refused"
 	}
@@ -2237,6 +2271,7 @@ func (h *Hub) serveHere(w http.ResponseWriter, r *http.Request, session, convers
 	clone.Header = r.Header.Clone()
 	clone.Header.Del(edge.HeaderMoved)
 	clone.Header.Del(edge.LegacyHeaderMoved)
+	clone.Header.Del(edge.HeaderDirectSwitch)
 	if prov != "" {
 		clone.Header.Set(edge.HeaderProviderHint, prov)
 	} else {
@@ -2288,7 +2323,7 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 		// The sending hub owns the placement decision. The terminal envelope
 		// cannot prove that a later raw request is safe on this account.
 		var ok bool
-		undo, ok = h.reservePlacement(w, r.Context(), session, conversation, "", "", "", true)
+		undo, ok = h.reservePlacement(w, r.Context(), session, conversation, "", "", "", true, false)
 		if !ok {
 			return
 		}
@@ -2297,6 +2332,7 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 	clone.Header = r.Header.Clone()
 	clone.Header.Del(edge.HeaderMoved)
 	clone.Header.Del(edge.LegacyHeaderMoved)
+	clone.Header.Del(edge.HeaderDirectSwitch)
 	if h.PlacementJournal == nil {
 		h.edge.ServeHTTP(w, clone)
 		return
@@ -2313,7 +2349,7 @@ func (h *Hub) serveDirect(w http.ResponseWriter, r *http.Request, source string)
 // is not. handled reports that a response was written; sent reports that the
 // request may have reached the peer (so its account may have seen the prefix).
 // reason says why the peer did not serve, for a caller's fallback line.
-func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool, summary *placementSummary, provider ...string) (handled, sent bool, reason string) {
+func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, id string, moved, hubPeer bool, summary *placementSummary, direct bool, provider ...string) (handled, sent bool, reason string) {
 	prov := ""
 	if len(provider) > 0 {
 		prov = provider[0]
@@ -2342,6 +2378,7 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 	copyHeader(req.Header, r.Header)
 	req.Header.Del(edge.HeaderMoved)
 	req.Header.Del(edge.LegacyHeaderMoved)
+	req.Header.Del(edge.HeaderDirectSwitch)
 	if prov != "" {
 		req.Header.Set(edge.HeaderProviderHint, prov)
 	} else {
@@ -2358,7 +2395,7 @@ func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request, session, convers
 	}
 	edge.StripHopByHop(req.Header)
 
-	undo, ok := h.reservePlacement(w, r.Context(), session, conversation, id, prov, l.accountFP, moved)
+	undo, ok := h.reservePlacement(w, r.Context(), session, conversation, id, prov, l.accountFP, moved, direct)
 	if !ok {
 		return true, false, "placement state refused"
 	}

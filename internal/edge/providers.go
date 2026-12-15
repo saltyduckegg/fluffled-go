@@ -30,6 +30,11 @@ const (
 // OpenDesign deployment for special placement and the five-hour block.
 const OpenDesignProviderName = "open-design"
 
+// OpencodeProviderName is the configured provider name that identifies the
+// OpenCode Go account. A rate-limit switch between OpenCode and another
+// provider is forwarded raw; switches between two other providers are not.
+const OpencodeProviderName = "opencode-go"
+
 // providerSessionCap bounds the per-session provider stickiness table.
 const providerSessionCap = 8192
 

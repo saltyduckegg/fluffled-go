@@ -357,9 +357,11 @@ var (
 )
 
 // reserve persists possible exposure before dispatch. Other attempts can only
-// reuse the same authenticated account or explicitly ask for a summarized move.
-// For a proven pre-dispatch refusal the caller may undo this attempt's reservation.
-func (j *HubPlacementJournal) reserve(key, target, fingerprint string, moved, first bool, provider ...string) (func(), error) {
+// reuse the same authenticated account, explicitly ask for a summarized move,
+// or declare a direct (rate-limit) switch that keeps the conversation's current
+// representation. For a proven pre-dispatch refusal the caller may undo this
+// attempt's reservation.
+func (j *HubPlacementJournal) reserve(key, target, fingerprint string, moved, first, direct bool, provider ...string) (func(), error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.err != nil || key == "" {
@@ -375,7 +377,7 @@ func (j *HubPlacementJournal) reserve(key, target, fingerprint string, moved, fi
 	// A row with no account is no evidence: it was written for a peer that
 	// announced no account fingerprint. The attempt names the account now, and
 	// the append below rewrites the row, so it is not a change to refuse.
-	if !moved && ((!found && !first) || (found && old.account != "" && (account == "" || old.account != account))) {
+	if !moved && !direct && ((!found && !first) || (found && old.account != "" && (account == "" || old.account != account))) {
 		return nil, errPlacementMove
 	}
 	if moved {
@@ -494,7 +496,7 @@ func (h *Hub) restoredPlacementAccount(ctx context.Context, entry placementJourn
 	return "", false
 }
 
-func (h *Hub) reservePlacement(w http.ResponseWriter, ctx context.Context, session, conversation, target, provider, fingerprint string, moved bool) (func(), bool) {
+func (h *Hub) reservePlacement(w http.ResponseWriter, ctx context.Context, session, conversation, target, provider, fingerprint string, moved, direct bool) (func(), bool) {
 	if ctx.Err() != nil {
 		return nil, false
 	}
@@ -502,7 +504,7 @@ func (h *Hub) reservePlacement(w http.ResponseWriter, ctx context.Context, sessi
 		return func() {}, true
 	}
 	first, _ := ctx.Value(firstPlacementContext{}).(bool)
-	undo, err := h.PlacementJournal.reserve(movedKey(session, conversation), target, fingerprint, moved, first, provider)
+	undo, err := h.PlacementJournal.reserve(movedKey(session, conversation), target, fingerprint, moved, first, direct, provider)
 	switch {
 	case errors.Is(err, errPlacementMove):
 		refuseMoved(w, "hub placement changed; retry the conversation")

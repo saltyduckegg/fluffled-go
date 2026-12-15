@@ -48,6 +48,10 @@ type hubAccount struct {
 	// Its status carries no quota metrics, so placement draws it at the floor
 	// weight instead of borrowing another provider's pace.
 	usageUnknown bool
+	// allowanceLimited marks an account made unusable by a rate or allowance
+	// signal (429 cooldown, weekly-full, plan-spent block). A switch off such an
+	// account is forwarded raw.
+	allowanceLimited bool
 }
 
 // splitAccountID splits "node/provider" at the first slash.
@@ -56,6 +60,48 @@ func splitAccountID(account string) (node, provider string) {
 		return account[:i], account[i+1:]
 	}
 	return account, ""
+}
+
+// accountIsOpencode reports whether an account id names the OpenCode Go route.
+// A node or hub id with no provider segment is this deployment's OpenCode Go
+// account (the legacy single-provider form). known is false for an empty or
+// explicitly unknown account, where no switch direction can be proven.
+func accountIsOpencode(account string) (opencode, known bool) {
+	if account == "" || account == "unknown" {
+		return false, false
+	}
+	node, prov := splitAccountID(account)
+	if node == "" && prov == "" {
+		return false, false
+	}
+	if prov == "" {
+		return true, true
+	}
+	return prov == edge.OpencodeProviderName, true
+}
+
+// crossesOpencodeSwitch reports whether a switch between two accounts crosses
+// the OpenCode/non-OpenCode boundary in either direction. Switches between two
+// non-OpenCode providers, and switches whose old or new account is unknown, do
+// not qualify: those keep today's summarize-or-refuse behavior.
+func crossesOpencodeSwitch(oldAccount, newAccount string) bool {
+	oldOpencode, oldKnown := accountIsOpencode(oldAccount)
+	newOpencode, newKnown := accountIsOpencode(newAccount)
+	if !oldKnown || !newKnown {
+		return false
+	}
+	return oldOpencode != newOpencode
+}
+
+// providerLimitedByAllowance reports whether a provider status entry describes
+// a rate or allowance limit: a 429 cooldown, a weekly-full window, or a
+// plan-spent/blocked reason.
+func providerLimitedByAllowance(ps providerStatusEntry) bool {
+	switch ps.Reason {
+	case "rate_limited", "weekly_full", "open_design_blocked":
+		return true
+	}
+	return ps.Cooling || ps.WeeklyFull || ps.Blocked
 }
 
 // parseAccountID parses a node-level id or provider account id for this hub.
@@ -230,6 +276,7 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 		}
 		acct.Status = st
 		sharedBlocked, _ := h.openDesignAccountBlock(id)
+		allowance := sharedBlocked || ps.Blocked || providerLimitedByAllowance(ps)
 		reason := ""
 		switch {
 		case e.draining:
@@ -252,6 +299,7 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 		}
 		acct.Reason = reason
 		acct.Usable = reason == ""
+		acct.allowanceLimited = reason != "" && allowance
 		entry := e
 		entry.s = st
 		entry.providers = nil
@@ -283,6 +331,7 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 	}
 	acct.Status = st
 	acct.usageUnknown = !ownSnapshot
+	allowance := providerLimitedByAllowance(ps)
 	reason := ""
 	// Only node-wide conditions come from the node entry; freshness and
 	// headroom are checked from this provider's own state below.
@@ -306,6 +355,7 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 	}
 	acct.Reason = reason
 	acct.Usable = reason == ""
+	acct.allowanceLimited = reason == "unusable" && allowance
 	entry := e
 	entry.s = st
 	entry.providers = nil

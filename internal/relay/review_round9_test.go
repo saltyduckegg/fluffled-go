@@ -272,7 +272,7 @@ func TestLocalFallbackStoresProviderAffinityAndKeepsTurn(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
 	req.Header.Set("X-Opencode-Session", "sess-fallback")
-	h.serveTarget(rec, req, "sess-fallback", "conv-fallback", body, "peer", false, true, statusEntry{}, false, "", -1, nil, "open-design")
+	h.serveTarget(rec, req, "sess-fallback", "conv-fallback", body, "peer", false, true, statusEntry{}, false, "", -1, nil, false, "open-design")
 
 	if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"open-design"}` {
 		t.Fatalf("fallback response = %d %q; want 200 from hub-a/open-design", rec.Code, rec.Body.String())
@@ -317,7 +317,7 @@ func TestLocalFallbackSkipsBlockedOpenDesignAndKeepsOpenCode(t *testing.T) {
 	body := `{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("X-Opencode-Session", "sess-fallback-oc")
-	h.serveTarget(rec, req, "sess-fallback-oc", "conv-fallback-oc", []byte(body), "peer", false, true, statusEntry{}, false, "", -1, nil, "open-design")
+	h.serveTarget(rec, req, "sess-fallback-oc", "conv-fallback-oc", []byte(body), "peer", false, true, statusEntry{}, false, "", -1, nil, false, "open-design")
 
 	if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
 		t.Fatalf("blocked-OpenDesign fallback = %d %q; want opencode-go", rec.Code, rec.Body.String())

@@ -718,8 +718,15 @@ func TestCompactLegacyProvider(t *testing.T) {
 	if g.Enabled == nil || !*g.Enabled {
 		t.Fatal("omitted go_fallback is not enabled")
 	}
-	if g.Model != "hy4-flash" || g.MaxInput != 500_000 {
+	if g.Model != "deepseek-v4.1-flash" || g.MaxInput != 500_000 {
 		t.Fatalf("go fallback defaults = %+v", g)
+	}
+
+	// An explicit legacy model is honoured, not silently overridden.
+	c.GoFallback = &GoFallback{Model: "hy4-flash"}
+	c.applyDefaults()
+	if g := c.EffectiveGoFallback(); g.Model != "hy4-flash" {
+		t.Fatalf("explicit legacy go fallback model = %q; want hy4-flash", g.Model)
 	}
 
 	disabled := false
@@ -963,6 +970,86 @@ func TestMultiProviderConfigAcceptedForHubRole(t *testing.T) {
 	}
 	if c.Role != "hub" || len(c.ResolvedProviders()) != 2 {
 		t.Fatalf("hub config = role %q providers %d", c.Role, len(c.ResolvedProviders()))
+	}
+}
+
+func TestMiniMaxHubProviderChain(t *testing.T) {
+	dir := t.TempDir()
+	minimaxKey := writeKeyFile(t, dir, "minimax.txt", "minimax-key\n")
+	odKey := writeKeyFile(t, dir, "open-design.key", "od-key\n")
+	goKey := writeKeyFile(t, dir, "opencode-go.key", "go-key\n")
+
+	template := `{
+		"id": "hub-a", "role": "hub", "listen": "127.0.0.1:0",
+		"forward_listen": "0.0.0.0:0",
+		"session_salt": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		"providers": [
+			{"name": "minimax", "base_url": "%BASE%", "path_prefix": "%PREFIX%",
+			 "session_header": "X-Opencode-Session", "request_encoding": "auto",
+			 "auth_header": "Authorization", "auth_scheme": "Bearer",
+			 "key_file": "%MINIMAX%", "model": "DeepSeek-Flash"},
+			{"name": "open-design", "base_url": "https://amr-link.open-design.ai",
+			 "session_header": "X-Opencode-Session", "request_encoding": "auto",
+			 "auth_header": "Authorization", "auth_scheme": "Bearer",
+			 "key_file": "%OD%", "model": "deepseek-v4.1-flash-eco"},
+			{"name": "opencode-go", "base_url": "https://opencode.ai", "path_prefix": "/inference/go/openai",
+			 "session_header": "X-Opencode-Session", "request_encoding": "auto",
+			 "usage_url": "/inference/go/v1/usage", "usage_key": "opencode",
+			 "auth_header": "Authorization", "auth_scheme": "Bearer",
+			 "key_file": "%GO%"}
+		]
+	}`
+	escape := func(s string) string { return strings.ReplaceAll(s, `\`, `\\`) }
+	write := func(t *testing.T, base, prefix string) string {
+		t.Helper()
+		body := strings.NewReplacer(
+			"%BASE%", base, "%PREFIX%", prefix, "%MINIMAX%", escape(minimaxKey),
+			"%OD%", escape(odKey), "%GO%", escape(goKey),
+		).Replace(template)
+		path := filepath.Join(t.TempDir(), "hub.json")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	c, err := Load(write(t, "https://api.minimaxi.com", ""))
+	if err != nil {
+		t.Fatalf("MiniMax hub config: %v", err)
+	}
+	providers := c.ResolvedProviders()
+	if len(providers) != 3 || providers[0].Name != "minimax" ||
+		providers[1].Name != "open-design" || providers[2].Name != "opencode-go" {
+		t.Fatalf("provider order = %+v; want minimax, open-design, opencode-go", providers)
+	}
+	mini := providers[0]
+	if mini.BaseURL != "https://api.minimaxi.com" || mini.PathPrefix != "" ||
+		mini.Model != "DeepSeek-Flash" || mini.AuthHeader != "Authorization" ||
+		mini.AuthScheme != "Bearer" || mini.RequestEncoding != "auto" ||
+		mini.CooldownSeconds <= 0 || mini.KeyFile != minimaxKey {
+		t.Fatalf("minimax provider = %+v", mini)
+	}
+	// The client's OpenAI path already carries /v1; adding it as a prefix would
+	// double the segment. The observable URL is the MiniMax chat endpoint.
+	if target := mini.BaseURL + mini.PathPrefix + "/v1/chat/completions"; target != "https://api.minimaxi.com/v1/chat/completions" {
+		t.Fatalf("minimax request URL = %q", target)
+	}
+
+	// A base URL with a path is rejected naming the provider entry.
+	if _, err := Load(write(t, "https://api.minimaxi.com/v1", "")); err == nil || !strings.Contains(err.Error(), "providers[0].base_url") {
+		t.Fatalf("path-prefixed base error = %v; want providers[0].base_url", err)
+	}
+	// A missing MiniMax key file fails naming its provider entry.
+	missing := write(t, "https://api.minimaxi.com", "")
+	raw, err := os.ReadFile(missing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(missing, []byte(strings.ReplaceAll(string(raw), escape(minimaxKey), escape(filepath.Join(dir, "absent.txt")))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(missing); err == nil || !strings.Contains(err.Error(), `providers[0].key_file ("minimax")`) {
+		t.Fatalf("missing minimax key error = %v", err)
 	}
 }
 

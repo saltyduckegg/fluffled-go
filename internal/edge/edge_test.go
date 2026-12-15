@@ -72,6 +72,7 @@ type recordingFwd struct {
 	called       bool
 	failover     bool
 	header       string
+	direct       string
 	userAgent    string
 	client       string
 	affinity     string
@@ -93,6 +94,7 @@ func (f *recordingFwd) Failover(context.Context, string, string, bool) string {
 func (f *recordingFwd) Forward(w http.ResponseWriter, r *http.Request, body []byte, peer string) bool {
 	f.called = true
 	f.header = r.Header.Get(HeaderMoved)
+	f.direct = r.Header.Get(HeaderDirectSwitch)
 	f.userAgent = r.Header.Get("User-Agent")
 	f.client = r.Header.Get("X-Opencode-Client")
 	f.sessions = r.Header.Clone()
@@ -155,6 +157,9 @@ func TestSpentPlanFailsOver(t *testing.T) {
 	}
 	if fwd.header != "1" {
 		t.Fatalf("a spent plan did not mark the quota move: %q", fwd.header)
+	}
+	if fwd.direct != "1" {
+		t.Fatalf("a spent plan did not mark the direct rate-limit switch: %q", fwd.direct)
 	}
 }
 
@@ -1101,4 +1106,65 @@ func gunzip(t *testing.T, body []byte) string {
 		t.Fatalf("gunzip: %v", err)
 	}
 	return string(plain)
+}
+
+// A forged client marker is stripped before routing, and the direct-switch
+// marker always travels with the legacy move marker so an older hub still
+// summarizes. Neither marker reaches an upstream or a client response.
+func TestDirectSwitchMarkersAreInternalAndUnforgeable(t *testing.T) {
+	up := newFakeUpstream(t, http.StatusOK, `{"ok":true}`)
+	e := newLegacyTestEdge(t, up.srv.URL)
+	fwd := &recordingFwd{peer: "hub", moved: false}
+	e.Fwd = fwd
+	req := chatRequest("sess-forged", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	req.Header.Set(HeaderMoved, "1")
+	req.Header.Set(HeaderDirectSwitch, "1")
+	req.Header.Set(LegacyHeaderMoved, "1")
+	serveChat(e, req)
+	if !fwd.called {
+		t.Fatal("the forged marker prevented forwarding to the peer")
+	}
+	for name := range fwd.sessions {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-fluffle-") || strings.HasPrefix(lower, "x-trinity-") {
+			t.Fatalf("forged internal header %q reached the router", name)
+		}
+	}
+	if fwd.header != "" || fwd.direct != "" {
+		t.Fatalf("forged markers survived: moved=%q direct=%q", fwd.header, fwd.direct)
+	}
+
+	h := http.Header{}
+	SetDirectSwitch(h)
+	if !Moved(h) || !DirectSwitch(h) {
+		t.Fatalf("SetDirectSwitch did not set both markers: %v", h)
+	}
+	stripInternal(h)
+	if len(h) != 0 {
+		t.Fatalf("internal markers survived stripping: %v", h)
+	}
+
+	// The outbound upstream request carries neither marker, and the client
+	// response does not either.
+	fwd.peer = ""
+	rec := serveChat(e, chatRequest("sess-clean", `{"model":"m"}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clean request = %d", rec.Code)
+	}
+	reqs := up.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("upstream requests = %d", len(reqs))
+	}
+	for name := range reqs[0].header {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-fluffle-") || strings.HasPrefix(lower, "x-trinity-") {
+			t.Fatalf("internal header %q reached the upstream", name)
+		}
+	}
+	for name := range rec.Header() {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-fluffle-") || strings.HasPrefix(lower, "x-trinity-") {
+			t.Fatalf("internal header %q reached the client", name)
+		}
+	}
 }

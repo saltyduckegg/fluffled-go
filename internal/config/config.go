@@ -86,8 +86,9 @@ const (
 	DefaultCompactMaxInput   = 500_000
 	DefaultCompactKeepRecent = 8
 	DefaultCompactCacheSize  = 256
-	// DefaultGoFallbackModel is the model the hub's own Go account serves.
-	DefaultGoFallbackModel = "hy4-flash"
+	// DefaultGoFallbackModel is the model the hub's own Go account serves. It
+	// is the DeepSeek V4.1 Flash 1214 model the OpenCode Go route exposes.
+	DefaultGoFallbackModel = "deepseek-v4.1-flash"
 )
 
 // CompactProvider is one summariser in the ordered chain. The first provider
@@ -114,7 +115,8 @@ type CompactProvider struct {
 type GoFallback struct {
 	// Enabled defaults to true when the field is omitted.
 	Enabled *bool `json:"enabled,omitempty"`
-	// Model defaults to hy4-flash.
+	// Model defaults to deepseek-v4.1-flash. An explicit legacy value such as
+	// hy4-flash is honoured unchanged.
 	Model string `json:"model,omitempty"`
 	// MaxInput caps one fallback call; omitted or 0 defaults to 500000.
 	MaxInput int `json:"max_input_tokens,omitempty"`
@@ -987,7 +989,7 @@ func (c *Config) validate() error {
 				return fmt.Errorf("%s.key_file is required", field)
 			}
 			if _, err := os.Stat(p.KeyFile); err != nil {
-				return fmt.Errorf("%s.key_file: %w", field, err)
+				return fmt.Errorf("%s.key_file (%q): %w", field, p.Name, err)
 			}
 		}
 	} else {

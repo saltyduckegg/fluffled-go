@@ -859,7 +859,7 @@ func TestHubMoveLogsOldAndNewPace(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-	h.placeMoved(rec, req, "ses_move_0011223344", "conv-child", []byte(`{}`), "laptop", "laptop", true, -1)
+	h.placeMoved(rec, req, "ses_move_0011223344", "conv-child", []byte(`{}`), "laptop", "laptop", true, -1, false)
 
 	log := buf.String()
 	for _, want := range []string{
@@ -996,7 +996,7 @@ func TestHubMoveUnknownOldSideVersusHubSelf(t *testing.T) {
 		buf := captureLog(t)
 		h := newHub()
 		h.placeMoved(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)),
-			"ses_unknown_0011223344", "conv", []byte(`{}`), "hub", "", false, -1)
+			"ses_unknown_0011223344", "conv", []byte(`{}`), "hub", "", false, -1, false)
 		log := buf.String()
 		if !strings.Contains(log, "move unknown -> hub old_pace=unknown") {
 			t.Fatalf("log = %q; want an unknown old side", log)
@@ -1010,7 +1010,7 @@ func TestHubMoveUnknownOldSideVersusHubSelf(t *testing.T) {
 		buf := captureLog(t)
 		h := newHub()
 		h.placeMoved(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)),
-			"ses_self_0011223344", "conv", []byte(`{}`), "hub", "", true, -1)
+			"ses_self_0011223344", "conv", []byte(`{}`), "hub", "", true, -1, false)
 		log := buf.String()
 		for _, want := range []string{"move hub -> hub", "old_pace=0.111", "kept current node"} {
 			if !strings.Contains(log, want) {
@@ -1045,7 +1045,7 @@ func TestHubMoveReadsOwnStatusOnce(t *testing.T) {
 	}
 
 	h.placeMoved(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)),
-		"ses_once_0011223344", "conv", []byte(`{}`), "laptop", "", true, -1)
+		"ses_once_0011223344", "conv", []byte(`{}`), "laptop", "", true, -1, false)
 	if reads != 1 {
 		t.Fatalf("own status reads = %d; want 1 per placement", reads)
 	}
@@ -1204,7 +1204,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 			return nil, fmt.Errorf("peer link closed")
 		}))
 		rec := httptest.NewRecorder()
-		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", false, true, statusEntry{}, false, "", -1, nil)
+		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", false, true, statusEntry{}, false, "", -1, nil, false)
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d; want 503", rec.Code)
 		}
@@ -1228,7 +1228,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		}))
 		h.compactor = countingCompactor(t, &calls)
 		rec := httptest.NewRecorder()
-		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false, "", -1, nil)
+		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false, "", -1, nil, false)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d; want 200 (body %s)", rec.Code, rec.Body.String())
 		}
@@ -1255,7 +1255,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		h := newTestHub(roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return statusResponse(10, 0.90), nil
 		}))
-		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1, nil)
+		h.serveTarget(httptest.NewRecorder(), newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1, nil, false)
 		log := buf.String()
 		for _, want := range []string{
 			"hub: place session=" + session + " conversation=conv-child not served peer target_pace=0.1000 reason=peer refused preparation",
@@ -1283,7 +1283,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		}))
 		h.compactor = countingCompactor(t, &calls)
 		rec := httptest.NewRecorder()
-		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false, "", -1, nil)
+		h.serveTarget(rec, newReq(), session, "conv-child", summaryBody, "peer", true, false, statusEntry{}, false, "", -1, nil, false)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d; want 200 (body %s)", rec.Code, rec.Body.String())
 		}
@@ -1305,7 +1305,7 @@ func TestHubFallbackLogsDiscardedTarget(t *testing.T) {
 		}))
 		h.links = map[string]*link{}
 		rec := httptest.NewRecorder()
-		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1, nil)
+		h.serveTarget(rec, newReq(), session, "conv-child", []byte(`{}`), "peer", true, false, statusEntry{}, false, "", -1, nil, false)
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d; want 503", rec.Code)
 		}
