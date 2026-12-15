@@ -1029,7 +1029,7 @@ func TestFailoverDeadHubKeyUsesGoFallback(t *testing.T) {
 	}))
 	defer fallbackSrv.Close()
 
-	fb := compact.NewFallback(fallbackSrv.URL, "", "hy4-flash", "Authorization", "Bearer go", nil, 500_000)
+	fb := compact.NewFallback(fallbackSrv.URL, "", "hy4-flash", "Authorization", "Bearer go", "", nil, 500_000)
 	comp := compact.NewManager(compact.Config{KeepRecent: 2}, []compact.Provider{{
 		Name:           "p1",
 		Client:         compact.NewClient(provider.URL, "k", "m"),

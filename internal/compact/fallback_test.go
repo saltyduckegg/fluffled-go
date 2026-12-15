@@ -24,6 +24,7 @@ func TestGoFallbackRequestShape(t *testing.T) {
 		method  string
 		path    string
 		auth    string
+		session string
 		extra   string
 		ctype   string
 		rawBody string
@@ -34,6 +35,7 @@ func TestGoFallbackRequestShape(t *testing.T) {
 		mu.Lock()
 		method, path = r.Method, r.URL.Path
 		auth = r.Header.Get("Authorization")
+		session = r.Header.Get("X-Opencode-Session")
 		extra = r.Header.Get("X-Extra")
 		ctype = r.Header.Get("Content-Type")
 		rawBody = string(body)
@@ -44,7 +46,7 @@ func TestGoFallbackRequestShape(t *testing.T) {
 	defer fallbackSrv.Close()
 
 	fb := NewFallback(fallbackSrv.URL, "/edge", "hy4-flash", "Authorization", "Bearer GO-KEY",
-		map[string]string{"X-Extra": "yes"}, 500_000)
+		"X-Opencode-Session", map[string]string{"X-Extra": "yes"}, 500_000)
 	m := NewManager(Config{KeepRecent: 2}, []Provider{p.provider(0, 1_000_000)}, fb)
 
 	in := body("SENTINEL-ORIGINAL-42", "assistant-1", "user-2", "assistant-3", "tail-1", "tail-2")
@@ -66,6 +68,9 @@ func TestGoFallbackRequestShape(t *testing.T) {
 	}
 	if extra != "yes" {
 		t.Fatalf("X-Extra = %q", extra)
+	}
+	if !strings.HasPrefix(session, "fluffle-compact-") {
+		t.Fatalf("X-Opencode-Session = %q, want an ephemeral compact session", session)
 	}
 	if ctype != "application/json" {
 		t.Fatalf("Content-Type = %q", ctype)
@@ -141,14 +146,16 @@ func TestGoFallbackUsesItsOwnLimit(t *testing.T) {
 	}
 
 	var (
-		mu     sync.Mutex
-		bodies []string
+		mu       sync.Mutex
+		bodies   []string
+		sessions []string
 	)
 	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := len(bodies) + 1
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
+		n := len(bodies) + 1
 		bodies = append(bodies, string(body))
+		sessions = append(sessions, r.Header.Get("X-Opencode-Session"))
 		mu.Unlock()
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":"GO-%d"}}]}`, n)
 	}))
@@ -156,7 +163,7 @@ func TestGoFallbackUsesItsOwnLimit(t *testing.T) {
 
 	// The provider's own limit is large, so only the fallback's limit can
 	// produce this split count.
-	fb := NewFallback(fallbackSrv.URL, "", "hy4-flash", "Authorization", "Bearer go", nil, fallbackLimit)
+	fb := NewFallback(fallbackSrv.URL, "", "hy4-flash", "Authorization", "Bearer go", "X-Opencode-Session", nil, fallbackLimit)
 	m := NewManager(Config{KeepRecent: 2}, []Provider{p.provider(0, 1_000_000)}, fb)
 	out, err := m.Prepare(context.Background(), "conv", in, true)
 	if err != nil {
@@ -167,6 +174,11 @@ func TestGoFallbackUsesItsOwnLimit(t *testing.T) {
 	defer mu.Unlock()
 	if len(bodies) != want {
 		t.Fatalf("fallback calls = %d, want %d", len(bodies), want)
+	}
+	for i, session := range sessions {
+		if session == "" || session != sessions[0] {
+			t.Fatalf("fallback call %d session = %q, want the same non-empty id as %q", i, session, sessions[0])
+		}
 	}
 	for i, raw := range bodies {
 		var req struct {
@@ -200,7 +212,7 @@ func TestGoFallbackKeepsTheV1ChatPath(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	fb := NewFallback(srv.URL, "/inference/go/openai", "hy4-flash", "Authorization", "Bearer go", nil, 500_000)
+	fb := NewFallback(srv.URL, "/inference/go/openai", "hy4-flash", "Authorization", "Bearer go", "", nil, 500_000)
 	if _, err := fb.Summarize(context.Background(), "text"); err != nil {
 		t.Fatal(err)
 	}

@@ -59,7 +59,7 @@ func (c *shippedChain) providers(minimaxFloor, odFloor float64) []Provider {
 }
 
 func (c *shippedChain) fallback(model string) *Fallback {
-	return NewFallback(c.goSrv.URL, "/inference/go/openai", model, "Authorization", "Bearer go-key", nil, 1_000_000)
+	return NewFallback(c.goSrv.URL, "/inference/go/openai", model, "Authorization", "Bearer go-key", "X-Opencode-Session", nil, 1_000_000)
 }
 
 // AC6/AC7: the shipped chain sends its first summary through MiniMax behind its
