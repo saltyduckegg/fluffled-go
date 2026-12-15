@@ -118,8 +118,25 @@ func (e *Edge) markOpenDesignBlocked(p *providerRuntime, now time.Time) time.Tim
 	dur := e.openDesignBlockDuration()
 	until := now.Add(dur)
 	e.provMu.Lock()
-	if p.odBlocked && until.Before(p.odBlockedUntil) {
-		until = p.odBlockedUntil
+	if p.odBlocked {
+		if now.Before(p.odLastBlockedAt) {
+			// A delayed older 429 must not shorten the active block or move
+			// its detection time backwards.
+			until = p.odBlockedUntil
+			last := p.odLastBlockedAt
+			next := p.odNextProbeAt
+			e.provMu.Unlock()
+			log.Printf("provider: open-design block event ignored reason=stale detected_at=%s last_blocked_at=%s blocked_until=%s next_probe_at=%s",
+				now.UTC().Format(time.RFC3339), last.UTC().Format(time.RFC3339),
+				until.UTC().Format(time.RFC3339), next.UTC().Format(time.RFC3339))
+			return until
+		}
+		if until.Before(p.odBlockedUntil) {
+			until = p.odBlockedUntil
+		}
+		if p.odNextProbeAt.After(until) {
+			until = p.odNextProbeAt
+		}
 	}
 	p.odBlocked = true
 	p.odBlockedUntil = until

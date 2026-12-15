@@ -150,6 +150,29 @@ func (h *Hub) RecordOpenDesignBlock(account string, detectedAt time.Time) {
 	until := detectedAt.Add(h.openDesignBlockDurationValue())
 	h.providerMu.Lock()
 	st := h.stateByAccountLocked(account)
+	if st.Blocked && !detectedAt.After(st.LastBlockedAt) {
+		// A delayed 429 older than (or equal to) the event that started the
+		// active block must not shorten its deadlines or regress its revision.
+		last := st.LastBlockedAt
+		blockedUntil := st.BlockedUntil
+		next := st.NextProbeAt
+		h.providerMu.Unlock()
+		log.Printf("hub: open-design block event ignored account=%s detected_at=%s last_blocked_at=%s blocked_until=%s next_probe_at=%s",
+			account, detectedAt.UTC().Format(time.RFC3339), last.UTC().Format(time.RFC3339),
+			blockedUntil.UTC().Format(time.RFC3339), next.UTC().Format(time.RFC3339))
+		return
+	}
+	if st.Blocked {
+		// An active block only extends: a newer 429 keeps the later of the
+		// current deadline and the new event's block interval, and a failed
+		// probe's later NextProbeAt is never pulled back.
+		if st.BlockedUntil.After(until) {
+			until = st.BlockedUntil
+		}
+		if st.NextProbeAt.After(until) {
+			until = st.NextProbeAt
+		}
+	}
 	st.Revision++
 	st.UpdatedAt = now
 	st.Blocked = true
@@ -301,6 +324,38 @@ func adoptOpenDesignState(local, incoming openDesignAccountState) bool {
 	return bytes.Compare(ij, lj) > 0
 }
 
+// mergeOpenDesignState picks the newer snapshot (latest revision wins for
+// recovery and newer probe state) while keeping active block state monotonic:
+// an older delayed event snapshot cannot shorten BlockedUntil or NextProbeAt or
+// regress LastBlockedAt.
+func mergeOpenDesignState(local, incoming openDesignAccountState) (openDesignAccountState, bool) {
+	if !adoptOpenDesignState(local, incoming) {
+		return local, false
+	}
+	merged := incoming
+	if local.Blocked && incoming.Blocked {
+		if incoming.LastBlockedAt.Before(local.LastBlockedAt) {
+			// The incoming snapshot is from an older block event, so keep the
+			// local event and probe fields and only take the higher revision.
+			merged = local
+			merged.Revision = incoming.Revision
+			if incoming.UpdatedAt.After(merged.UpdatedAt) {
+				merged.UpdatedAt = incoming.UpdatedAt
+			}
+		}
+		if local.BlockedUntil.After(merged.BlockedUntil) {
+			merged.BlockedUntil = local.BlockedUntil
+		}
+		if local.NextProbeAt.After(merged.NextProbeAt) {
+			merged.NextProbeAt = local.NextProbeAt
+		}
+		if local.LastBlockedAt.After(merged.LastBlockedAt) {
+			merged.LastBlockedAt = local.LastBlockedAt
+		}
+	}
+	return merged, true
+}
+
 func sortOpenDesignStates(states []openDesignAccountState) {
 	sort.Slice(states, func(i, j int) bool { return states[i].Account < states[j].Account })
 }
@@ -324,8 +379,9 @@ func (h *Hub) mergeProviderStates(incoming []openDesignAccountState) []openDesig
 			continue
 		}
 		cur := h.stateByAccountLocked(in.Account)
-		if adoptOpenDesignState(*cur, in) {
-			*cur = in
+		merged, adopt := mergeOpenDesignState(*cur, in)
+		if adopt {
+			*cur = merged
 			changed[in.Account] = true
 		}
 	}
