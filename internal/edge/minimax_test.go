@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -10,6 +11,30 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/meter"
 )
+
+type providerHintRecorder struct {
+	provider string
+}
+
+func (r *providerHintRecorder) Target(string, string, int, bool) (string, bool, bool) {
+	return "", false, false
+}
+
+func (r *providerHintRecorder) Failover(context.Context, string, string, bool) string {
+	return ""
+}
+
+func (r *providerHintRecorder) Forward(http.ResponseWriter, *http.Request, []byte, string) bool {
+	return false
+}
+
+func (r *providerHintRecorder) LocalProviderHint(string, string, bool) string {
+	return r.provider
+}
+
+func (r *providerHintRecorder) RecordLocalProvider(_, _ string, _ bool, provider string) {
+	r.provider = provider
+}
 
 const (
 	// MiniMax's default traffic chain on a hub: MiniMax -> OpenDesign ->
@@ -161,6 +186,43 @@ func TestMiniMaxPriorityAndRateLimitFallback(t *testing.T) {
 		if strings.Contains(text, secret) {
 			t.Fatalf("logs leaked %q", secret)
 		}
+	}
+}
+
+// A provider hint must follow the provider that actually served the request.
+// Otherwise a local fallback succeeds once but the next turn is pinned back to
+// the provider that just returned the quota error.
+func TestMiniMaxFallbackUpdatesLocalProviderHint(t *testing.T) {
+	mm := newFakeUpstream(t, http.StatusOK, `{"provider":"minimax"}`)
+	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	oc := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, od.srv.URL, oc.srv.URL)
+	fwd := &providerHintRecorder{}
+	e.SetForwarder(fwd)
+	body := `{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`
+
+	if rec := serveChat(e, chatRequest("sess-mm-hint", body)); rec.Code != http.StatusOK {
+		t.Fatalf("initial response = %d %q", rec.Code, rec.Body.String())
+	}
+	if fwd.provider != "minimax" {
+		t.Fatalf("initial provider hint = %q, want minimax", fwd.provider)
+	}
+
+	mm.set(http.StatusTooManyRequests, `{"error":{"code":2067,"message":"Token Plan usage limit reached"}}`)
+	rec := serveChat(e, chatRequest("sess-mm-hint", body))
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"open-design"}` {
+		t.Fatalf("fallback response = %d %q", rec.Code, rec.Body.String())
+	}
+	if fwd.provider != "open-design" {
+		t.Fatalf("fallback provider hint = %q, want open-design", fwd.provider)
+	}
+
+	rec = serveChat(e, chatRequest("sess-mm-hint", body))
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"open-design"}` {
+		t.Fatalf("sticky fallback response = %d %q", rec.Code, rec.Body.String())
+	}
+	if mm.count() != 2 || od.count() != 2 || oc.count() != 0 {
+		t.Fatalf("requests = minimax:%d open-design:%d opencode:%d; want 2/2/0", mm.count(), od.count(), oc.count())
 	}
 }
 
