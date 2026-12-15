@@ -89,6 +89,27 @@ func (h *Hub) providerControlTickTimeout() time.Duration {
 	return timeout
 }
 
+// dueProbeCount returns how many OpenDesign accounts are due for a probe, at
+// least one. ProviderTick runs them sequentially under one tick context, so
+// the tick budget must cover every probe it may run.
+func (h *Hub) dueProbeCount(now time.Time) int {
+	h.providerMu.Lock()
+	defer h.providerMu.Unlock()
+	n := 0
+	for account, st := range h.odStates {
+		if st == nil || !st.Blocked || st.NextProbeAt.IsZero() || now.Before(st.NextProbeAt) {
+			continue
+		}
+		if _, provider := splitAccountID(account); provider == openDesignProviderName {
+			n++
+		}
+	}
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
 func (h *Hub) openDesignBlockState() (bool, map[string]openDesignAccountState) {
 	h.providerMu.Lock()
 	defer h.providerMu.Unlock()
@@ -526,6 +547,10 @@ func (h *Hub) ProviderTick(ctx context.Context) {
 		if !snap.Blocked || snap.NextProbeAt.IsZero() || now.Before(snap.NextProbeAt) {
 			continue
 		}
+		if ctx.Err() != nil {
+			// The scheduler is shutting down; do not claim another probe.
+			return
+		}
 		claim, claimed := h.claimProbe(snap.Account, now)
 		if !claimed {
 			continue
@@ -550,7 +575,8 @@ func (h *Hub) RunProviderControl(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			tickCtx, cancel := context.WithTimeout(ctx, h.providerControlTickTimeout())
+			budget := h.providerControlTickTimeout() * time.Duration(h.dueProbeCount(h.now()))
+			tickCtx, cancel := context.WithTimeout(ctx, budget)
 			h.ProviderTick(tickCtx)
 			ticks++
 			if ticks%40 == 0 {
@@ -572,11 +598,17 @@ func (h *Hub) runProbe(ctx context.Context, account string) probeOutcome {
 	if nodeDisplay == h.SelfID() {
 		nodeRaw = ""
 	}
+	// Each probe gets its own configured timeout, independent of how much of
+	// the control tick earlier sequential probes used. The tick context's
+	// deadline covers only waiting between probes; cancellation still stops
+	// the scheduler from claiming the next account.
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.probeTimeoutValue())
+	defer cancel()
 	if nodeRaw == "" {
 		if h.edge == nil {
 			return probeOutcome{Detail: "no_edge"}
 		}
-		r := h.edge.ProbeProvider(ctx, provider)
+		r := h.edge.ProbeProvider(pctx, provider)
 		detail := r.Error
 		if !r.OK && detail == "" {
 			detail = "failed"
@@ -590,8 +622,6 @@ func (h *Hub) runProbe(ctx context.Context, account string) probeOutcome {
 		return probeOutcome{Detail: "node_link_gone"}
 	}
 	body, _ := json.Marshal(providerEvent{Provider: provider, DetectedAt: h.now()})
-	pctx, cancel := context.WithTimeout(ctx, h.probeTimeoutValue())
-	defer cancel()
 	req, err := http.NewRequestWithContext(pctx, http.MethodPost,
 		"http://"+nodeRaw+"/status?provider_probe=1", bytes.NewReader(body))
 	if err != nil {

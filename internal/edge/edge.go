@@ -141,6 +141,19 @@ type localProviderHinter interface {
 	LocalProviderHint(affinity, conversation string, subagent bool) string
 }
 
+// localProviderBlockClearer is implemented by a Forwarder that tracks a local
+// provider account's block until the provider has actually served again.
+type localProviderBlockClearer interface {
+	ClearLocalProviderBlock(provider string)
+}
+
+// localProviderRecorder is implemented by a Forwarder that records which
+// provider actually served a locally handled provider-account conversation, so
+// later turns and local blocks resolve the canonical account id.
+type localProviderRecorder interface {
+	RecordLocalProvider(affinity, conversation string, subagent bool, provider string)
+}
+
 // Moved reports whether h carries the move marker, current or legacy.
 func Moved(h http.Header) bool {
 	return h.Get(HeaderMoved) == "1" || h.Get(LegacyHeaderMoved) == "1"
@@ -574,6 +587,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if e.egress != nil {
 			e.egress.Success()
 		}
+		if attempt == 0 && e.HasProvidersList() && fwd != nil {
+			// Record the provider the edge actually used for this locally
+			// handled conversation, so a later local turn and a local 429
+			// block name the same provider account.
+			if recorder, ok := fwd.(localProviderRecorder); ok {
+				recorder.RecordLocalProvider(sid, conversation, subagent, p.cfg.Name)
+			}
+		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			// OpenDesign's 429 starts the shared five-hour block; the existing
@@ -610,6 +631,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pending = nil
 		}
 
+		if fwd != nil {
+			if clearer, ok := fwd.(localProviderBlockClearer); ok {
+				clearer.ClearLocalProviderBlock(p.cfg.Name)
+			}
+		}
 		e.clearProviderError(p)
 		defer cancelAttempt()
 		defer resp.Body.Close()

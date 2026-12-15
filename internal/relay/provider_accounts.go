@@ -256,7 +256,8 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 	}
 
 	st := e.s
-	if ps.hasSnapshot() {
+	ownSnapshot := ps.hasSnapshot()
+	if ownSnapshot {
 		// Use this provider's own snapshot, including zero headroom (exhausted)
 		// and its own freshness; the node-level fields can belong to another
 		// provider and must not leak into this account.
@@ -265,12 +266,24 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 			st.ResetAt = ps.ResetAt
 		}
 		st.Headroom = ps.Headroom
-		if ps.OK && !ps.Fresh {
-			st.Stale = true
+		if ps.OK {
+			st.Stale = !ps.Fresh
 		}
 	}
 	acct.Status = st
-	reason := legacyAccountReason(e)
+	reason := ""
+	if ownSnapshot {
+		// Only node-wide conditions come from the node entry; freshness and
+		// headroom are this provider's own snapshot and are checked below.
+		switch {
+		case e.draining:
+			reason = "draining"
+		case e.s.EgressFailed || e.egressFailed:
+			reason = "egress failed"
+		}
+	} else {
+		reason = legacyAccountReason(e)
+	}
 	switch {
 	case reason != "":
 		// keep node-level reason
@@ -288,6 +301,11 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 	entry := e
 	entry.s = st
 	entry.providers = nil
+	if ownSnapshot {
+		// Node-level staleness belongs to whichever provider the top-level
+		// snapshot came from; this account carries its own snapshot now.
+		entry.stale = false
+	}
 	acct.Entry = entry
 	return acct
 }
