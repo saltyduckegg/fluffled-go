@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/health"
 	"github.com/saltyduckegg/fluffled-go/internal/secret"
@@ -332,6 +333,15 @@ func validateCompactBase(base string) error {
 // upstream HTTP 429 when it sends no valid Retry-After.
 const DefaultProviderCooldownSeconds = 60
 
+// DefaultOpenDesignBlockSeconds is how long an OpenDesign rate limit blocks
+// OpenDesign placement, and how long the hub waits after a failed probe before
+// probing again. Five hours.
+const DefaultOpenDesignBlockSeconds = 5 * 60 * 60
+
+// DefaultOpenDesignProbeTimeoutSeconds bounds one hub-initiated OpenDesign
+// probe request upstream.
+const DefaultOpenDesignProbeTimeoutSeconds = 10
+
 // Provider describes the upstream an OpenAI-compatible client talks to. Every
 // upstream-specific value lives here, so the daemon itself names no vendor.
 // The legacy single-provider form uses Config.Provider and the top-level
@@ -380,15 +390,26 @@ type Provider struct {
 	// authSchemeSet records that the JSON contained auth_scheme, so an explicit
 	// empty value survives defaulting while an omitted one still becomes Bearer.
 	authSchemeSet bool
+	// nameExplicit records that the JSON contained name, so defaulting a
+	// minimal legacy provider to "upstream" does not make it look named.
+	nameExplicit bool
 }
 
-// UnmarshalJSON distinguishes an omitted auth_scheme from an explicit empty one.
+// HasExplicitName reports whether this provider was given an explicit name
+// rather than receiving the legacy "upstream" default.
+func (p Provider) HasExplicitName() bool {
+	return p.nameExplicit || (p.Name != "" && p.Name != "upstream")
+}
+
+// UnmarshalJSON distinguishes an omitted auth_scheme from an explicit empty one,
+// and an omitted provider name from an explicit one.
 func (p *Provider) UnmarshalJSON(data []byte) error {
 	type provider Provider
 	*p = Provider{}
 	var raw struct {
 		*provider
 		AuthScheme *string `json:"auth_scheme"`
+		Name       *string `json:"name"`
 	}
 	raw.provider = (*provider)(p)
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -397,6 +418,10 @@ func (p *Provider) UnmarshalJSON(data []byte) error {
 	if raw.AuthScheme != nil {
 		p.AuthScheme = *raw.AuthScheme
 		p.authSchemeSet = true
+	}
+	if raw.Name != nil {
+		p.Name = *raw.Name
+		p.nameExplicit = true
 	}
 	return nil
 }
@@ -466,6 +491,13 @@ type Config struct {
 	// EgressCooldownSeconds is how long a cooled-down account answers from
 	// /status as unable to serve locally. Zero means the default (60).
 	EgressCooldownSeconds int `json:"egress_cooldown_seconds,omitempty"`
+	// OpenDesignBlockSeconds is how long an OpenDesign HTTP 429 blocks
+	// OpenDesign placement and how long a hub waits after a failed probe before
+	// the next probe. Zero means the default (five hours). Tests may lower it.
+	OpenDesignBlockSeconds int `json:"open_design_block_seconds,omitempty"`
+	// OpenDesignProbeTimeoutSeconds bounds one minimal OpenDesign probe
+	// request. Zero means the default (10).
+	OpenDesignProbeTimeoutSeconds int `json:"open_design_probe_timeout_seconds,omitempty"`
 	// StayBonus is parsed for configuration compatibility. It no longer affects
 	// placement or moves: the weighted pace draw replaced the move policy.
 	StayBonus float64 `json:"stay_bonus"`
@@ -582,6 +614,35 @@ func (p Provider) Effective() Provider {
 		p.CooldownSeconds = DefaultProviderCooldownSeconds
 	}
 	return p
+}
+
+// OpenDesignBlockDuration returns the configured OpenDesign block and
+// failed-probe reschedule interval, defaulting to five hours.
+func (c *Config) OpenDesignBlockDuration() time.Duration {
+	if c != nil && c.OpenDesignBlockSeconds > 0 {
+		return secondsDuration(c.OpenDesignBlockSeconds)
+	}
+	return DefaultOpenDesignBlockSeconds * time.Second
+}
+
+// OpenDesignProbeTimeoutDuration returns the configured probe request timeout,
+// defaulting to ten seconds.
+func (c *Config) OpenDesignProbeTimeoutDuration() time.Duration {
+	if c != nil && c.OpenDesignProbeTimeoutSeconds > 0 {
+		return secondsDuration(c.OpenDesignProbeTimeoutSeconds)
+	}
+	return DefaultOpenDesignProbeTimeoutSeconds * time.Second
+}
+
+func secondsDuration(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	const maxSeconds = int64((1<<63 - 1) / int64(time.Second))
+	if int64(seconds) > maxSeconds {
+		return time.Duration(1<<63 - 1)
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // HubList returns the configured hubs, treating the legacy single hub as a
@@ -960,6 +1021,12 @@ func (c *Config) validate() error {
 	}
 	if c.EgressCooldownSeconds < 0 {
 		return fmt.Errorf("egress_cooldown_seconds must not be negative, got %d", c.EgressCooldownSeconds)
+	}
+	if c.OpenDesignBlockSeconds < 0 {
+		return fmt.Errorf("open_design_block_seconds must not be negative, got %d", c.OpenDesignBlockSeconds)
+	}
+	if c.OpenDesignProbeTimeoutSeconds < 0 {
+		return fmt.Errorf("open_design_probe_timeout_seconds must not be negative, got %d", c.OpenDesignProbeTimeoutSeconds)
 	}
 	if err := validateLoopbackListen(c.Listen); err != nil {
 		return err

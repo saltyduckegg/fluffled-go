@@ -123,8 +123,20 @@ func main() {
 			entries, capacity, healthy := hubRef.PlacementJournal.Snapshot()
 			return &status.HubPlacement{Healthy: healthy, Entries: entries, Capacity: capacity}
 		},
-		Providers:      e.ProviderStatuses,
+		Providers:      e.StatusProviders,
 		ActiveProvider: e.ActiveProvider,
+		OpenDesign: func() *status.OpenDesignStatus {
+			if hubRef != nil {
+				return hubRef.OpenDesignStatus()
+			}
+			return e.OpenDesignStatus()
+		},
+		Placement: func() *status.PlacementStatus {
+			if hubRef != nil {
+				return hubRef.PlacementStatus()
+			}
+			return nil
+		},
 	}, cfg.KeyID, store)
 
 	// Build one independent usage poller per configured provider, each using
@@ -197,7 +209,13 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/status", statusHandler)
+	if cfg.Role == "hub" {
+		mux.Handle("/status", statusHandler)
+	} else {
+		// A node accepts the hub's internal OpenDesign probe control only over
+		// its authenticated tunnel; local clients still see normal status.
+		mux.Handle("/status", edge.WrapProviderControlStatus(statusHandler, e))
+	}
 
 	if cfg.Role == "hub" {
 		runHub(cfg, e, localStatus, mux, statusHandler, compactor, func(h *relay.Hub) { hubRef = h })
@@ -370,6 +388,11 @@ func startNode(cfg *config.Config, e *edge.Edge, handler http.Handler, localStat
 	}
 	router := relay.NewNodeRouter(cfg.ID, links, cfg.Target, cfg.Policy(), localStatus)
 	router.SessionHeader = e.SessionHeader()
+	// A local OpenDesign 429 is reported promptly to every connected hub over
+	// its tunnel, without waiting for the status cache to expire.
+	e.SetOpenDesignBlockReporter(func(provider string, at time.Time) {
+		router.ReportOpenDesignBlock(provider, at)
+	})
 	router.SetStatusMaxAge(statusMaxAge(cfg))
 	// A node persists the affinities it has placed, so a restart or an evicted
 	// session record still moves a known conversation instead of first-placing
@@ -449,8 +472,11 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	hub.SaltFP = relay.SaltFingerprint(cfg.SessionSalt)
 	hub.PlacementJournal = relay.OpenHubPlacementJournal(cfg.HubPlacementStateFile, hub.SelfID(), cfg.SessionSalt)
 	hub.MaxStatusAge = statusMaxAge(cfg)
+	hub.OpenDesignBlock = cfg.OpenDesignBlockDuration()
+	hub.ProbeTimeout = cfg.OpenDesignProbeTimeoutDuration() + 3*time.Second
 	hub.Status = hub.StatusHandler(statusHandler)
 	register(hub)
+	go hub.RunProviderControl(context.Background())
 
 	mux.Handle("/admin/drain", drainHandler(hub, cfg.AdminToken))
 	mux.Handle("/", hub)

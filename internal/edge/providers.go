@@ -18,12 +18,17 @@ import (
 // Provider selection reasons. They are written to logs and /status and never
 // contain credentials.
 const (
-	reasonWeeklyFull   = "weekly_full"
-	reasonRateLimited  = "rate_limited"
-	reasonEgressCool   = "egress_cooling"
-	reasonEgressFailed = "egress_failure"
-	reasonUnavailable  = "unavailable"
+	reasonWeeklyFull        = "weekly_full"
+	reasonRateLimited       = "rate_limited"
+	reasonOpenDesignBlocked = "open_design_blocked"
+	reasonEgressCool        = "egress_cooling"
+	reasonEgressFailed      = "egress_failure"
+	reasonUnavailable       = "unavailable"
 )
+
+// OpenDesignProviderName is the configured provider name that identifies an
+// OpenDesign deployment for special placement and the five-hour block.
+const OpenDesignProviderName = "open-design"
 
 // providerSessionCap bounds the per-session provider stickiness table.
 const providerSessionCap = 8192
@@ -43,6 +48,21 @@ type providerRuntime struct {
 	lastUnavailableReason string
 	selectedAt            time.Time
 	selections            int
+
+	// OpenDesign five-hour block and probe state. Only open-design providers
+	// use these fields.
+	odBlocked         bool
+	odBlockedUntil    time.Time
+	odNextProbeAt     time.Time
+	odLastProbeResult string
+	odLastProbeError  string
+	odLastProbeAt     time.Time
+	odProbeAttempts   int
+	odRecoveredAt     time.Time
+	odLastBlockedAt   time.Time
+	// odBlockGen advances on every new block and every applied probe result.
+	// A probe only applies to the generation it was started against.
+	odBlockGen uint64
 }
 
 // providerSession records the provider a session/conversation is stuck to.
@@ -187,10 +207,27 @@ func (e *Edge) providerReasonLocked(p *providerRuntime, now time.Time, egressOK 
 	if now.Before(p.cooldownUntil) {
 		return reasonRateLimited
 	}
+	if p.cfg.Name == OpenDesignProviderName && e.openDesignUnavailableLocked(p) {
+		return reasonOpenDesignBlocked
+	}
 	if e.providerWeeklyFullLocked(p, now) {
 		return reasonWeeklyFull
 	}
 	return ""
+}
+
+// openDesignUnavailableLocked reports whether the OpenDesign provider is in its
+// shared five-hour block or was reported blocked by a hub's shared state.
+func (e *Edge) openDesignUnavailableLocked(p *providerRuntime) bool {
+	if p.odBlocked {
+		return true
+	}
+	if e.openDesignBlockChecker != nil {
+		if blocked, _ := e.openDesignBlockChecker(p.cfg.Name); blocked {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Edge) providerByNameLocked(name string) (*providerRuntime, int) {
@@ -249,7 +286,11 @@ func formatProviderSkips(skips []providerSkip) string {
 // session selects the first usable provider in priority order; otherwise the
 // session sticks to its recorded provider while that provider is usable. Every
 // state change is logged with provider names and reasons, never credentials.
-func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold bool, tried map[string]bool) (*providerRuntime, selectionInfo) {
+func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold bool, tried map[string]bool, forced ...string) (*providerRuntime, selectionInfo) {
+	hint := ""
+	if len(forced) > 0 {
+		hint = forced[0]
+	}
 	now := e.nowTime()
 	e.provMu.Lock()
 	egressOK := e.egress == nil || e.egress.ServeLocal()
@@ -274,6 +315,12 @@ func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold 
 	eff := make([]string, len(e.providers))
 	for i, p := range e.providers {
 		r := e.providerReasonLocked(p, now, egressOK)
+		// A hub-selected OpenDesign account must be tried even when its usage
+		// snapshot says weekly_full: exhausting that weekly quota is its sole
+		// placement goal, and a real 429 starts the shared block.
+		if r == reasonWeeklyFull && hint != "" && p.cfg.Name == hint && p.cfg.Name == OpenDesignProviderName {
+			r = ""
+		}
 		if r == "" && tried != nil && tried[p.cfg.Name] {
 			if p.lastUnavailableReason != "" {
 				r = p.lastUnavailableReason
@@ -289,26 +336,50 @@ func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold 
 
 	var info selectionInfo
 	chosenIdx := -1
-	if !cold && rec != nil {
-		if _, recIdx := e.providerByNameLocked(rec.provider); recIdx >= 0 && eff[recIdx] == "" {
-			chosenIdx = recIdx
-			info.mode = "sticky"
-		}
-	}
-	if chosenIdx < 0 {
-		for i := range e.providers {
-			if eff[i] == "" {
-				chosenIdx = i
-				break
+	forcedIdx := -1
+	hintUnavailable := false
+	if hint != "" {
+		if _, idx := e.providerByNameLocked(hint); idx >= 0 && (tried == nil || !tried[hint]) {
+			if eff[idx] == "" {
+				forcedIdx = idx
+			} else {
+				// The hub-selected provider is already unavailable before any
+				// attempt: do not silently serve the raw request on another
+				// provider locally. A transparent fallback is only allowed
+				// after a 429 on the hinted request itself.
+				hintUnavailable = true
 			}
 		}
-		if chosenIdx >= 0 {
-			if cold {
-				info.mode = "cold"
-			} else if rec != nil {
-				info.mode = "fallback"
-			} else {
-				info.mode = "new"
+	}
+	if forcedIdx >= 0 {
+		chosenIdx = forcedIdx
+		info.mode = "forced"
+	}
+	if !hintUnavailable {
+		if chosenIdx < 0 && !cold && rec != nil {
+			if _, recIdx := e.providerByNameLocked(rec.provider); recIdx >= 0 && eff[recIdx] == "" {
+				chosenIdx = recIdx
+				info.mode = "sticky"
+			}
+		}
+		if chosenIdx < 0 {
+			for i := range e.providers {
+				if eff[i] == "" {
+					chosenIdx = i
+					break
+				}
+			}
+			if chosenIdx >= 0 {
+				if cold {
+					info.mode = "cold"
+				} else if rec != nil {
+					info.mode = "fallback"
+				} else {
+					info.mode = "new"
+				}
+				if hint != "" && chosenIdx >= 0 && e.providers[chosenIdx].cfg.Name != hint {
+					info.mode = "fallback"
+				}
 			}
 		}
 	}
@@ -340,8 +411,11 @@ func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold 
 		info.skipped = append(info.skipped, providerSkip{name: p.cfg.Name, reason: eff[i]})
 	}
 	// A priority pick below a higher-priority unavailable provider is on
-	// fallback. A sticky session keeps the fallback reason it already had.
-	if chosenIdx > 0 && (cold || rec == nil || rec.provider != chosen.cfg.Name) {
+	// fallback. A sticky session keeps the fallback reason it already had. A
+	// hub-forced provider is not a fallback decision by this node.
+	if info.mode == "forced" {
+		info.fallbackReason = ""
+	} else if chosenIdx > 0 && (cold || rec == nil || rec.provider != chosen.cfg.Name) {
 		for i := 0; i < chosenIdx; i++ {
 			if eff[i] != "" {
 				info.fallbackReason = eff[i]
@@ -644,6 +718,34 @@ func (e *Edge) ProviderStatuses() []status.ProviderStatus {
 		}
 		if ps.Active {
 			ps.FallbackReason = e.activeFallbackReason
+		}
+		if p.cfg.Name == OpenDesignProviderName {
+			blocked := p.odBlocked
+			blockedUntil := p.odBlockedUntil
+			if e.openDesignBlockChecker != nil {
+				if sharedBlocked, sharedUntil := e.openDesignBlockChecker(p.cfg.Name); sharedBlocked {
+					blocked = true
+					if sharedUntil.After(blockedUntil) {
+						blockedUntil = sharedUntil
+					}
+				}
+			}
+			ps.Blocked = blocked
+			if blocked && !blockedUntil.IsZero() {
+				ps.BlockedUntil = blockedUntil.Format(time.RFC3339)
+			}
+			if !p.odNextProbeAt.IsZero() {
+				ps.NextProbeAt = p.odNextProbeAt.Format(time.RFC3339)
+			}
+			ps.LastProbeResult = p.odLastProbeResult
+			ps.LastProbeError = p.odLastProbeError
+			if !p.odLastProbeAt.IsZero() {
+				ps.LastProbeAt = p.odLastProbeAt.Format(time.RFC3339)
+			}
+			ps.ProbeAttempts = p.odProbeAttempts
+			if !p.odRecoveredAt.IsZero() {
+				ps.RecoveredAt = p.odRecoveredAt.Format(time.RFC3339)
+			}
 		}
 		out = append(out, ps)
 	}

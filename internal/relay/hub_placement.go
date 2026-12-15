@@ -83,7 +83,11 @@ func (j *HubPlacementJournal) digest(domain, value string) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-func (j *HubPlacementJournal) account(id, fingerprint string) string {
+func (j *HubPlacementJournal) account(id, fingerprint string, provider ...string) string {
+	prov := ""
+	if len(provider) > 0 {
+		prov = provider[0]
+	}
 	if !validPlacementDigest(fingerprint) {
 		if id == "" {
 			return ""
@@ -92,7 +96,13 @@ func (j *HubPlacementJournal) account(id, fingerprint string) string {
 		// evidence). Name the route instead: the same peer on the same route is
 		// provable, and a peer that starts announcing a fingerprint gets a
 		// different digest, so its first turn after the upgrade is summarized.
+		if prov != "" {
+			return j.digest("account-unverified", id+"/"+prov)
+		}
 		return j.digest("account-unverified", id)
+	}
+	if prov != "" {
+		return j.digest("account", id+"/"+prov+"\x00"+fingerprint)
 	}
 	return j.digest("account", id+"\x00"+fingerprint)
 }
@@ -349,15 +359,19 @@ var (
 // reserve persists possible exposure before dispatch. Other attempts can only
 // reuse the same authenticated account or explicitly ask for a summarized move.
 // For a proven pre-dispatch refusal the caller may undo this attempt's reservation.
-func (j *HubPlacementJournal) reserve(key, target, fingerprint string, moved, first bool) (func(), error) {
+func (j *HubPlacementJournal) reserve(key, target, fingerprint string, moved, first bool, provider ...string) (func(), error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.err != nil || key == "" {
 		return nil, errPlacementState
 	}
+	prov := ""
+	if len(provider) > 0 {
+		prov = provider[0]
+	}
 	id := j.digest("conversation", key)
 	old, found := j.entries[id]
-	account := j.account(target, fingerprint)
+	account := j.account(target, fingerprint, prov)
 	// A row with no account is no evidence: it was written for a peer that
 	// announced no account fingerprint. The attempt names the account now, and
 	// the append below rewrites the row, so it is not a change to refuse.
@@ -422,7 +436,65 @@ func (h *Hub) restoredAccount(entry placementJournalEntry) (string, bool) {
 	return "", false
 }
 
-func (h *Hub) reservePlacement(w http.ResponseWriter, ctx context.Context, session, conversation, target, fingerprint string, moved bool) (func(), bool) {
+// restoredPlacementAccount resolves a journal account digest for both legacy
+// node-level accounts and provider accounts (node + provider).
+func (h *Hub) restoredPlacementAccount(ctx context.Context, entry placementJournalEntry) (string, bool) {
+	if account, same := h.restoredAccount(entry); same {
+		return account, true
+	}
+	j := h.PlacementJournal
+	if j == nil || entry.account == "" {
+		return "", false
+	}
+	self := h.SelfID()
+	if entry.route == j.digest("route", self) {
+		if e, ok := h.entryOf(ctx, ""); ok && h.edge != nil {
+			fp := h.edge.AccountFingerprint()
+			for _, acct := range h.accountsForEntry("", e, h.now()) {
+				if acct.Provider == "" {
+					continue
+				}
+				if entry.account == j.account(self, fp, acct.Provider) {
+					return acct.AccountID, true
+				}
+			}
+		}
+	}
+	h.mu.Lock()
+	type fpLink struct {
+		id  string
+		fp  string
+		tr  http.RoundTripper
+		hub bool
+	}
+	links := make([]fpLink, 0, len(h.links))
+	for id, l := range h.links {
+		if l != nil {
+			links = append(links, fpLink{id: id, fp: l.accountFP})
+		}
+	}
+	h.mu.Unlock()
+	for _, l := range links {
+		if entry.route != j.digest("route", l.id) {
+			continue
+		}
+		e, ok := h.entryOf(ctx, l.id)
+		if !ok {
+			continue
+		}
+		for _, acct := range h.accountsForEntry(l.id, e, h.now()) {
+			if acct.Provider == "" {
+				continue
+			}
+			if entry.account == j.account(l.id, l.fp, acct.Provider) {
+				return acct.AccountID, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (h *Hub) reservePlacement(w http.ResponseWriter, ctx context.Context, session, conversation, target, provider, fingerprint string, moved bool) (func(), bool) {
 	if ctx.Err() != nil {
 		return nil, false
 	}
@@ -430,7 +502,7 @@ func (h *Hub) reservePlacement(w http.ResponseWriter, ctx context.Context, sessi
 		return func() {}, true
 	}
 	first, _ := ctx.Value(firstPlacementContext{}).(bool)
-	undo, err := h.PlacementJournal.reserve(movedKey(session, conversation), target, fingerprint, moved, first)
+	undo, err := h.PlacementJournal.reserve(movedKey(session, conversation), target, fingerprint, moved, first, provider)
 	switch {
 	case errors.Is(err, errPlacementMove):
 		refuseMoved(w, "hub placement changed; retry the conversation")

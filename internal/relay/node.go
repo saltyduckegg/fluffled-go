@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/tlsutil"
@@ -152,5 +153,9 @@ func (h *Hub) DialPeer(ctx context.Context, p config.Peer) (*tunnel.Session, err
 		log.Printf("hub: replaced stale link for %q", peerID)
 		_ = stale.Close()
 	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		h.syncProviderStateWith(peerID)
+	}()
 	return sess, nil
 }

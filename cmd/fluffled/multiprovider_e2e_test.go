@@ -273,7 +273,7 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 		"network":                map[string]any{"family": "auto"},
 		"providers": []map[string]any{
 			{
-				"name":             "open-design",
+				"name":             "provider-one",
 				"base_url":         p1.srv.URL,
 				"path_prefix":      "",
 				"session_header":   "X-Opencode-Session",
@@ -400,12 +400,12 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 		if v["activeProvider"] != "opencode-go" || v["fallbackReason"] != "rate_limited" {
 			return false
 		}
-		pp := providerEntry(t, v, "open-design")
+		pp := providerEntry(t, v, "provider-one")
 		fb := providerEntry(t, v, "opencode-go")
 		return pp["cooling"] == true && pp["reason"] == "rate_limited" && fb["active"] == true
 	})
 	_ = statusRaw
-	pp := providerEntry(t, statusV, "open-design")
+	pp := providerEntry(t, statusV, "provider-one")
 	fb := providerEntry(t, statusV, "opencode-go")
 	if pp["usable"] != false || pp["cooldownUntil"] == nil || pp["cooldownUntil"] == "" {
 		t.Fatalf("phase B provider 1 state = %v", pp)
@@ -427,7 +427,7 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 	p1.setChat(http.StatusOK, `{"provider":"open-design"}`)
 	p1.setWeekly(100)
 	waitStatus(t, base, 5*time.Second, "provider 1 weekly full", func(v map[string]any) bool {
-		pp := providerEntry(t, v, "open-design")
+		pp := providerEntry(t, v, "provider-one")
 		return pp["weeklyFull"] == true && pp["usable"] == false && pp["reason"] == "weekly_full"
 	})
 	beforeP1 := len(p1.chat())
@@ -442,10 +442,10 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 		if v["activeProvider"] != "opencode-go" || v["fallbackReason"] != "weekly_full" {
 			return false
 		}
-		pp := providerEntry(t, v, "open-design")
+		pp := providerEntry(t, v, "provider-one")
 		return pp["weeklyFull"] == true && pp["usable"] == false && pp["reason"] == "weekly_full"
 	})
-	pp = providerEntry(t, statusV, "open-design")
+	pp = providerEntry(t, statusV, "provider-one")
 	if pp["windows"].(map[string]any)["weekly"].(map[string]any)["percent"] != float64(100) {
 		t.Fatalf("phase C provider 1 windows = %v", pp["windows"])
 	}
@@ -464,7 +464,7 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 	// A new session selects provider 1 again.
 	p1.setWeekly(5)
 	waitStatus(t, base, 5*time.Second, "provider 1 usable after reset and cooldown", func(v map[string]any) bool {
-		pp := providerEntry(t, v, "open-design")
+		pp := providerEntry(t, v, "provider-one")
 		return pp["weeklyFull"] == false && pp["usable"] == true && pp["cooling"] == false
 	})
 	code, body = postChat(t, base, "e2e-sess-c")
@@ -475,10 +475,10 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 		t.Fatalf("phase D provider 1 requests = %d, want %d", len(p1.chat()), beforeP1+1)
 	}
 	_, statusV = waitStatus(t, base, 3*time.Second, "active provider back to open-design", func(v map[string]any) bool {
-		if v["activeProvider"] != "open-design" {
+		if v["activeProvider"] != "provider-one" {
 			return false
 		}
-		pp := providerEntry(t, v, "open-design")
+		pp := providerEntry(t, v, "provider-one")
 		return pp["usable"] == true && pp["active"] == true && pp["weeklyFull"] == false
 	})
 	if fb := providerEntry(t, statusV, "opencode-go"); fb["active"] != false {
@@ -493,7 +493,7 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 	// error; provider 2's snapshot is untouched.
 	p1.setUsageFail(true)
 	_, statusV = waitStatus(t, base, 5*time.Second, "provider 1 usage error with old snapshot", func(v map[string]any) bool {
-		pp := providerEntry(t, v, "open-design")
+		pp := providerEntry(t, v, "provider-one")
 		errText, _ := pp["error"].(string)
 		if !strings.Contains(errText, "500") {
 			return false
@@ -501,7 +501,7 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 		weekly, _ := pp["windows"].(map[string]any)["weekly"].(map[string]any)["percent"].(float64)
 		return weekly == 5 && pp["ok"] == true
 	})
-	pp = providerEntry(t, statusV, "open-design")
+	pp = providerEntry(t, statusV, "provider-one")
 	if pp["usable"] != true || pp["weeklyFull"] != false {
 		t.Fatalf("phase E provider 1 status = %v", pp)
 	}
@@ -517,7 +517,7 @@ func TestDaemonMultiProviderEndToEnd(t *testing.T) {
 			t.Fatalf("daemon logs leaked key %q", secret)
 		}
 	}
-	for _, want := range []string{"open-design", "opencode-go", "rate_limited", "weekly_full"} {
+	for _, want := range []string{"provider-one", "opencode-go", "rate_limited", "weekly_full"} {
 		if !strings.Contains(logText, want) {
 			t.Fatalf("daemon logs missing %q: %s", want, logText)
 		}

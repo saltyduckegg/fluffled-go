@@ -118,6 +118,58 @@ type ProviderStatus struct {
 	LastSelectedAt string         `json:"lastSelectedAt,omitempty"`
 	Selections     int            `json:"selections"`
 	FallbackReason string         `json:"fallbackReason,omitempty"`
+	// Additive OpenDesign block and probe state. Zero values are omitted except
+	// blocked, which is always present so a reader can tell unblocked from an
+	// older build.
+	Blocked         bool   `json:"blocked"`
+	BlockedUntil    string `json:"blockedUntil,omitempty"`
+	NextProbeAt     string `json:"nextProbeAt,omitempty"`
+	LastProbeResult string `json:"lastProbeResult,omitempty"`
+	LastProbeError  string `json:"lastProbeError,omitempty"`
+	LastProbeAt     string `json:"lastProbeAt,omitempty"`
+	ProbeAttempts   int    `json:"probeAttempts,omitempty"`
+	RecoveredAt     string `json:"recoveredAt,omitempty"`
+}
+
+// OpenDesignAccountStatus is one OpenDesign provider account's shared block
+// and probe state. It carries no credentials or provider keys.
+type OpenDesignAccountStatus struct {
+	Account         string `json:"account"`
+	Blocked         bool   `json:"blocked"`
+	BlockedUntil    string `json:"blockedUntil,omitempty"`
+	NextProbeAt     string `json:"nextProbeAt,omitempty"`
+	LastProbeResult string `json:"lastProbeResult,omitempty"`
+	LastProbeError  string `json:"lastProbeError,omitempty"`
+	LastProbeAt     string `json:"lastProbeAt,omitempty"`
+	ProbeAttempts   int    `json:"probeAttempts"`
+	RecoveredAt     string `json:"recoveredAt,omitempty"`
+	LastBlockedAt   string `json:"lastBlockedAt,omitempty"`
+	Revision        uint64 `json:"revision"`
+	UpdatedAt       string `json:"updatedAt,omitempty"`
+	ProbeClaimedBy  string `json:"probeClaimedBy,omitempty"`
+	ProbeClaimUntil string `json:"probeClaimUntil,omitempty"`
+}
+
+// OpenDesignStatus is the shared OpenDesign provider state a process sees.
+// Blocked is true when any OpenDesign account is blocked.
+type OpenDesignStatus struct {
+	Blocked      bool                      `json:"blocked"`
+	BlockedUntil string                    `json:"blockedUntil,omitempty"`
+	NextProbeAt  string                    `json:"nextProbeAt,omitempty"`
+	Accounts     []OpenDesignAccountStatus `json:"accounts"`
+}
+
+// PlacementStatus is the last placement decision made by a hub: the rule and
+// branch used, the selected account and its provider hint. It never contains
+// request bodies or credentials.
+type PlacementStatus struct {
+	Rule            string `json:"rule"`
+	Branch          string `json:"branch"`
+	Selected        string `json:"selected"`
+	ProviderAccount string `json:"providerAccount"`
+	ProviderHint    string `json:"providerHint,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	At              string `json:"at,omitempty"`
 }
 
 // egressView is the local upstream health, always present so a reader can tell
@@ -154,6 +206,9 @@ type view struct {
 	ActiveProvider string           `json:"activeProvider,omitempty"`
 	FallbackReason string           `json:"fallbackReason,omitempty"`
 	Providers      []ProviderStatus `json:"providers,omitempty"`
+	// Shared OpenDesign block/probe state and last hub placement decision.
+	OpenDesign *OpenDesignStatus `json:"openDesign,omitempty"`
+	Placement  *PlacementStatus  `json:"placement,omitempty"`
 }
 
 // Options adds this process's identity to the status view. KeyID stays the
@@ -177,6 +232,12 @@ type Options struct {
 	// ActiveProvider reports the active provider name and, when a session is
 	// served by a fallback provider, the reason it is on fallback.
 	ActiveProvider func() (name, fallbackReason string)
+	// OpenDesign reports the shared OpenDesign block and probe state. Nil omits
+	// the additive object.
+	OpenDesign func() *OpenDesignStatus
+	// Placement reports the last hub placement decision. Nil omits the
+	// additive object.
+	Placement func() *PlacementStatus
 }
 
 // Handler returns the status endpoint.
@@ -244,6 +305,12 @@ func HandlerWithOptions(opts Options, keyID string, st *Store) http.HandlerFunc 
 			if providers := opts.Providers(); len(providers) > 0 {
 				v.Providers = providers
 			}
+		}
+		if opts.OpenDesign != nil {
+			v.OpenDesign = opts.OpenDesign()
+		}
+		if opts.Placement != nil {
+			v.Placement = opts.Placement()
 		}
 
 		w.Header().Set("Content-Type", "application/json")

@@ -129,6 +129,31 @@ const HeaderNotServed = "X-Fluffle-Not-Served"
 // a relayed response and stripped before a client sees it.
 const HeaderEgressFailed = "X-Fluffle-Egress-Failed"
 
+// HeaderProviderHint names the configured provider a node or hub must serve
+// for this request instead of running its local priority chain. It is internal
+// only: clients cannot set it, and it is stripped before reaching an upstream.
+const HeaderProviderHint = "X-Fluffle-Provider-Hint"
+
+// localProviderHinter is implemented by a Forwarder that remembers the
+// provider account of a locally served conversation, so a later local turn
+// keeps the hub-selected provider hint.
+type localProviderHinter interface {
+	LocalProviderHint(affinity, conversation string, subagent bool) string
+}
+
+// localProviderBlockClearer is implemented by a Forwarder that tracks a local
+// provider account's block until the provider has actually served again.
+type localProviderBlockClearer interface {
+	ClearLocalProviderBlock(provider string)
+}
+
+// localProviderRecorder is implemented by a Forwarder that records which
+// provider actually served a locally handled provider-account conversation, so
+// later turns and local blocks resolve the canonical account id.
+type localProviderRecorder interface {
+	RecordLocalProvider(affinity, conversation string, subagent bool, provider string)
+}
+
 // Moved reports whether h carries the move marker, current or legacy.
 func Moved(h http.Header) bool {
 	return h.Get(HeaderMoved) == "1" || h.Get(LegacyHeaderMoved) == "1"
@@ -224,6 +249,18 @@ type Edge struct {
 	activeFallbackReason string
 	// now is injectable for tests; nil uses time.Now.
 	now func() time.Time
+	// openDesignBlock is how long an OpenDesign 429 blocks the provider and how
+	// long a failed probe waits before the next probe. Zero uses five hours.
+	openDesignBlock time.Duration
+	// probeTimeout bounds one minimal OpenDesign probe request. Zero uses
+	// DefaultProbeTimeout.
+	probeTimeout time.Duration
+	// openDesignBlockChecker, when set, lets a hub apply its shared OpenDesign
+	// block state for this edge's own provider account to its local edge.
+	openDesignBlockChecker func(provider string) (bool, time.Time)
+	// openDesignBlockReporter, when set, is called after an OpenDesign 429 so
+	// the node can promptly tell its hubs.
+	openDesignBlockReporter func(provider string, at time.Time)
 }
 
 // SetForwarder swaps the router, or clears it while the tunnel is down so
@@ -332,8 +369,10 @@ func New(cfg *config.Config, key string) (*Edge, error) {
 				return tr
 			}(),
 		},
-		retryWindow:  DefaultEgressRetryWindow,
-		retryBackoff: egressRetryFirstDelay,
+		retryWindow:     DefaultEgressRetryWindow,
+		retryBackoff:    egressRetryFirstDelay,
+		openDesignBlock: cfg.OpenDesignBlockDuration(),
+		probeTimeout:    cfg.OpenDesignProbeTimeoutDuration(),
 	}, nil
 }
 
@@ -432,6 +471,17 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if forwarded {
 		e.rewriteSessionHeaders(r.Header)
 	}
+	// A hub-selected provider account asks this node to serve exactly that
+	// provider. The router sets it on a serve-local answer, and a hub sets it
+	// on a relayed request; a client-forged value was stripped above. Later
+	// turns of a locally served provider account carry the same hint from the
+	// router record so compaction does not switch providers.
+	forcedHint := r.Header.Get(HeaderProviderHint)
+	if forcedHint == "" && !forwarded && fwd != nil {
+		if hinter, ok := fwd.(localProviderHinter); ok {
+			forcedHint = hinter.LocalProviderHint(sid, conversation, subagent)
+		}
+	}
 
 	sessionKey := providerSessionKey(sid, conversation)
 	tokens := len(body) / 4
@@ -451,7 +501,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		cold := attempt == 0 && coldPoint
-		p, info := e.selectProvider(sessionKey, conversation, tokens, cold, tried)
+		hint := ""
+		if attempt == 0 {
+			hint = forcedHint
+		}
+		p, info := e.selectProvider(sessionKey, conversation, tokens, cold, tried, hint)
 		if p == nil {
 			if pending != nil {
 				if egressAttemptFailed && e.egress != nil {
@@ -533,8 +587,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if e.egress != nil {
 			e.egress.Success()
 		}
+		if attempt == 0 && e.HasProvidersList() && fwd != nil {
+			// Record the provider the edge actually used for this locally
+			// handled conversation, so a later local turn and a local 429
+			// block name the same provider account.
+			if recorder, ok := fwd.(localProviderRecorder); ok {
+				recorder.RecordLocalProvider(sid, conversation, subagent, p.cfg.Name)
+			}
+		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
+			// OpenDesign's 429 starts the shared five-hour block; the existing
+			// provider cooldown still governs the transparent fallback below.
+			if p.cfg.Name == OpenDesignProviderName {
+				e.markOpenDesignBlocked(p, e.nowTime())
+			}
 			// Record the cooldown before touching the body so the provider is
 			// immediately skipped by the next selection.
 			e.recordRateLimit(p, resp.Header)
@@ -564,6 +631,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pending = nil
 		}
 
+		if fwd != nil {
+			if clearer, ok := fwd.(localProviderBlockClearer); ok {
+				clearer.ClearLocalProviderBlock(p.cfg.Name)
+			}
+		}
 		e.clearProviderError(p)
 		defer cancelAttempt()
 		defer resp.Body.Close()
@@ -573,7 +645,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		StripHopByHop(w.Header())
 		stripInternal(w.Header())
 		if wantServedBy {
-			w.Header().Set(HeaderServedBy, servedByID)
+			id := servedByID
+			if forcedHint != "" {
+				id = e.servedByProviderID(p.cfg.Name)
+			}
+			w.Header().Set(HeaderServedBy, id)
 		}
 		w.WriteHeader(resp.StatusCode)
 
@@ -856,6 +932,8 @@ func providerReasonText(reason string) string {
 		return "weekly quota full (weekly_full)"
 	case reasonRateLimited:
 		return "rate limited / cooling down (rate_limited)"
+	case reasonOpenDesignBlocked:
+		return "blocked after rate limit (open_design_blocked)"
 	case reasonEgressCool:
 		return "egress cooling down (egress_cooling)"
 	case reasonEgressFailed:

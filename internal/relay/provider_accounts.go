@@ -1,0 +1,474 @@
+package relay
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/saltyduckegg/fluffled-go/internal/edge"
+	"github.com/saltyduckegg/fluffled-go/internal/health"
+	"github.com/saltyduckegg/fluffled-go/internal/status"
+)
+
+// OpenDesign placement rule constants. The explicit 90/10 branch wins: there
+// is no separate numeric 10x weight folded into the original pace-weighted
+// draw. When an OpenDesign candidate is usable, 90% of new-session first
+// placements pick an OpenDesign account directly (ignoring its pace, headroom,
+// target and weekly-full usage snapshot; its only goal is exhausting weekly
+// quota) and the remaining 10% draw the original pace-weighted pool over
+// non-OpenDesign accounts. When no OpenDesign candidate is usable, 100% of
+// placements use the original pool.
+const (
+	openDesignProviderName        = edge.OpenDesignProviderName
+	openDesignNewSessionShare     = 0.90
+	placementRuleOpenDesign       = "90/10"
+	placementRuleOriginal         = "original"
+	placementBranchOpenDesign     = "open-design"
+	placementBranchNonOpenDesign  = "non-open-design"
+	placementReasonOpenDesignRule = "90/10 explicit open-design share; ignores pace/headroom/weekly-full (consume weekly quota)"
+)
+
+// hubAccount is one independent placement account: either a legacy node-level
+// account (Provider == "") or one configured provider deployment on a node or
+// hub. Node is the raw routing id ("" means this hub).
+type hubAccount struct {
+	Node         string
+	NodeDisplay  string
+	Provider     string
+	AccountID    string
+	Entry        statusEntry
+	Status       health.Status
+	Usable       bool
+	Reason       string
+	IsOpenDesign bool
+	provider     bool
+	// usageUnknown marks a provider account with no usage snapshot of its own.
+	// Its status carries no quota metrics, so placement draws it at the floor
+	// weight instead of borrowing another provider's pace.
+	usageUnknown bool
+}
+
+// splitAccountID splits "node/provider" at the first slash.
+func splitAccountID(account string) (node, provider string) {
+	if i := strings.Index(account, "/"); i >= 0 {
+		return account[:i], account[i+1:]
+	}
+	return account, ""
+}
+
+// parseAccountID parses a node-level id or provider account id for this hub.
+// "" and the hub's own id both name the hub itself (raw "").
+func (h *Hub) parseAccountID(account string) (nodeRaw, nodeDisplay, provider, canonical string) {
+	self := h.SelfID()
+	if account == "" {
+		return "", self, "", self
+	}
+	node, prov := splitAccountID(account)
+	nodeRaw = node
+	if node == self {
+		nodeRaw = ""
+	}
+	canonical = node
+	if prov != "" {
+		canonical = node + "/" + prov
+	}
+	return nodeRaw, canonical, prov, canonical
+}
+
+// storedAffinity is the value kept in the hub affinity map for an account.
+// The hub's own legacy account keeps "" for compatibility with older records;
+// provider accounts are stored by their full account id.
+func storedAffinity(canonical, selfID string) string {
+	if canonical == selfID {
+		return ""
+	}
+	return canonical
+}
+
+// sameAccount compares two account identifiers after canonicalizing the hub's
+// own legacy aliases ("" and the hub id are the same account).
+func (h *Hub) sameAccount(a, b string) bool {
+	_, _, _, ca := h.parseAccountID(a)
+	_, _, _, cb := h.parseAccountID(b)
+	return ca == cb
+}
+
+func accountCanonicalID(nodeRaw, provider, selfID string) string {
+	node := nodeRaw
+	if node == "" {
+		node = selfID
+	}
+	if provider == "" {
+		return node
+	}
+	return node + "/" + provider
+}
+
+func providerEntriesFromStatuses(list []status.ProviderStatus) []providerStatusEntry {
+	out := make([]providerStatusEntry, 0, len(list))
+	for _, ps := range list {
+		out = append(out, providerStatusEntry{
+			Name:       ps.Name,
+			Usable:     ps.Usable,
+			OK:         ps.OK,
+			Blocked:    ps.Blocked,
+			Cooling:    ps.Cooling,
+			WeeklyFull: ps.WeeklyFull,
+			Headroom:   ps.Headroom,
+			MonthlyPct: float64(ps.Windows.Monthly.Percent) / 100,
+			ResetAt:    ps.Windows.Monthly.ResetsAt,
+			Reason:     ps.Reason,
+			Fresh:      ps.Fresh,
+		})
+	}
+	return out
+}
+
+func decodeProviderStatuses(raw json.RawMessage) []providerStatusEntry {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var list []struct {
+		Name       string  `json:"name"`
+		Usable     bool    `json:"usable"`
+		OK         *bool   `json:"ok"`
+		Blocked    bool    `json:"blocked"`
+		Cooling    bool    `json:"cooling"`
+		WeeklyFull bool    `json:"weeklyFull"`
+		Headroom   float64 `json:"headroom"`
+		Reason     string  `json:"reason"`
+		Fresh      *bool   `json:"fresh"`
+		Windows    struct {
+			Monthly struct {
+				Percent  int       `json:"percent"`
+				ResetsAt time.Time `json:"resetsAt"`
+			} `json:"monthly"`
+		} `json:"windows"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil || len(list) == 0 {
+		return nil
+	}
+	out := make([]providerStatusEntry, 0, len(list))
+	for _, p := range list {
+		if p.Name == "" {
+			continue
+		}
+		fresh := true
+		if p.Fresh != nil {
+			fresh = *p.Fresh
+		}
+		ok := true
+		if p.OK != nil {
+			ok = *p.OK
+		}
+		out = append(out, providerStatusEntry{
+			Name:       p.Name,
+			Usable:     p.Usable,
+			OK:         ok,
+			Blocked:    p.Blocked,
+			Cooling:    p.Cooling,
+			WeeklyFull: p.WeeklyFull,
+			Headroom:   p.Headroom,
+			MonthlyPct: float64(p.Windows.Monthly.Percent) / 100,
+			ResetAt:    p.Windows.Monthly.ResetsAt,
+			Reason:     p.Reason,
+			Fresh:      fresh,
+		})
+	}
+	return out
+}
+
+// accountsForEntry turns one node/hub status into its placement accounts.
+// A legacy status without providers[] yields one legacy account with no
+// provider hint; a providers[] status yields one account per provider.
+func (h *Hub) accountsForEntry(nodeRaw string, e statusEntry, now time.Time) []hubAccount {
+	self := h.SelfID()
+	nodeDisplay := nodeRaw
+	if nodeRaw == "" {
+		nodeDisplay = self
+	}
+	if len(e.providers) == 0 {
+		reason := legacyAccountReason(e)
+		return []hubAccount{{
+			Node:        nodeRaw,
+			NodeDisplay: nodeDisplay,
+			AccountID:   nodeDisplay,
+			Entry:       e,
+			Status:      e.s,
+			Usable:      reason == "",
+			Reason:      reason,
+		}}
+	}
+	out := make([]hubAccount, 0, len(e.providers))
+	for _, ps := range e.providers {
+		acct := h.accountFromProvider(nodeRaw, nodeDisplay, e, ps, now)
+		if acct.AccountID != "" {
+			out = append(out, acct)
+		}
+	}
+	return out
+}
+
+func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps providerStatusEntry, now time.Time) hubAccount {
+	id := accountCanonicalID(nodeRaw, ps.Name, h.SelfID())
+	acct := hubAccount{
+		Node:         nodeRaw,
+		NodeDisplay:  nodeDisplay,
+		Provider:     ps.Name,
+		AccountID:    id,
+		provider:     true,
+		IsOpenDesign: ps.Name == openDesignProviderName,
+	}
+	if acct.IsOpenDesign {
+		st := health.Status{
+			MonthlyPct: ps.MonthlyPct,
+			ResetAt:    ps.ResetAt,
+			Headroom:   ps.Headroom,
+		}
+		acct.Status = st
+		sharedBlocked, _ := h.openDesignAccountBlock(id)
+		reason := ""
+		switch {
+		case e.draining:
+			reason = "draining"
+		case !e.serveLocal || e.egressFailed || e.s.EgressFailed:
+			reason = "egress failed"
+		case sharedBlocked:
+			reason = "open-design blocked"
+		case ps.Blocked || ps.Reason == "open_design_blocked":
+			reason = "open-design blocked"
+		case ps.Cooling || ps.Reason == "rate_limited" || ps.Reason == "egress_cooling" ||
+			ps.Reason == "egress_failure" || ps.Reason == "unavailable" || ps.Reason == "unusable":
+			// Weekly-full, headroom, pace and snapshot freshness are ignored
+			// for OpenDesign: its only goal is exhausting weekly quota.
+			reason = "unavailable"
+		case !ps.Usable && !ps.WeeklyFull && ps.Reason != "weekly_full":
+			// A node-reported blocked or unusable provider stays unavailable
+			// even when the hub shared state has no block record yet.
+			reason = "unavailable"
+		}
+		acct.Reason = reason
+		acct.Usable = reason == ""
+		entry := e
+		entry.s = st
+		entry.providers = nil
+		entry.stale = false
+		acct.Entry = entry
+		return acct
+	}
+
+	st := e.s
+	ownSnapshot := ps.hasSnapshot()
+	if ownSnapshot {
+		// Use this provider's own snapshot, including zero headroom (exhausted)
+		// and its own freshness; the node-level fields can belong to another
+		// provider and must not leak into this account.
+		st.MonthlyPct = ps.MonthlyPct
+		if !ps.ResetAt.IsZero() {
+			st.ResetAt = ps.ResetAt
+		}
+		st.Headroom = ps.Headroom
+		if ps.OK {
+			st.Stale = !ps.Fresh
+		}
+	} else {
+		// No usage snapshot of its own: do not inherit the node-level snapshot,
+		// staleness or headroom, which may belong to another provider. Empty
+		// usage_url is supported, so the provider's own status decides whether
+		// it is usable; its usage metrics stay unknown.
+		st = health.Status{}
+	}
+	acct.Status = st
+	acct.usageUnknown = !ownSnapshot
+	reason := ""
+	// Only node-wide conditions come from the node entry; freshness and
+	// headroom are checked from this provider's own state below.
+	switch {
+	case e.draining:
+		reason = "draining"
+	case e.s.EgressFailed || e.egressFailed:
+		reason = "egress failed"
+	case ps.Cooling || ps.Reason == "rate_limited" || ps.Reason == "egress_cooling" ||
+		ps.Reason == "egress_failure" || ps.Reason == "unavailable" ||
+		(ps.Reason == "weekly_full" || ps.WeeklyFull):
+		reason = "unusable"
+	case !ps.Usable && ps.Reason != "":
+		reason = "unusable"
+	case !ownSnapshot && !ps.Usable:
+		// Without a snapshot there is no headroom gate; the provider's own
+		// usable flag is its availability.
+		reason = "unusable"
+	case ownSnapshot && !health.Usable(st, 0.02):
+		reason = "unusable"
+	}
+	acct.Reason = reason
+	acct.Usable = reason == ""
+	entry := e
+	entry.s = st
+	entry.providers = nil
+	// Node-level staleness belongs to whichever provider the top-level
+	// snapshot came from; a provider account carries only its own state.
+	entry.stale = false
+	acct.Entry = entry
+	return acct
+}
+
+// hasSnapshot reports whether this provider entry carries its own usage
+// snapshot. Decoded and edge-built statuses set OK; tests that build entries as
+// literals may leave it unset, so a positive field also counts as a snapshot.
+func (ps providerStatusEntry) hasSnapshot() bool {
+	if ps.OK {
+		return true
+	}
+	return ps.Fresh || ps.Headroom > 0 || ps.MonthlyPct > 0 || !ps.ResetAt.IsZero()
+}
+
+// accountPace returns an account's placement pace, or -1 when its usage is
+// unknown because it has no snapshot of its own.
+func accountPace(acct hubAccount, target float64, now time.Time) float64 {
+	if acct.usageUnknown {
+		return -1
+	}
+	return health.Pace(acct.Status, target, now)
+}
+
+func placementNodeForAccount(acct hubAccount, pace float64, reason string) placementNode {
+	if acct.usageUnknown {
+		// A no-snapshot account has no metrics to report; leave them nil instead
+		// of rendering the zero status as real usage.
+		n := placementNode{ID: acct.AccountID, Reason: reason}
+		if acct.provider {
+			u := acct.Usable
+			n.Usable = &u
+			n.Provider = acct.Provider
+			n.Hint = acct.Provider
+		}
+		return n
+	}
+	n := placementNodeMetrics(acct.AccountID, acct.Entry, pace, reason)
+	if acct.provider {
+		u := acct.Usable
+		n.Usable = &u
+		n.Provider = acct.Provider
+		n.Hint = acct.Provider
+	}
+	return n
+}
+
+func legacyAccountReason(e statusEntry) string {
+	switch {
+	case e.draining:
+		return "draining"
+	case e.s.Stale || e.stale:
+		return "stale"
+	case e.s.EgressFailed || e.egressFailed:
+		return "egress failed"
+	case !health.Usable(e.s, 0.02):
+		return "unusable"
+	default:
+		return ""
+	}
+}
+
+// pickWeightedHubAccount draws one account from a usable non-OpenDesign pool
+// with the same pace weighting as selectNode's original pool. rnd is one draw
+// value in [0,1).
+func pickWeightedHubAccount(accounts []hubAccount, target float64, now time.Time, rnd float64) hubAccount {
+	cands := placementCandidatesFor(accounts)
+	assignPlacementWeights(cands, target, now)
+	idx := pickPlacement(cands, rnd)
+	if idx < 0 {
+		return accounts[0]
+	}
+	for _, a := range accounts {
+		if a.AccountID == cands[idx].ID {
+			return a
+		}
+	}
+	return accounts[0]
+}
+
+// selectFallbackAccount chooses this hub's own account for a local fallback
+// after a peer failed, using the same availability and 90/10 selection rules as
+// normal placement. A legacy hub with no provider accounts keeps its single
+// account with an empty provider. It returns false when no own account is
+// usable, so a fallback never bypasses a block or stale/egress failure by
+// letting the edge pick unguided.
+func (h *Hub) selectFallbackAccount(self statusEntry, now time.Time) (hubAccount, bool) {
+	accts := h.accountsForEntry("", self, now)
+	if len(accts) == 1 && !accts[0].provider {
+		// Legacy single-account hubs keep their existing unguided local
+		// fallback behavior.
+		return accts[0], true
+	}
+	usable := make([]hubAccount, 0, len(accts))
+	for _, acct := range accts {
+		if !acct.Usable || acct.Reason != "" {
+			continue
+		}
+		usable = append(usable, acct)
+	}
+	if len(usable) == 0 {
+		return hubAccount{}, false
+	}
+	var odList, nonOD []hubAccount
+	for _, a := range usable {
+		if a.IsOpenDesign {
+			odList = append(odList, a)
+		} else {
+			nonOD = append(nonOD, a)
+		}
+	}
+	if len(odList) > 0 {
+		roll := h.rnd()
+		if roll < openDesignNewSessionShare || len(nonOD) == 0 {
+			chosen := odList[0]
+			if len(odList) > 1 {
+				idx := int(h.rnd() * float64(len(odList)))
+				if idx >= len(odList) {
+					idx = len(odList) - 1
+				}
+				chosen = odList[idx]
+			}
+			return chosen, true
+		}
+		return pickWeightedHubAccount(nonOD, h.targetPct, now, h.rnd()), true
+	}
+	return pickWeightedHubAccount(nonOD, h.targetPct, now, h.rnd()), true
+}
+
+// lookupAccount returns the account for a raw node id and provider name
+// ("" for the legacy node-level account). It reads the status through entryOf.
+func (h *Hub) lookupAccount(ctx context.Context, nodeRaw, provider string) (hubAccount, statusEntry, bool) {
+	e, ok := h.entryOf(ctx, nodeRaw)
+	if !ok {
+		return hubAccount{}, statusEntry{}, false
+	}
+	accounts := h.accountsForEntry(nodeRaw, e, h.now())
+	for _, acct := range accounts {
+		if acct.Provider == provider {
+			return acct, e, true
+		}
+	}
+	return hubAccount{}, e, false
+}
+
+// accountsForNode returns every account exposed by a node/hub status.
+func (h *Hub) accountsForNode(ctx context.Context, nodeRaw string, now time.Time) ([]hubAccount, statusEntry, bool) {
+	e, ok := h.entryOf(ctx, nodeRaw)
+	if !ok {
+		return nil, statusEntry{}, false
+	}
+	return h.accountsForEntry(nodeRaw, e, now), e, true
+}
+
+// logCandidate is kept separate so selectNode's existing log format stays
+// identical for legacy accounts while provider accounts add provider/rule
+// columns.
+func logCandidate(prefix, name string, e statusEntry, pace float64, usageUnknown bool, fields, extra string, usable bool, reason string) {
+	log.Printf("%s %s %s usable=%t%s %s%s",
+		prefix, name, placementMetricsLog(e, pace, usageUnknown), usable, extra, fields, logReason(reason))
+}

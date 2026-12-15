@@ -35,6 +35,54 @@ func snapshot(at time.Time, headroom int) meter.Snapshot {
 	}
 }
 
+func TestStatusAddsOpenDesignAndPlacementFields(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	st := &Store{}
+	st.Set(snapshot(now, 50))
+	h := HandlerWithOptions(Options{
+		ID:     "hub-a",
+		Role:   "hub",
+		MaxAge: 5 * time.Minute,
+		Now:    func() time.Time { return now },
+		OpenDesign: func() *OpenDesignStatus {
+			return &OpenDesignStatus{
+				Blocked: true, BlockedUntil: now.Add(5 * time.Hour).Format(time.RFC3339),
+				NextProbeAt: now.Add(5 * time.Hour).Format(time.RFC3339),
+				Accounts: []OpenDesignAccountStatus{{
+					Account: "laptop/open-design", Blocked: true,
+					ProbeAttempts: 1, LastProbeResult: "failed", Revision: 2,
+				}},
+			}
+		},
+		Placement: func() *PlacementStatus {
+			return &PlacementStatus{
+				Rule: "90/10", Branch: "open-design", Selected: "laptop/open-design",
+				ProviderAccount: "laptop/open-design", ProviderHint: "open-design",
+			}
+		},
+	}, "hub-a", st)
+	v := decodeStatus(t, h)
+	for _, key := range []string{"id", "role", "draining", "key", "ok", "fresh", "headroom",
+		"binding", "ageSeconds", "serveLocal", "egress", "windows", "spend", "openDesign", "placement"} {
+		if _, ok := v[key]; !ok {
+			t.Fatalf("status missing %q: %v", key, v)
+		}
+	}
+	od := v["openDesign"].(map[string]any)
+	if od["blocked"] != true || od["blockedUntil"] == nil || od["nextProbeAt"] == nil {
+		t.Fatalf("openDesign = %v", od)
+	}
+	accounts := od["accounts"].([]any)
+	if len(accounts) != 1 || accounts[0].(map[string]any)["account"] != "laptop/open-design" ||
+		accounts[0].(map[string]any)["probeAttempts"] != float64(1) {
+		t.Fatalf("openDesign accounts = %v", accounts)
+	}
+	pl := v["placement"].(map[string]any)
+	if pl["rule"] != "90/10" || pl["providerAccount"] != "laptop/open-design" || pl["providerHint"] != "open-design" {
+		t.Fatalf("placement = %v", pl)
+	}
+}
+
 // Every new key is present even when false or zero, and the old keys keep
 // their names and meaning: ok is "a snapshot exists", not freshness.
 func TestStatusAlwaysEmitsNewKeysAndOldKeys(t *testing.T) {

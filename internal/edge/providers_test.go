@@ -614,7 +614,12 @@ func TestRateLimitTransparentRetryCooldownAndRecovery(t *testing.T) {
 	p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":{"type":"rate_limit_error","message":"rate limit exceeded"}}`)
 	p1.setRetryAfter("120")
 	p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
-	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+	// Use a generic provider name here: the open-design name has its own
+	// five-hour block, while this test exercises the existing per-provider
+	// cooldown and recovery behavior.
+	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{
+		edit: func(p1, p2 *config.Provider) { p1.Name = "provider-a" },
+	})
 	e.SetNow(func() time.Time { return now })
 	logs := captureLogs(t)
 
@@ -630,7 +635,7 @@ func TestRateLimitTransparentRetryCooldownAndRecovery(t *testing.T) {
 		t.Fatalf("retried body = %q", got)
 	}
 	states := statusMap(t, e)
-	p1s, p2s := states["open-design"], states["opencode-go"]
+	p1s, p2s := states["provider-a"], states["opencode-go"]
 	if p1s["cooling"] != true || p1s["usable"] != false || p1s["reason"] != "rate_limited" ||
 		p1s["cooldownUntil"] != base.Add(120*time.Second).Format(time.RFC3339) {
 		t.Fatalf("provider 1 after 429 = %v", p1s)
@@ -642,7 +647,7 @@ func TestRateLimitTransparentRetryCooldownAndRecovery(t *testing.T) {
 	if active != "opencode-go" || fallback != "rate_limited" {
 		t.Fatalf("active/fallback = %q/%q", active, fallback)
 	}
-	if !strings.Contains(logs.String(), "rate_limited") || !strings.Contains(logs.String(), "open-design") {
+	if !strings.Contains(logs.String(), "rate_limited") || !strings.Contains(logs.String(), "provider-a") {
 		t.Fatalf("logs = %s", logs.String())
 	}
 
@@ -662,9 +667,9 @@ func TestRateLimitTransparentRetryCooldownAndRecovery(t *testing.T) {
 		t.Fatalf("requests while sticky fallback = p1:%d p2:%d", p1.count(), p2.count())
 	}
 	states = statusMap(t, e)
-	if states["open-design"]["cooling"] != false || states["open-design"]["usable"] != true ||
-		states["open-design"]["cooldownUntil"] != nil {
-		t.Fatalf("provider 1 after cooldown expiry = %v", states["open-design"])
+	if states["provider-a"]["cooling"] != false || states["provider-a"]["usable"] != true ||
+		states["provider-a"]["cooldownUntil"] != nil {
+		t.Fatalf("provider 1 after cooldown expiry = %v", states["provider-a"])
 	}
 	if states["opencode-go"]["active"] != true {
 		t.Fatalf("sticky fallback became inactive: %v", states["opencode-go"])
@@ -679,8 +684,8 @@ func TestRateLimitTransparentRetryCooldownAndRecovery(t *testing.T) {
 		t.Fatalf("requests after new session = p1:%d p2:%d", p1.count(), p2.count())
 	}
 	states = statusMap(t, e)
-	if states["open-design"]["active"] != true || states["open-design"]["usable"] != true {
-		t.Fatalf("provider 1 after recovery = %v", states["open-design"])
+	if states["provider-a"]["active"] != true || states["provider-a"]["usable"] != true {
+		t.Fatalf("provider 1 after recovery = %v", states["provider-a"])
 	}
 	if !strings.Contains(logs.String(), "recovery") {
 		t.Fatalf("logs missing recovery: %s", logs.String())
