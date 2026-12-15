@@ -609,15 +609,6 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if e.egress != nil {
 			e.egress.Success()
 		}
-		if attempt == 0 && e.HasProvidersList() && fwd != nil {
-			// Record the provider the edge actually used for this locally
-			// handled conversation, so a later local turn and a local 429
-			// block name the same provider account.
-			if recorder, ok := fwd.(localProviderRecorder); ok {
-				recorder.RecordLocalProvider(sid, conversation, subagent, p.cfg.Name)
-			}
-		}
-
 		if resp.StatusCode == http.StatusTooManyRequests {
 			// OpenDesign's 429 starts the shared five-hour block; the existing
 			// provider cooldown still governs the transparent fallback below.
@@ -656,6 +647,15 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if fwd != nil {
 			if clearer, ok := fwd.(localProviderBlockClearer); ok {
 				clearer.ClearLocalProviderBlock(p.cfg.Name)
+			}
+			// Record the provider that actually served this locally handled
+			// conversation. A quota fallback can use a later attempt in this
+			// request; recording the first attempt would pin the next turn to
+			// the provider that just failed and repeat the same error.
+			if e.HasProvidersList() {
+				if recorder, ok := fwd.(localProviderRecorder); ok {
+					recorder.RecordLocalProvider(sid, conversation, subagent, p.cfg.Name)
+				}
 			}
 		}
 		e.clearProviderError(p)
