@@ -71,6 +71,7 @@ func TestStaleEdgeProbeResultDoesNotClearNewerBlock(t *testing.T) {
 	if st["blocked"] != true || st["blockedUntil"] != newerUntil.UTC().Format(time.RFC3339) ||
 		st["nextProbeAt"] != newerUntil.UTC().Format(time.RFC3339) ||
 		st["lastProbeResult"] == "success" || st["recoveredAt"] != nil ||
+		st["lastProbeAt"] != nil ||
 		(attempts != nil && attempts != float64(0)) {
 		t.Fatalf("state after stale probe 200 = %v; want newer block until %s preserved",
 			st, newerUntil.UTC().Format(time.RFC3339))
@@ -85,6 +86,7 @@ func TestStaleEdgeProbeResultDoesNotClearNewerBlock(t *testing.T) {
 	st = statusMap(t, edge)["open-design"]
 	if st["blocked"] != false || st["usable"] != true || st["lastProbeResult"] != "success" ||
 		st["probeAttempts"] != float64(1) || st["recoveredAt"] != now.UTC().Format(time.RFC3339) ||
+		st["lastProbeAt"] != now.UTC().Format(time.RFC3339) ||
 		st["blockedUntil"] != nil || st["nextProbeAt"] != nil {
 		t.Fatalf("state after current-generation probe 200 = %v; want recovered", st)
 	}

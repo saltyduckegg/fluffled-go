@@ -228,7 +228,14 @@ func (h *Hub) selfKeyID() string {
 func (h *Hub) entryOf(ctx context.Context, id string) (statusEntry, bool) {
 	if id == "" || id == h.SelfID() {
 		s, ok := h.status(ctx)
-		if !ok {
+		var providers []providerStatusEntry
+		if h.edge != nil && h.edge.HasProvidersList() {
+			providers = providerEntriesFromStatuses(h.edge.ProviderStatuses())
+		}
+		// A configured provider chain stays visible for placement even when
+		// the legacy top-level usage snapshot is unavailable (for example an
+		// OpenDesign-only node with no usage endpoint).
+		if !ok && len(providers) == 0 {
 			return statusEntry{}, false
 		}
 		e := statusEntry{
@@ -239,9 +246,7 @@ func (h *Hub) entryOf(ctx context.Context, id string) (statusEntry, bool) {
 			serveLocal:   !s.EgressFailed,
 			stale:        s.Stale,
 			egressFailed: s.EgressFailed,
-		}
-		if h.edge != nil && h.edge.HasProvidersList() {
-			e.providers = providerEntriesFromStatuses(h.edge.ProviderStatuses())
+			providers:    providers,
 		}
 		return e, true
 	}
@@ -324,7 +329,11 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
 		return statusEntry{}, false
 	}
-	if !v.OK {
+	providers := decodeProviderStatuses(v.Providers)
+	// A legacy status with no usage snapshot is unavailable as before, but an
+	// additive providers[] list is still usable on its own (for example an
+	// OpenDesign-only node with no usage endpoint).
+	if !v.OK && len(providers) == 0 {
 		return statusEntry{}, false
 	}
 	role := v.Role
@@ -350,7 +359,6 @@ func (h *Hub) fetchStatus(ctx context.Context, id string) (statusEntry, bool) {
 	}
 	stale := !fresh
 	egressFailed := !serveLocal || !egressOK
-	providers := decodeProviderStatuses(v.Providers)
 	return statusEntry{
 		s: health.Status{
 			MonthlyPct:   float64(v.Windows.Monthly.Percent) / 100,

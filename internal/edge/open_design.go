@@ -285,6 +285,7 @@ func (e *Edge) applyProbeResult(provider string, probeGen uint64, res ProbeResul
 	}
 	p.odBlockGen++
 	p.odProbeAttempts++
+	p.odLastProbeAt = now
 	p.odLastProbeResult = "failed"
 	p.odLastProbeError = res.Error
 	if res.OK {

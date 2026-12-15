@@ -293,7 +293,8 @@ func TestOpenDesignProbeMinimalRequestAndRecovery(t *testing.T) {
 	states := statusMap(t, e)
 	od := states["open-design"]
 	if od["blocked"] != false || od["usable"] != true || od["lastProbeResult"] != "success" ||
-		od["probeAttempts"] != float64(1) || od["recoveredAt"] != now.UTC().Format(time.RFC3339) {
+		od["probeAttempts"] != float64(1) || od["recoveredAt"] != now.UTC().Format(time.RFC3339) ||
+		od["lastProbeAt"] != now.UTC().Format(time.RFC3339) {
 		t.Fatalf("open-design after successful probe = %v", od)
 	}
 	if od["blockedUntil"] != nil || od["nextProbeAt"] != nil {
@@ -340,7 +341,8 @@ func TestOpenDesignProbeFailureDetailAndReschedule(t *testing.T) {
 		od := states["open-design"]
 		wantNext := now.Add(5 * time.Hour).UTC().Format(time.RFC3339)
 		if od["blocked"] != true || od["lastProbeResult"] != "failed" || od["lastProbeError"] != tc.detail ||
-			od["blockedUntil"] != wantNext || od["nextProbeAt"] != wantNext {
+			od["blockedUntil"] != wantNext || od["nextProbeAt"] != wantNext ||
+			od["lastProbeAt"] != now.UTC().Format(time.RFC3339) {
 			t.Fatalf("after failed probe %d state = %v; want next %s", tc.code, od, wantNext)
 		}
 		now = now.Add(5 * time.Hour)
@@ -362,7 +364,8 @@ func TestOpenDesignProbeFailureDetailAndReschedule(t *testing.T) {
 	}
 	od := statusMap(t, e2)["open-design"]
 	if od["blocked"] != true || od["lastProbeResult"] != "failed" || od["lastProbeError"] != "transport" ||
-		od["nextProbeAt"] != now.Add(5*time.Hour).UTC().Format(time.RFC3339) {
+		od["nextProbeAt"] != now.Add(5*time.Hour).UTC().Format(time.RFC3339) ||
+		od["lastProbeAt"] != now.UTC().Format(time.RFC3339) {
 		t.Fatalf("transport failure state = %v", od)
 	}
 
@@ -389,7 +392,8 @@ func TestOpenDesignProbeFailureDetailAndReschedule(t *testing.T) {
 	}
 	od = statusMap(t, e3)["open-design"]
 	if od["blocked"] != true || od["lastProbeResult"] != "failed" || od["lastProbeError"] != "timeout" ||
-		od["nextProbeAt"] != now.Add(5*time.Hour).UTC().Format(time.RFC3339) {
+		od["nextProbeAt"] != now.Add(5*time.Hour).UTC().Format(time.RFC3339) ||
+		od["lastProbeAt"] != now.UTC().Format(time.RFC3339) {
 		t.Fatalf("timeout failure state = %v", od)
 	}
 
