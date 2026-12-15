@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,10 +46,11 @@ func TestNoSnapshotProviderUsesOwnStatusAndNeutralWeight(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			buf := captureLog(t)
 			raw := `[` + tc.primaryJSON + `,` + noSnapshot + `]`
 			entry := statusEntry{
 				s: tc.nodeStatus, key: "laptop", role: config.KindNode, serveLocal: true,
-				stale: tc.nodeStale, at: now, providers: decodeProviderStatuses(json.RawMessage(raw)),
+				stale: tc.nodeStale, at: time.Now(), providers: decodeProviderStatuses(json.RawMessage(raw)),
 			}
 			h := newProviderTestHub(now, func() float64 { return 0.999 })
 			h.priority = []string{"laptop"}
@@ -84,7 +86,11 @@ func TestNoSnapshotProviderUsesOwnStatusAndNeutralWeight(t *testing.T) {
 			if !ok || !looked.Usable || looked.Reason != "" {
 				t.Fatalf("lookupAccount(laptop, backup-go) = %+v ok=%v; want usable", looked, ok)
 			}
+			if cached := h.cachedAccountPace("laptop/backup-go"); cached >= 0 {
+				t.Fatalf("cachedAccountPace(laptop/backup-go) = %v; want unknown (-1)", cached)
+			}
 
+			var selected placement
 			switch tc.name {
 			case "healthy top-level":
 				if !primary.Usable || primary.Status.Headroom != 0.80 || primary.Status.MonthlyPct != 0.05 {
@@ -95,6 +101,10 @@ func TestNoSnapshotProviderUsesOwnStatusAndNeutralWeight(t *testing.T) {
 				if !ok || p.Account != "laptop/opencode-go" {
 					t.Fatalf("healthy selection = %+v ok=%v; want opencode-go at the heavier known-pace weight", p, ok)
 				}
+				if !strings.Contains(buf.String(), "selected laptop/opencode-go month=5%") ||
+					!strings.Contains(buf.String(), "reason=weighted pace ") {
+					t.Fatalf("known provider metrics missing from logs: %q", buf.String())
+				}
 				h.Rnd = func() float64 { return 0.999 }
 				p, ok = h.selectNode(context.Background(), "", "sess-r5-backup", "conv-r5-backup")
 				if !ok || p.Account != "laptop/backup-go" || p.Provider != "backup-go" {
@@ -103,6 +113,7 @@ func TestNoSnapshotProviderUsesOwnStatusAndNeutralWeight(t *testing.T) {
 				if p.Weight != placementWeightFloor {
 					t.Fatalf("no-snapshot backup-go weight = %v; want floor %v (not opencode-go headroom weight)", p.Weight, placementWeightFloor)
 				}
+				selected = p
 			default:
 				if primary.Usable {
 					t.Fatalf("%s: opencode-go unexpectedly usable: %+v", tc.name, primary)
@@ -116,6 +127,62 @@ func TestNoSnapshotProviderUsesOwnStatusAndNeutralWeight(t *testing.T) {
 				if tc.name == "exhausted top-level" && (p.SawStale || p.SawEgress) {
 					t.Fatalf("%s selection marked refusal stale=%v egress=%v", tc.name, p.SawStale, p.SawEgress)
 				}
+				selected = p
+			}
+
+			if !selected.UsageUnknown || selected.Pace >= 0 {
+				t.Fatalf("backup-go selection = %+v; want unknown usage and no pace", selected)
+			}
+			logs := buf.String()
+			for _, bad := range []string{"backup-go month=0%", "reset=0001-01-01", "pace=4.5000", "weighted pace 4.5000"} {
+				if strings.Contains(logs, bad) {
+					t.Fatalf("logs contain fabricated no-snapshot metric %q: %q", bad, logs)
+				}
+			}
+			if !strings.Contains(logs, "laptop/backup-go month=unknown reset=unknown pace=unknown headroom=unknown") {
+				t.Fatalf("logs missing unknown metrics for no-snapshot account: %q", logs)
+			}
+			if !strings.Contains(logs, "reason=unknown usage floor weight=0.0010") {
+				t.Fatalf("logs missing unknown-usage selection reason: %q", logs)
+			}
+
+			summary := h.placementSummaryFor(placementKindFirst, selected, "")
+			if summary.Selected.Month != nil || summary.Selected.Reset != nil ||
+				summary.Selected.Pace != nil || summary.Selected.Headroom != nil {
+				t.Fatalf("summary selected = %+v; fabricated metrics for no-snapshot account", summary.Selected)
+			}
+			if summary.Selected.Usable == nil || !*summary.Selected.Usable || summary.Selected.Provider != "backup-go" {
+				t.Fatalf("summary selected = %+v; want usable backup-go provider", summary.Selected)
+			}
+			for _, c := range summary.Candidates {
+				switch c.ID {
+				case "laptop/backup-go":
+					if c.Month != nil || c.Reset != nil || c.Pace != nil || c.Headroom != nil {
+						t.Fatalf("candidate = %+v; fabricated metrics for no-snapshot account", c)
+					}
+					if c.Usable == nil || !*c.Usable {
+						t.Fatalf("candidate = %+v; want usable no-snapshot account", c)
+					}
+				case "laptop/opencode-go":
+					if c.Month == nil || c.Reset == nil || c.Pace == nil || c.Headroom == nil {
+						t.Fatalf("candidate = %+v; known provider metrics missing", c)
+					}
+				}
+			}
+			line := summary.line()
+			if strings.Contains(line, "reset=0001-01-01") || strings.Contains(line, "pace=4.5") ||
+				strings.Contains(line, "month=0%") {
+				t.Fatalf("summary line = %q; fabricated metrics for no-snapshot account", line)
+			}
+			encoded := summary.encode()
+			if strings.Contains(encoded, `"reset":"0001-01-01"`) || strings.Contains(encoded, `"pace":4.5`) {
+				t.Fatalf("summary JSON = %s; fabricated metrics for no-snapshot account", encoded)
+			}
+			ps := h.PlacementStatus()
+			if ps == nil || strings.Contains(ps.Reason, "weighted pace") ||
+				strings.Contains(ps.Reason, "4.5000") ||
+				!strings.Contains(ps.Reason, "unknown usage floor weight=0.0010") {
+				t.Fatalf("placement status = %+v; want unknown-usage floor reason without fabricated pace", ps)
 			}
 		})
 	}

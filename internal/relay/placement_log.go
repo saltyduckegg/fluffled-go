@@ -67,6 +67,26 @@ func placementNodeMetrics(name string, e statusEntry, pace float64, reason strin
 	return n
 }
 
+// placementMetricsLog renders the metric columns of a placement log line. An
+// account with unknown usage is printed as unknown rather than with the zero
+// values of an empty status.
+func placementMetricsLog(e statusEntry, pace float64, usageUnknown bool) string {
+	if usageUnknown {
+		return "month=unknown reset=unknown pace=unknown headroom=unknown"
+	}
+	return fmt.Sprintf("month=%.0f%% reset=%s pace=%.4f headroom=%.2f",
+		e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), pace, e.s.Headroom)
+}
+
+// selectionReason renders the weighted selection reason. A no-snapshot
+// account has unknown pace and draws at the neutral floor weight.
+func selectionReason(usageUnknown bool, pace, weight, share float64, suffix string) string {
+	if usageUnknown {
+		return fmt.Sprintf("unknown usage floor weight=%.4f share=%.0f%%%s", weight, share*100, suffix)
+	}
+	return fmt.Sprintf("weighted pace %.4f weight=%.4f share=%.0f%%%s", pace, weight, share*100, suffix)
+}
+
 func (n placementNode) String() string {
 	if n.Month == nil || n.Reset == nil || n.Pace == nil || n.Headroom == nil {
 		out := n.ID

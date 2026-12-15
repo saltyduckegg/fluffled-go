@@ -325,6 +325,10 @@ func TestHubSelfProviderMoveResolvesOldPace(t *testing.T) {
 		Name: "opencode-go", BaseURL: "http://127.0.0.1:1", SessionHeader: "X-Opencode-Session",
 		AuthHeader: "Authorization", AuthScheme: "Bearer", KeyFile: keyFile, Model: "go-model",
 	}})
+	h.edge.SetProviderUsage("opencode-go", meter.Snapshot{
+		Monthly:   meter.Window{Percent: 5, ResetsAt: now.Add(10 * 24 * time.Hour)},
+		FetchedAt: now,
+	}, nil)
 	p, ok := h.selectNode(context.Background(), "", "sess-f7", "conv-f7")
 	if !ok {
 		t.Fatal("selectNode failed")

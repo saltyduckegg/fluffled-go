@@ -325,7 +325,28 @@ func (ps providerStatusEntry) hasSnapshot() bool {
 	return ps.Fresh || ps.Headroom > 0 || ps.MonthlyPct > 0 || !ps.ResetAt.IsZero()
 }
 
+// accountPace returns an account's placement pace, or -1 when its usage is
+// unknown because it has no snapshot of its own.
+func accountPace(acct hubAccount, target float64, now time.Time) float64 {
+	if acct.usageUnknown {
+		return -1
+	}
+	return health.Pace(acct.Status, target, now)
+}
+
 func placementNodeForAccount(acct hubAccount, pace float64, reason string) placementNode {
+	if acct.usageUnknown {
+		// A no-snapshot account has no metrics to report; leave them nil instead
+		// of rendering the zero status as real usage.
+		n := placementNode{ID: acct.AccountID, Reason: reason}
+		if acct.provider {
+			u := acct.Usable
+			n.Usable = &u
+			n.Provider = acct.Provider
+			n.Hint = acct.Provider
+		}
+		return n
+	}
 	n := placementNodeMetrics(acct.AccountID, acct.Entry, pace, reason)
 	if acct.provider {
 		u := acct.Usable
@@ -381,8 +402,7 @@ func (h *Hub) accountsForNode(ctx context.Context, nodeRaw string, now time.Time
 // logCandidate is kept separate so selectNode's existing log format stays
 // identical for legacy accounts while provider accounts add provider/rule
 // columns.
-func logCandidate(prefix, name string, e statusEntry, pace float64, fields, extra string, usable bool, reason string) {
-	log.Printf("%s %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f usable=%t%s %s%s",
-		prefix, name, e.s.MonthlyPct*100, e.s.ResetAt.Format("2006-01-02"), pace,
-		e.s.Headroom, usable, extra, fields, logReason(reason))
+func logCandidate(prefix, name string, e statusEntry, pace float64, usageUnknown bool, fields, extra string, usable bool, reason string) {
+	log.Printf("%s %s %s usable=%t%s %s%s",
+		prefix, name, placementMetricsLog(e, pace, usageUnknown), usable, extra, fields, logReason(reason))
 }

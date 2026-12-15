@@ -442,12 +442,15 @@ type placement struct {
 	Branch   string
 	Entry    statusEntry
 	Pace     float64
-	Weight   float64
-	Share    float64
-	Skip     string
-	Self     statusEntry
-	SelfOK   bool
-	SelfPace float64
+	// UsageUnknown is true when the selected provider account has no usage
+	// snapshot of its own; its Pace is -1 and its metrics are not rendered.
+	UsageUnknown bool
+	Weight       float64
+	Share        float64
+	Skip         string
+	Self         statusEntry
+	SelfOK       bool
+	SelfPace     float64
 	// Candidates is every account read for this placement, including the
 	// skipped source and unusable accounts, with their reasons. It is the same
 	// data the candidate log lines are built from.
@@ -550,14 +553,14 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 			if e, ok := h.cachedEntry(id); ok {
 				accts := h.accountsForEntry(id, e, now, odAnyBlocked)
 				for _, acct := range accts {
-					pace := health.Pace(acct.Status, h.targetPct, now)
+					pace := accountPace(acct, h.targetPct, now)
 					sn := placementNodeForAccount(acct, pace, "source")
 					summaryCands = append(summaryCands, sn)
 					extra := ""
 					if acct.provider {
 						extra = " provider=" + acct.Provider
 					}
-					logCandidate("hub: place candidate", acct.AccountID, acct.Entry, pace, fields, extra, acct.Usable, "source")
+					logCandidate("hub: place candidate", acct.AccountID, acct.Entry, pace, acct.usageUnknown, fields, extra, acct.Usable, "source")
 				}
 			} else {
 				summaryCands = append(summaryCands, placementNode{ID: name, Reason: "source; status unavailable"})
@@ -587,7 +590,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 				log.Printf("hub: place candidate %s %s reason=egress failed; not drawn again", acct.AccountID, fields)
 				continue
 			}
-			pace := health.Pace(acct.Status, h.targetPct, now)
+			pace := accountPace(acct, h.targetPct, now)
 			sn := placementNodeForAccount(acct, pace, acct.Reason)
 			summaryCands = append(summaryCands, sn)
 			extra := ""
@@ -598,7 +601,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 			if acct.provider {
 				usableLog = acct.Usable
 			}
-			logCandidate("hub: place candidate", acct.AccountID, acct.Entry, pace, fields, extra, usableLog, acct.Reason)
+			logCandidate("hub: place candidate", acct.AccountID, acct.Entry, pace, acct.usageUnknown, fields, extra, usableLog, acct.Reason)
 			if acct.Reason != "" {
 				if acct.Reason == "stale" || acct.Status.Stale {
 					// A provider account with its own stale snapshot is skipped
@@ -633,7 +636,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		}
 	}
 	var chosen hubAccount
-	var chosenWeight, chosenShare float64
+	var chosenWeight, chosenShare, chosenPace float64
 	rule := placementRuleOriginal
 	branch := placementBranchNonOpenDesign
 	reason := ""
@@ -655,6 +658,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 			}
 			chosenWeight = 1
 			chosenShare = 1
+			chosenPace = accountPace(chosen, h.targetPct, now)
 			reason = placementReasonOpenDesignRule
 		} else {
 			branch = placementBranchNonOpenDesign
@@ -670,8 +674,8 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 			if total > 0 {
 				chosenShare = chosenWeight / total
 			}
-			reason = fmt.Sprintf("weighted pace %.4f weight=%.4f share=%.0f%%; rule=90/10 branch=non-open-design",
-				health.Pace(chosen.Status, h.targetPct, now), chosenWeight, chosenShare*100)
+			chosenPace = accountPace(chosen, h.targetPct, now)
+			reason = selectionReason(chosen.usageUnknown, chosenPace, chosenWeight, chosenShare, "; rule=90/10 branch=non-open-design")
 		}
 	} else {
 		cands := placementCandidatesFor(nonOD)
@@ -686,23 +690,24 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		if total > 0 {
 			chosenShare = chosenWeight / total
 		}
-		reason = fmt.Sprintf("weighted pace %.4f weight=%.4f share=%.0f%%",
-			health.Pace(chosen.Status, h.targetPct, now), chosenWeight, chosenShare*100)
+		chosenPace = accountPace(chosen, h.targetPct, now)
+		reason = selectionReason(chosen.usageUnknown, chosenPace, chosenWeight, chosenShare, "")
 	}
 	best = placement{
-		Node:       chosen.Node,
-		Provider:   chosen.Provider,
-		Account:    chosen.AccountID,
-		Rule:       rule,
-		Branch:     branch,
-		Entry:      chosen.Entry,
-		Pace:       health.Pace(chosen.Status, h.targetPct, now),
-		Weight:     chosenWeight,
-		Share:      chosenShare,
-		Skip:       skip,
-		Candidates: summaryCands,
-		SawStale:   sawStale,
-		SawEgress:  sawEgress,
+		Node:         chosen.Node,
+		Provider:     chosen.Provider,
+		Account:      chosen.AccountID,
+		Rule:         rule,
+		Branch:       branch,
+		Entry:        chosen.Entry,
+		Pace:         chosenPace,
+		UsageUnknown: chosen.usageUnknown,
+		Weight:       chosenWeight,
+		Share:        chosenShare,
+		Skip:         skip,
+		Candidates:   summaryCands,
+		SawStale:     sawStale,
+		SawEgress:    sawEgress,
 	}
 	best.Self, best.SelfOK, best.SelfPace = self, selfOK, selfPace
 	bestName := chosen.AccountID
@@ -720,9 +725,8 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 			extra += fmt.Sprintf(" hint=%s account=%s", chosen.Provider, chosen.AccountID)
 		}
 	}
-	log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f%s %s reason=%s",
-		bestName, best.Entry.s.MonthlyPct*100, best.Entry.s.ResetAt.Format("2006-01-02"),
-		best.Pace, best.Entry.s.Headroom, extra, fields, reason)
+	log.Printf("hub: place selected %s %s%s %s reason=%s",
+		bestName, placementMetricsLog(best.Entry, best.Pace, best.UsageUnknown), extra, fields, reason)
 	if rule == placementRuleOpenDesign {
 		log.Printf("hub: place rule=90/10 branch=%s account=%s provider=%s hint=%s explicit open-design share=90%% non-open-design pool=10%% %s",
 			branch, chosen.AccountID, chosen.Provider, chosen.Provider, fields)
@@ -832,7 +836,7 @@ func (h *Hub) cachedAccountPace(account string) float64 {
 	odAnyBlocked, _ := h.openDesignBlockState()
 	for _, acct := range h.accountsForEntry(raw, e, h.now(), odAnyBlocked) {
 		if acct.Provider == prov {
-			return health.Pace(acct.Status, h.targetPct, h.now())
+			return accountPace(acct, h.targetPct, h.now())
 		}
 	}
 	return -1
@@ -866,6 +870,15 @@ func (h *Hub) placementSummaryFor(kind string, p placement, reason string) *plac
 		s.Reason = reason
 	}
 	name := p.accountDisplay(h.SelfID())
+	if p.UsageUnknown {
+		n := placementNode{ID: name, Provider: p.Provider, Hint: p.Provider}
+		if p.Provider != "" {
+			u := true
+			n.Usable = &u
+		}
+		s.Selected = n
+		return s
+	}
 	s.Selected = placementNodeMetrics(name, p.Entry, p.Pace, "")
 	if p.Provider != "" {
 		s.Selected.Provider = p.Provider
@@ -975,7 +988,7 @@ func (h *Hub) oldSide(old string, oldKnown bool, oldPace float64, p placement) (
 					oldPace = -1
 					for _, acct := range h.accountsForEntry("", p.Self, h.now(), false) {
 						if acct.Provider == prov {
-							oldPace = health.Pace(acct.Status, h.targetPct, h.now())
+							oldPace = accountPace(acct, h.targetPct, h.now())
 							break
 						}
 					}
@@ -1049,7 +1062,7 @@ func (h *Hub) targetPlacementFor(ctx context.Context, affinityKey, session, conv
 				if !usable {
 					break
 				}
-				p := health.Pace(acct.Status, h.targetPct, h.now())
+				p := accountPace(acct, h.targetPct, h.now())
 				if ctx.Err() == nil {
 					// A canceled caller gets no keep outcome line for a request
 					// that will not be served; the placement itself is unchanged,
@@ -1062,13 +1075,14 @@ func (h *Hub) targetPlacementFor(ctx context.Context, affinityKey, session, conv
 					if acct.provider {
 						extra = fmt.Sprintf(" provider=%s hint=%s", acct.Provider, acct.Provider)
 					}
-					log.Printf("hub: place kept %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f%s %s reason=current node usable",
-						name, acct.Entry.s.MonthlyPct*100, acct.Entry.s.ResetAt.Format("2006-01-02"), p, acct.Entry.s.Headroom,
-						extra, sessionFields(session, conversation))
+					log.Printf("hub: place kept %s %s%s %s reason=current node usable",
+						name, placementMetricsLog(acct.Entry, p, acct.usageUnknown), extra,
+						sessionFields(session, conversation))
 				}
 				kept := placement{
 					Node: acct.Node, Provider: acct.Provider, Account: acct.AccountID,
-					Entry: acct.Entry, Pace: p, Skip: skip, Kept: true, Reason: "current node usable",
+					Entry: acct.Entry, Pace: p, UsageUnknown: acct.usageUnknown,
+					Skip: skip, Kept: true, Reason: "current node usable",
 				}
 				if acct.Node == "" && acct.Provider == "" {
 					kept.Self, kept.SelfOK, kept.SelfPace = e, true, p
@@ -1651,7 +1665,8 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 				if acct.Entry.serveLocal && usable {
 					p := placement{
 						Node: acct.Node, Provider: acct.Provider, Account: acct.AccountID,
-						Entry: acct.Entry, Pace: health.Pace(acct.Status, h.targetPct, h.now()),
+						Entry: acct.Entry, Pace: accountPace(acct, h.targetPct, h.now()),
+						UsageUnknown: acct.usageUnknown,
 					}
 					h.grantPlacementLocal(w, r, session, conversation, affinityKey, sourceAccount, p)
 					return
@@ -1908,9 +1923,9 @@ func (h *Hub) grantPlacementLocal(w http.ResponseWriter, r *http.Request, sessio
 			extra += fmt.Sprintf(" rule=%s branch=%s", p.Rule, p.Branch)
 		}
 	}
-	log.Printf("hub: place selected %s month=%.0f%% reset=%s pace=%.4f headroom=%.2f%s %s reason=%s",
-		name, p.Entry.s.MonthlyPct*100, p.Entry.s.ResetAt.Format("2006-01-02"), p.Pace, p.Entry.s.Headroom,
-		extra, sessionFields(session, conversation), reason)
+	log.Printf("hub: place selected %s %s%s %s reason=%s",
+		name, placementMetricsLog(p.Entry, p.Pace, p.UsageUnknown), extra,
+		sessionFields(session, conversation), reason)
 	w.Header().Set(edge.HeaderServeLocal, "1")
 	if p.Provider != "" {
 		w.Header().Set(edge.HeaderProviderHint, p.Provider)
