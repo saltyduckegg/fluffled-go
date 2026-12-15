@@ -2151,8 +2151,8 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	// A plan-spent 429 on the chosen account is a rate-limit switch. When it
 	// crosses the OpenCode boundary, the fallback forwards the conversation as
 	// it stands instead of summarizing it.
-	fallbackDirect := direct
-	if !fallbackDirect && reason == "peer rate limited" {
+	fallbackDirect := false
+	if reason == "peer rate limited" {
 		newAccount := fallbackAccount
 		if newAccount == "" {
 			newAccount = h.SelfID()

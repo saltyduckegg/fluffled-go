@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -439,6 +440,69 @@ func TestHubFallbackAfterPeerRateLimitIsRaw(t *testing.T) {
 	if got := atomic.LoadInt32(&calls); got != 0 {
 		t.Fatalf("compactor calls = %d; want 0", got)
 	}
+}
+
+// C1: a direct move whose target peer fails with a transport error (not a
+// plan-spent 429) is not a raw rate switch. The fallback serves a different
+// account, which never received the conversation the peer was sent, so it gets
+// a summary; with no compactor the fallback is refused rather than forwarded
+// raw.
+func TestDirectPeerTransportFailureSummarizes(t *testing.T) {
+	newHub := func(t *testing.T, calls *int32) (*Hub, *recUpstream) {
+		t.Helper()
+		odUp := newRecUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+		e := testProviderEdge(t, "hub-a", providerChain(t, "", odUp.srv.URL, ""))
+		h := &Hub{
+			ID: "hub-a", KeyID: "hub-a", targetPct: 0.90,
+			edge:     e,
+			status:   hubStatus(0.01, 0.90),
+			affinity: map[string]string{},
+			cached:   map[string]statusEntry{},
+			links: map[string]*link{"peer": {kind: config.KindNode, tr: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("dial tcp 10.0.0.2:443: no route to host")
+			})}},
+		}
+		if calls != nil {
+			h.compactor = countingCompactor(t, calls)
+		}
+		return h, odUp
+	}
+	directMove := func(h *Hub) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("X-Opencode-Session", "sess-peer-unreachable")
+		rec := httptest.NewRecorder()
+		h.serveTarget(rec, req, "sess-peer-unreachable", "conv-peer-unreachable", []byte(placementTestBody),
+			"peer", true, false, statusEntry{}, false, "", -1, nil, true, "open-design")
+		return rec
+	}
+
+	t.Run("summarized fallback", func(t *testing.T) {
+		var calls int32
+		h, odUp := newHub(t, &calls)
+		rec := directMove(h)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d (%s); want the summarized fallback served", rec.Code, rec.Body.String())
+		}
+		reqs := odUp.requests()
+		if len(reqs) != 1 || !strings.Contains(string(reqs[0].body), "THE SUMMARY") ||
+			strings.Contains(string(reqs[0].body), "PRIVATE PREFIX") {
+			t.Fatalf("fallback body = %q; want only the summary", firstBody(reqs))
+		}
+		if got := atomic.LoadInt32(&calls); got != 1 {
+			t.Fatalf("compactor calls = %d; want 1", got)
+		}
+	})
+
+	t.Run("no compactor refuses instead of forwarding raw", func(t *testing.T) {
+		h, odUp := newHub(t, nil)
+		rec := directMove(h)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d (%s); want 503", rec.Code, rec.Body.String())
+		}
+		if got := odUp.count(); got != 0 {
+			t.Fatalf("fallback upstream requests = %d; want none: the raw body must not be forwarded", got)
+		}
+	})
 }
 
 // AC20/AC18: the journal names the account a rate-limit switch moved to, and a
