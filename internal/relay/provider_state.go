@@ -299,9 +299,40 @@ func stateEventTime(st openDesignAccountState) time.Time {
 	return t
 }
 
+// openDesignStateEpoch is the causal block generation a snapshot describes. A
+// block belongs to the 429 event that started it (LastBlockedAt); a recovery
+// belongs to the block it ended, so a recovery captured during an older block
+// cannot clear a newer active block even when the recovering hub gave it a
+// higher local revision. Legacy recovery snapshots without LastBlockedAt use
+// RecoveredAt so an unblocked state still supersedes an older block.
+func openDesignStateEpoch(st openDesignAccountState) time.Time {
+	if !st.LastBlockedAt.IsZero() {
+		return st.LastBlockedAt
+	}
+	if !st.Blocked && !st.RecoveredAt.IsZero() {
+		return st.RecoveredAt
+	}
+	return time.Time{}
+}
+
+// adoptOpenDesignState reports whether incoming is the newer snapshot. Block
+// generation order decides across hubs before each hub's local revision, so
+// partitions converge regardless of how many local updates each side made.
+// Within one generation the highest revision, then the latest observation time
+// and a deterministic tie-break win.
 func adoptOpenDesignState(local, incoming openDesignAccountState) bool {
 	if incoming.Account != local.Account {
 		return false
+	}
+	le, ie := openDesignStateEpoch(local), openDesignStateEpoch(incoming)
+	if !ie.Equal(le) {
+		return ie.After(le)
+	}
+	if !le.IsZero() && incoming.Blocked != local.Blocked {
+		// The same known block generation: a recovery supersedes the active
+		// block, while a block snapshot from that generation cannot resurrect a
+		// block that already recovered.
+		return !incoming.Blocked
 	}
 	if incoming.Revision != local.Revision {
 		return incoming.Revision > local.Revision
@@ -309,7 +340,7 @@ func adoptOpenDesignState(local, incoming openDesignAccountState) bool {
 	if !incoming.UpdatedAt.Equal(local.UpdatedAt) {
 		return incoming.UpdatedAt.After(local.UpdatedAt)
 	}
-	ie, le := stateEventTime(incoming), stateEventTime(local)
+	ie, le = stateEventTime(incoming), stateEventTime(local)
 	if !ie.Equal(le) {
 		return ie.After(le)
 	}
@@ -324,36 +355,53 @@ func adoptOpenDesignState(local, incoming openDesignAccountState) bool {
 	return bytes.Compare(ij, lj) > 0
 }
 
-// mergeOpenDesignState picks the newer snapshot (latest revision wins for
-// recovery and newer probe state) while keeping active block state monotonic:
-// an older delayed event snapshot cannot shorten BlockedUntil or NextProbeAt or
-// regress LastBlockedAt.
+// mergeOpenDesignState picks the newer snapshot by block generation first and
+// local revision within that generation. The result is deterministic and
+// symmetric so hubs converge on one state regardless of which side merges
+// first. Active block deadlines never shorten, a stale recovery whose
+// LastBlockedAt predates the active block is rejected, and revision/UpdatedAt
+// advance to the highest seen so the merged state is stable when synced back.
 func mergeOpenDesignState(local, incoming openDesignAccountState) (openDesignAccountState, bool) {
-	if !adoptOpenDesignState(local, incoming) {
+	if incoming.Account != local.Account {
 		return local, false
 	}
-	merged := incoming
+	merged := local
+	if adoptOpenDesignState(local, incoming) {
+		merged = incoming
+	}
+	if local.Revision > merged.Revision {
+		merged.Revision = local.Revision
+	}
+	if incoming.Revision > merged.Revision {
+		merged.Revision = incoming.Revision
+	}
+	if local.UpdatedAt.After(merged.UpdatedAt) {
+		merged.UpdatedAt = local.UpdatedAt
+	}
+	if incoming.UpdatedAt.After(merged.UpdatedAt) {
+		merged.UpdatedAt = incoming.UpdatedAt
+	}
 	if local.Blocked && incoming.Blocked {
-		if incoming.LastBlockedAt.Before(local.LastBlockedAt) {
-			// The incoming snapshot is from an older block event, so keep the
-			// local event and probe fields and only take the higher revision.
-			merged = local
-			merged.Revision = incoming.Revision
-			if incoming.UpdatedAt.After(merged.UpdatedAt) {
-				merged.UpdatedAt = incoming.UpdatedAt
-			}
-		}
 		if local.BlockedUntil.After(merged.BlockedUntil) {
 			merged.BlockedUntil = local.BlockedUntil
+		}
+		if incoming.BlockedUntil.After(merged.BlockedUntil) {
+			merged.BlockedUntil = incoming.BlockedUntil
 		}
 		if local.NextProbeAt.After(merged.NextProbeAt) {
 			merged.NextProbeAt = local.NextProbeAt
 		}
+		if incoming.NextProbeAt.After(merged.NextProbeAt) {
+			merged.NextProbeAt = incoming.NextProbeAt
+		}
 		if local.LastBlockedAt.After(merged.LastBlockedAt) {
 			merged.LastBlockedAt = local.LastBlockedAt
 		}
+		if incoming.LastBlockedAt.After(merged.LastBlockedAt) {
+			merged.LastBlockedAt = incoming.LastBlockedAt
+		}
 	}
-	return merged, true
+	return merged, merged != local
 }
 
 func sortOpenDesignStates(states []openDesignAccountState) {
@@ -560,6 +608,48 @@ func (h *Hub) handleProviderEvent(w http.ResponseWriter, r *http.Request, source
 	h.RecordOpenDesignBlock(account, at)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"ok":true,"event":true}`)
+}
+
+type providerProbeRequest struct {
+	Provider string `json:"provider"`
+}
+
+type providerProbeReply struct {
+	Probe      bool      `json:"probe"`
+	Provider   string    `json:"provider,omitempty"`
+	OK         bool      `json:"ok"`
+	StatusCode int       `json:"statusCode,omitempty"`
+	Error      string    `json:"error,omitempty"`
+	At         time.Time `json:"at,omitempty"`
+}
+
+// handleProviderProbe serves a peer hub's probe control request for a provider
+// account hosted on this hub. It runs this hub's own edge probe for the named
+// provider and answers with the same reply shape as the node probe endpoint.
+// Only the provider name crosses the tunnel; keys stay on this hub.
+func (h *Hub) handleProviderProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "probe control requires POST", http.StatusMethodNotAllowed)
+		return
+	}
+	var req providerProbeRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, "bad probe control request", http.StatusBadRequest)
+		return
+	}
+	reply := providerProbeReply{Probe: true, Provider: req.Provider}
+	if h.edge == nil {
+		reply.Error = "no_edge"
+	} else {
+		res := h.edge.ProbeProvider(r.Context(), req.Provider)
+		reply.Provider = res.Provider
+		reply.OK = res.OK
+		reply.StatusCode = res.StatusCode
+		reply.Error = res.Error
+		reply.At = res.At
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(reply)
 }
 
 func (h *Hub) hasSmallerProbePeer() bool {

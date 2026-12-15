@@ -373,6 +373,73 @@ func legacyAccountReason(e statusEntry) string {
 	}
 }
 
+// pickWeightedHubAccount draws one account from a usable non-OpenDesign pool
+// with the same pace weighting as selectNode's original pool. rnd is one draw
+// value in [0,1).
+func pickWeightedHubAccount(accounts []hubAccount, target float64, now time.Time, rnd float64) hubAccount {
+	cands := placementCandidatesFor(accounts)
+	assignPlacementWeights(cands, target, now)
+	idx := pickPlacement(cands, rnd)
+	if idx < 0 {
+		return accounts[0]
+	}
+	for _, a := range accounts {
+		if a.AccountID == cands[idx].ID {
+			return a
+		}
+	}
+	return accounts[0]
+}
+
+// selectFallbackAccount chooses this hub's own account for a local fallback
+// after a peer failed, using the same availability and 90/10 selection rules as
+// normal placement. A legacy hub with no provider accounts keeps its single
+// account with an empty provider. It returns false when no own account is
+// usable, so a fallback never bypasses a block or stale/egress failure by
+// letting the edge pick unguided.
+func (h *Hub) selectFallbackAccount(self statusEntry, now time.Time) (hubAccount, bool) {
+	accts := h.accountsForEntry("", self, now)
+	if len(accts) == 1 && !accts[0].provider {
+		// Legacy single-account hubs keep their existing unguided local
+		// fallback behavior.
+		return accts[0], true
+	}
+	usable := make([]hubAccount, 0, len(accts))
+	for _, acct := range accts {
+		if !acct.Usable || acct.Reason != "" {
+			continue
+		}
+		usable = append(usable, acct)
+	}
+	if len(usable) == 0 {
+		return hubAccount{}, false
+	}
+	var odList, nonOD []hubAccount
+	for _, a := range usable {
+		if a.IsOpenDesign {
+			odList = append(odList, a)
+		} else {
+			nonOD = append(nonOD, a)
+		}
+	}
+	if len(odList) > 0 {
+		roll := h.rnd()
+		if roll < openDesignNewSessionShare || len(nonOD) == 0 {
+			chosen := odList[0]
+			if len(odList) > 1 {
+				idx := int(h.rnd() * float64(len(odList)))
+				if idx >= len(odList) {
+					idx = len(odList) - 1
+				}
+				chosen = odList[idx]
+			}
+			return chosen, true
+		}
+		return pickWeightedHubAccount(nonOD, h.targetPct, now, h.rnd()), true
+	}
+	return pickWeightedHubAccount(nonOD, h.targetPct, now, h.rnd()), true
+}
+
 // lookupAccount returns the account for a raw node id and provider name
 // ("" for the legacy node-level account). It reads the status through entryOf.
 func (h *Hub) lookupAccount(ctx context.Context, nodeRaw, provider string) (hubAccount, statusEntry, bool) {

@@ -1338,6 +1338,16 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 			h.handleProviderEvent(w, r, source)
 			return
 		}
+		if r.URL.Query().Get("provider_probe") == "1" {
+			// A peer hub can host a provider account too; probe it on that
+			// hub's own edge over the authenticated hub tunnel.
+			if kind != config.KindHub {
+				http.Error(w, "provider probe control is hub-only", http.StatusForbidden)
+				return
+			}
+			h.handleProviderProbe(w, r)
+			return
+		}
 		if h.Status == nil {
 			http.NotFound(w, r)
 			return
@@ -2047,6 +2057,52 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	// The fallback is a new placement served by this hub, not by the peer that
 	// failed. Build its summary before serving so a refusal carries no summary.
 	fallback := h.fallbackSummaryFor(target, discardedPace, summaryCandidates(summary), self, selfOK, reason)
+	fallbackProvider := ""
+	fallbackAccount := ""
+	var fallbackChosen hubAccount
+	fallbackCanSelect := selfOK
+	if !fallbackCanSelect && h.edge != nil && h.edge.HasProvidersList() {
+		// A hub with provider accounts can still select one when its top-level
+		// usage snapshot is unavailable; each provider carries its own state.
+		self = statusEntry{
+			key:        h.selfKeyID(),
+			role:       config.KindHub,
+			draining:   h.Draining(),
+			serveLocal: true,
+			providers:  providerEntriesFromStatuses(h.edge.ProviderStatuses()),
+		}
+		fallbackCanSelect = true
+	}
+	if fallbackCanSelect {
+		chosen, ok := h.selectFallbackAccount(self, h.now())
+		if !ok {
+			w.Header().Set(edge.HeaderNotServed, "1")
+			http.Error(w, "no usable account on this hub for fallback", http.StatusServiceUnavailable)
+			log.Printf("hub: place %s not served %s from=%s old_pace=%s reason=unusable",
+				sessionFields(session, conversation), h.SelfID(), target, paceValue(discardedPace))
+			return
+		}
+		fallbackChosen = chosen
+		fallbackProvider = chosen.Provider
+		if chosen.provider {
+			fallbackAccount = storedAffinity(chosen.AccountID, h.SelfID())
+			now := h.now()
+			pace := accountPace(chosen, h.targetPct, now)
+			fallback.New = chosen.AccountID
+			fallback.Selected = placementNodeForAccount(chosen, pace, "")
+			if pace >= 0 {
+				fallback.NewPace = &pace
+			} else {
+				fallback.NewPace = nil
+			}
+			for i := range fallback.Candidates {
+				if fallback.Candidates[i].ID == h.SelfID() {
+					fallback.Candidates[i] = fallback.Selected
+					break
+				}
+			}
+		}
+	}
 	var served bool
 	var why string
 	// A fallback serves this hub's own key. If another account may already have
@@ -2057,13 +2113,13 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	if !summarized {
 		// No account has seen this conversation yet: the hub's own key is a
 		// safe first placement and needs no summary.
-		served, why = h.serveHere(w, r, session, conversation, body, false, fallback)
+		served, why = h.serveHere(w, r, session, conversation, body, false, fallback, fallbackProvider)
 	} else {
 		// The session already has a serving account, or the peer may have
 		// received the prefix before failing (a transport error or a 429).
 		// Serving here is a move either way: prepare must summarize it or
 		// refuse with 503.
-		served, why = h.serveHere(w, r, session, conversation, body, true, fallback)
+		served, why = h.serveHere(w, r, session, conversation, body, true, fallback, fallbackProvider)
 	}
 	// Log the fallback at its outcome: a 503 is not a completed transition.
 	if !served {
@@ -2081,15 +2137,25 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	if summarized {
 		h.markMoved(session, conversation)
 	}
-	h.remember(placement, "")
-	if selfOK {
+	h.remember(placement, fallbackAccount)
+	fallbackDest := h.SelfID()
+	if fallbackProvider != "" {
+		fallbackDest = fallbackChosen.AccountID
+	}
+	if selfOK || fallbackProvider != "" {
+		st := self.s
+		fallbackPace := health.Pace(st, h.targetPct, h.now())
+		if fallbackProvider != "" {
+			st = fallbackChosen.Status
+			fallbackPace = accountPace(fallbackChosen, h.targetPct, h.now())
+		}
 		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=%s month=%.0f%% reset=%s headroom=%.2f reason=%s",
-			sessionFields(session, conversation), target, h.SelfID(), paceValue(discardedPace),
-			paceValue(health.Pace(self.s, h.targetPct, h.now())), self.s.MonthlyPct*100,
-			self.s.ResetAt.Format("2006-01-02"), self.s.Headroom, reason)
+			sessionFields(session, conversation), target, fallbackDest, paceValue(discardedPace),
+			paceValue(fallbackPace), st.MonthlyPct*100,
+			st.ResetAt.Format("2006-01-02"), st.Headroom, reason)
 	} else {
 		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=unknown reason=%s",
-			sessionFields(session, conversation), target, h.SelfID(), paceValue(discardedPace), reason)
+			sessionFields(session, conversation), target, fallbackDest, paceValue(discardedPace), reason)
 	}
 }
 
