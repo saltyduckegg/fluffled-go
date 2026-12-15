@@ -537,13 +537,16 @@ func (h *Hub) claimProbe(account string, now time.Time) (openDesignAccountState,
 // ProviderTick claims and runs due OpenDesign probes. It is called
 // periodically by RunProviderControl and directly by deterministic tests.
 func (h *Hub) ProviderTick(ctx context.Context) {
-	now := h.now()
 	states := h.ProviderStateSnapshot()
 	for _, snap := range states {
 		_, provider := splitAccountID(snap.Account)
 		if provider != openDesignProviderName {
 			continue
 		}
+		// Read the time per account: earlier sequential probes in this tick may
+		// have taken up to their full timeout, and the claim lease for a later
+		// probe must start when that probe is actually claimed.
+		now := h.now()
 		if !snap.Blocked || snap.NextProbeAt.IsZero() || now.Before(snap.NextProbeAt) {
 			continue
 		}

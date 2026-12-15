@@ -1104,7 +1104,16 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 	// a hub but never got a serving key back is not local: it may have been
 	// seen there.
 	if rec.OwnerHub == "" || rec.OwnerHub == r.Local {
-		if r.isLocalAccount(serving) && r.localAccountBlocked(serving) {
+		// A new conversation under a placed affinity has no per-conversation
+		// entry yet; its placed account is the affinity's serving key (the same
+		// fallback LocalProviderHint uses). Check that account too, so a new
+		// conversation on a locally blocked provider is handed to a hub instead
+		// of forcing the blocked provider hint on the edge.
+		placed := serving
+		if placed == "" {
+			placed = rec.ServingKey
+		}
+		if r.isLocalAccount(placed) && r.localAccountBlocked(placed) {
 			// The serving provider account on this node is unavailable (for
 			// example OpenDesign after a 429). Do not continue raw here on
 			// another local provider: send the turn to a hub so it treats the
@@ -1120,7 +1129,7 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 			}
 			next, ok := r.pickHub(ctx, "")
 			if !ok {
-				log.Printf("router: %s blocked; local account %q unavailable and no hub reachable", sessionFields(key, conversation), serving)
+				log.Printf("router: %s blocked; local account %q unavailable and no hub reachable", sessionFields(key, conversation), placed)
 				return "", false, true
 			}
 			var epoch uint64
@@ -1133,7 +1142,7 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 				rec.LastSeen = time.Now()
 			})
 			log.Printf("router: %s handing %q to hub %q (epoch %d reason=local provider account unavailable)",
-				sessionFields(key, conversation), serving, next, epoch)
+				sessionFields(key, conversation), placed, next, epoch)
 			return next, false, false
 		}
 		if r.isLocalAccount(serving) || (serving == "" && !rec.Sent[conversation]) {

@@ -600,7 +600,10 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 			}
 			logCandidate("hub: place candidate", acct.AccountID, acct.Entry, pace, fields, extra, usableLog, acct.Reason)
 			if acct.Reason != "" {
-				if acct.Reason == "stale" {
+				if acct.Reason == "stale" || acct.Status.Stale {
+					// A provider account with its own stale snapshot is skipped
+					// as unusable; it still counts as stale so the refusal stays
+					// the readable stale 503 instead of a false headroom 429.
 					sawStale = true
 				}
 				if acct.Reason == "egress failed" {
