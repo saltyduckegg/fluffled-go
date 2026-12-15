@@ -44,6 +44,10 @@ type hubAccount struct {
 	Reason       string
 	IsOpenDesign bool
 	provider     bool
+	// usageUnknown marks a provider account with no usage snapshot of its own.
+	// Its status carries no quota metrics, so placement draws it at the floor
+	// weight instead of borrowing another provider's pace.
+	usageUnknown bool
 }
 
 // splitAccountID splits "node/provider" at the first slash.
@@ -269,31 +273,34 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 		if ps.OK {
 			st.Stale = !ps.Fresh
 		}
+	} else {
+		// No usage snapshot of its own: do not inherit the node-level snapshot,
+		// staleness or headroom, which may belong to another provider. Empty
+		// usage_url is supported, so the provider's own status decides whether
+		// it is usable; its usage metrics stay unknown.
+		st = health.Status{}
 	}
 	acct.Status = st
+	acct.usageUnknown = !ownSnapshot
 	reason := ""
-	if ownSnapshot {
-		// Only node-wide conditions come from the node entry; freshness and
-		// headroom are this provider's own snapshot and are checked below.
-		switch {
-		case e.draining:
-			reason = "draining"
-		case e.s.EgressFailed || e.egressFailed:
-			reason = "egress failed"
-		}
-	} else {
-		reason = legacyAccountReason(e)
-	}
+	// Only node-wide conditions come from the node entry; freshness and
+	// headroom are checked from this provider's own state below.
 	switch {
-	case reason != "":
-		// keep node-level reason
+	case e.draining:
+		reason = "draining"
+	case e.s.EgressFailed || e.egressFailed:
+		reason = "egress failed"
 	case ps.Cooling || ps.Reason == "rate_limited" || ps.Reason == "egress_cooling" ||
 		ps.Reason == "egress_failure" || ps.Reason == "unavailable" ||
 		(ps.Reason == "weekly_full" || ps.WeeklyFull):
 		reason = "unusable"
 	case !ps.Usable && ps.Reason != "":
 		reason = "unusable"
-	case !health.Usable(st, 0.02):
+	case !ownSnapshot && !ps.Usable:
+		// Without a snapshot there is no headroom gate; the provider's own
+		// usable flag is its availability.
+		reason = "unusable"
+	case ownSnapshot && !health.Usable(st, 0.02):
 		reason = "unusable"
 	}
 	acct.Reason = reason
@@ -301,11 +308,9 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 	entry := e
 	entry.s = st
 	entry.providers = nil
-	if ownSnapshot {
-		// Node-level staleness belongs to whichever provider the top-level
-		// snapshot came from; this account carries its own snapshot now.
-		entry.stale = false
-	}
+	// Node-level staleness belongs to whichever provider the top-level
+	// snapshot came from; a provider account carries only its own state.
+	entry.stale = false
 	acct.Entry = entry
 	return acct
 }

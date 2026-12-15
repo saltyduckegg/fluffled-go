@@ -734,7 +734,9 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 func placementCandidatesFor(accounts []hubAccount) []placementCandidate {
 	out := make([]placementCandidate, 0, len(accounts))
 	for _, a := range accounts {
-		out = append(out, placementCandidate{ID: a.AccountID, Status: a.Status, Known: true})
+		// An account with no usage snapshot has unknown pace: keep it in the
+		// draw at the floor weight rather than borrowing another provider's.
+		out = append(out, placementCandidate{ID: a.AccountID, Status: a.Status, Known: !a.usageUnknown})
 	}
 	return out
 }
