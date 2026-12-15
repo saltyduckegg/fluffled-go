@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/saltyduckegg/fluffled-go/internal/compact"
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/edge"
 	"github.com/saltyduckegg/fluffled-go/internal/health"
@@ -24,6 +25,11 @@ type mpLaptopRig struct {
 }
 
 func newMPLaptopRig(t *testing.T, hubPct, hubHeadroom float64, rnd func() float64) *mpLaptopRig {
+	t.Helper()
+	return newMPLaptopRigWithCompactor(t, hubPct, hubHeadroom, rnd, nil)
+}
+
+func newMPLaptopRigWithCompactor(t *testing.T, hubPct, hubHeadroom float64, rnd func() float64, comp *compact.Manager) *mpLaptopRig {
 	t.Helper()
 	od := newRecUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
 	oc := newRecUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
@@ -45,7 +51,7 @@ func newMPLaptopRig(t *testing.T, hubPct, hubHeadroom float64, rnd func() float6
 	})
 	a := newHubRig(t, "hub-a", hubPct, hubHeadroom, []config.Peer{
 		{ID: "laptop", Kind: config.KindNode, Token: "la"},
-	}, nil)
+	}, comp)
 	a.hub.Rnd = rnd
 	now := time.Now()
 	status := providerStatusHandler("laptop", config.KindNode, "laptop-key", 0.5, 0.5, []providerStatusEntry{

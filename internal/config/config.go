@@ -390,15 +390,26 @@ type Provider struct {
 	// authSchemeSet records that the JSON contained auth_scheme, so an explicit
 	// empty value survives defaulting while an omitted one still becomes Bearer.
 	authSchemeSet bool
+	// nameExplicit records that the JSON contained name, so defaulting a
+	// minimal legacy provider to "upstream" does not make it look named.
+	nameExplicit bool
 }
 
-// UnmarshalJSON distinguishes an omitted auth_scheme from an explicit empty one.
+// HasExplicitName reports whether this provider was given an explicit name
+// rather than receiving the legacy "upstream" default.
+func (p Provider) HasExplicitName() bool {
+	return p.nameExplicit || (p.Name != "" && p.Name != "upstream")
+}
+
+// UnmarshalJSON distinguishes an omitted auth_scheme from an explicit empty one,
+// and an omitted provider name from an explicit one.
 func (p *Provider) UnmarshalJSON(data []byte) error {
 	type provider Provider
 	*p = Provider{}
 	var raw struct {
 		*provider
 		AuthScheme *string `json:"auth_scheme"`
+		Name       *string `json:"name"`
 	}
 	raw.provider = (*provider)(p)
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -407,6 +418,10 @@ func (p *Provider) UnmarshalJSON(data []byte) error {
 	if raw.AuthScheme != nil {
 		p.AuthScheme = *raw.AuthScheme
 		p.authSchemeSet = true
+	}
+	if raw.Name != nil {
+		p.Name = *raw.Name
+		p.nameExplicit = true
 	}
 	return nil
 }

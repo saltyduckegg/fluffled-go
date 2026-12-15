@@ -123,7 +123,7 @@ func main() {
 			entries, capacity, healthy := hubRef.PlacementJournal.Snapshot()
 			return &status.HubPlacement{Healthy: healthy, Entries: entries, Capacity: capacity}
 		},
-		Providers:      e.ProviderStatuses,
+		Providers:      e.StatusProviders,
 		ActiveProvider: e.ActiveProvider,
 		OpenDesign: func() *status.OpenDesignStatus {
 			if hubRef != nil {

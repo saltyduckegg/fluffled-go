@@ -177,10 +177,11 @@ type NodeRouter struct {
 	// and routers built without it keep the in-memory behaviour.
 	Seen *SeenAffinity
 
-	mu         sync.Mutex
-	sessions   map[string]*sessionRecord
-	sessionOps []string
-	boot       string
+	mu           sync.Mutex
+	sessions     map[string]*sessionRecord
+	sessionOps   []string
+	localBlocked map[string]bool
+	boot         string
 }
 
 // statusProbeTimeout is how long one hub's status probe may take during a new
@@ -481,6 +482,55 @@ func (r *NodeRouter) isLocalAccount(account string) bool {
 		return true
 	}
 	return r.Local != "" && strings.HasPrefix(account, r.Local+"/")
+}
+
+// setLocalAccountBlocked records that a local provider account cannot serve
+// until a hub grants it again. The target turn then goes through hub placement
+// so a blocked account is not kept and its conversation moves with a summary.
+func (r *NodeRouter) setLocalAccountBlocked(account string, blocked bool) {
+	if r == nil || account == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if blocked {
+		if r.localBlocked == nil {
+			r.localBlocked = map[string]bool{}
+		}
+		r.localBlocked[account] = true
+		return
+	}
+	delete(r.localBlocked, account)
+}
+
+func (r *NodeRouter) localAccountBlocked(account string) bool {
+	if r == nil || account == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.localBlocked[account]
+}
+
+// LocalProviderHint returns the provider name of the local provider account
+// that last served this conversation, so the edge reapplies the hub-selected
+// provider hint on later locally served turns instead of running the local
+// priority chain.
+func (r *NodeRouter) LocalProviderHint(affinity, conversation string, subagent bool) string {
+	key := r.sessionKey(affinity, conversation, subagent)
+	rec, ok := r.snapshot(key)
+	if !ok || r.Local == "" {
+		return ""
+	}
+	serving := rec.Served[conversation]
+	if serving == "" && conversation == "" {
+		serving = rec.ServingKey
+	}
+	prefix := r.Local + "/"
+	if !strings.HasPrefix(serving, prefix) {
+		return ""
+	}
+	return strings.TrimPrefix(serving, prefix)
 }
 
 // sessionKey names the placement record from the edge's values. The main
@@ -1011,6 +1061,38 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 	// a hub but never got a serving key back is not local: it may have been
 	// seen there.
 	if rec.OwnerHub == "" || rec.OwnerHub == r.Local {
+		if r.isLocalAccount(serving) && r.localAccountBlocked(serving) {
+			// The serving provider account on this node is unavailable (for
+			// example OpenDesign after a 429). Do not continue raw here on
+			// another local provider: send the turn to a hub so it treats the
+			// account as not kept and applies the summarize/move or refusal
+			// rules, keeping the old account hint for the move decision.
+			hub := rec.OwnerHub
+			if hub == r.Local {
+				hub = ""
+			}
+			if hub != "" && r.linkHealthy(hub) {
+				r.update(key, func(rec *sessionRecord) { rec.LastSeen = time.Now() })
+				return hub, false, false
+			}
+			next, ok := r.pickHub(ctx, "")
+			if !ok {
+				log.Printf("router: %s blocked; local account %q unavailable and no hub reachable", sessionFields(key, conversation), serving)
+				return "", false, true
+			}
+			var epoch uint64
+			r.update(key, func(rec *sessionRecord) {
+				rec.HomeHub = rec.OwnerHub
+				rec.OwnerHub = next
+				rec.MoveReason = "local provider account unavailable"
+				rec.Epoch++
+				epoch = rec.Epoch
+				rec.LastSeen = time.Now()
+			})
+			log.Printf("router: %s handing %q to hub %q (epoch %d reason=local provider account unavailable)",
+				sessionFields(key, conversation), serving, next, epoch)
+			return next, false, false
+		}
 		if r.isLocalAccount(serving) || (serving == "" && !rec.Sent[conversation]) {
 			r.update(key, func(rec *sessionRecord) { rec.LastSeen = time.Now() })
 			r.observeConversation(key, conversation)
@@ -1264,6 +1346,10 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			} else {
 				req.Header.Del(edge.HeaderProviderHint)
 			}
+			// A serve-local grant proves the hub currently considers this
+			// provider account usable, so clear any earlier local block.
+			r.setLocalAccountBlocked(servedAccount, false)
+			r.setLocalAccountBlocked(r.Local+"/"+serveProvider, false)
 			r.update(key, func(rec *sessionRecord) {
 				rec.OwnerHub = ""
 				rec.HomeHub = ""
@@ -1452,6 +1538,12 @@ func (r *NodeRouter) ReportOpenDesignBlock(provider string, at time.Time) {
 	}
 	if at.IsZero() {
 		at = time.Now()
+	}
+	if r.Local != "" {
+		// Remember locally that this node's provider account is blocked so a
+		// later local turn is re-placed through a hub instead of continuing
+		// raw on another local provider. A later serve-local grant clears it.
+		r.setLocalAccountBlocked(r.Local+"/"+provider, true)
 	}
 	type hubLink struct {
 		id string

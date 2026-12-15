@@ -334,38 +334,49 @@ func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold 
 	var info selectionInfo
 	chosenIdx := -1
 	forcedIdx := -1
+	hintUnavailable := false
 	if hint != "" {
-		if _, idx := e.providerByNameLocked(hint); idx >= 0 && (tried == nil || !tried[hint]) && eff[idx] == "" {
-			forcedIdx = idx
+		if _, idx := e.providerByNameLocked(hint); idx >= 0 && (tried == nil || !tried[hint]) {
+			if eff[idx] == "" {
+				forcedIdx = idx
+			} else {
+				// The hub-selected provider is already unavailable before any
+				// attempt: do not silently serve the raw request on another
+				// provider locally. A transparent fallback is only allowed
+				// after a 429 on the hinted request itself.
+				hintUnavailable = true
+			}
 		}
 	}
 	if forcedIdx >= 0 {
 		chosenIdx = forcedIdx
 		info.mode = "forced"
 	}
-	if chosenIdx < 0 && !cold && rec != nil {
-		if _, recIdx := e.providerByNameLocked(rec.provider); recIdx >= 0 && eff[recIdx] == "" {
-			chosenIdx = recIdx
-			info.mode = "sticky"
-		}
-	}
-	if chosenIdx < 0 {
-		for i := range e.providers {
-			if eff[i] == "" {
-				chosenIdx = i
-				break
+	if !hintUnavailable {
+		if chosenIdx < 0 && !cold && rec != nil {
+			if _, recIdx := e.providerByNameLocked(rec.provider); recIdx >= 0 && eff[recIdx] == "" {
+				chosenIdx = recIdx
+				info.mode = "sticky"
 			}
 		}
-		if chosenIdx >= 0 {
-			if cold {
-				info.mode = "cold"
-			} else if rec != nil {
-				info.mode = "fallback"
-			} else {
-				info.mode = "new"
+		if chosenIdx < 0 {
+			for i := range e.providers {
+				if eff[i] == "" {
+					chosenIdx = i
+					break
+				}
 			}
-			if hint != "" && chosenIdx >= 0 && e.providers[chosenIdx].cfg.Name != hint {
-				info.mode = "fallback"
+			if chosenIdx >= 0 {
+				if cold {
+					info.mode = "cold"
+				} else if rec != nil {
+					info.mode = "fallback"
+				} else {
+					info.mode = "new"
+				}
+				if hint != "" && chosenIdx >= 0 && e.providers[chosenIdx].cfg.Name != hint {
+					info.mode = "fallback"
+				}
 			}
 		}
 	}

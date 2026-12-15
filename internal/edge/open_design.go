@@ -75,7 +75,17 @@ func (e *Edge) HasProvidersList() bool {
 	if e == nil || e.cfg == nil {
 		return false
 	}
-	return len(e.cfg.Providers) > 0 || e.cfg.Provider.Name != ""
+	return len(e.cfg.Providers) > 0 || e.cfg.Provider.HasExplicitName()
+}
+
+// StatusProviders returns the additive providers[] list for /status. A minimal
+// legacy single-provider node with no explicit provider name emits no list so
+// hubs keep it as one node-level placement account.
+func (e *Edge) StatusProviders() []status.ProviderStatus {
+	if e == nil || !e.HasProvidersList() {
+		return nil
+	}
+	return e.ProviderStatuses()
 }
 
 func (e *Edge) openDesignBlockDuration() time.Duration {

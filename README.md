@@ -274,8 +274,10 @@ never credentials.
 **Hub provider-account placement and OpenDesign.** A hub reads each node's
 additive `providers[]` list from `/status` and treats every configured provider
 deployment as an independent placement account (`laptop/open-design`,
-`laptop/opencode-go`, hub and other node accounts). A legacy node without
-`providers[]` remains one node-level account with no provider hint. Selecting
+`laptop/opencode-go`, hub and other node accounts). A minimal legacy
+single-provider node with no explicit `provider.name` emits no `providers[]`
+list and remains one node-level account with no provider hint; a legacy
+provider with an explicit name exposes its named provider account. Selecting
 an account sends an internal provider hint so the target node, hub edge or peer
 hub serves exactly that provider instead of its local priority chain; the hint
 is stripped from client and upstream requests. The `open-design` provider name
@@ -293,7 +295,10 @@ unchanged original non-OpenDesign pool.
 Any HTTP `429` from `open-design` (real traffic or probe) blocks OpenDesign for
 five hours from detection (`open_design_block_seconds`, default 18000), ignoring
 `Retry-After`, while the same buffered request still retries the next provider
-transparently. The block and probe state (blocked, blockedUntil, nextProbeAt,
+transparently. A later turn of a locally served OpenDesign session whose local
+account is blocked is sent to a hub for the normal not-kept and
+summarize/move-or-refuse handling instead of continuing raw on another local
+provider. The block and probe state (blocked, blockedUntil, nextProbeAt,
 last probe result/attempt, revision, update time) is shared between peer hubs
 over the peer tunnel, reconciled on change, reconnect and periodic sync, and is
 in memory only. The requesting node reports its 429 promptly over the tunnel.

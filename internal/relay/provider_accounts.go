@@ -108,6 +108,8 @@ func providerEntriesFromStatuses(list []status.ProviderStatus) []providerStatusE
 		out = append(out, providerStatusEntry{
 			Name:       ps.Name,
 			Usable:     ps.Usable,
+			OK:         ps.OK,
+			Blocked:    ps.Blocked,
 			Cooling:    ps.Cooling,
 			WeeklyFull: ps.WeeklyFull,
 			Headroom:   ps.Headroom,
@@ -128,6 +130,8 @@ func decodeProviderStatuses(raw json.RawMessage) []providerStatusEntry {
 	var list []struct {
 		Name       string  `json:"name"`
 		Usable     bool    `json:"usable"`
+		OK         *bool   `json:"ok"`
+		Blocked    bool    `json:"blocked"`
 		Cooling    bool    `json:"cooling"`
 		WeeklyFull bool    `json:"weeklyFull"`
 		Headroom   float64 `json:"headroom"`
@@ -152,9 +156,15 @@ func decodeProviderStatuses(raw json.RawMessage) []providerStatusEntry {
 		if p.Fresh != nil {
 			fresh = *p.Fresh
 		}
+		ok := true
+		if p.OK != nil {
+			ok = *p.OK
+		}
 		out = append(out, providerStatusEntry{
 			Name:       p.Name,
 			Usable:     p.Usable,
+			OK:         ok,
+			Blocked:    p.Blocked,
 			Cooling:    p.Cooling,
 			WeeklyFull: p.WeeklyFull,
 			Headroom:   p.Headroom,
@@ -223,10 +233,16 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 			reason = "egress failed"
 		case odAnyBlocked:
 			reason = "open-design blocked"
+		case ps.Blocked || ps.Reason == "open_design_blocked":
+			reason = "open-design blocked"
 		case ps.Cooling || ps.Reason == "rate_limited" || ps.Reason == "egress_cooling" ||
-			ps.Reason == "egress_failure" || ps.Reason == "unavailable":
+			ps.Reason == "egress_failure" || ps.Reason == "unavailable" || ps.Reason == "unusable":
 			// Weekly-full, headroom, pace and snapshot freshness are ignored
 			// for OpenDesign: its only goal is exhausting weekly quota.
+			reason = "unavailable"
+		case !ps.Usable && !ps.WeeklyFull && ps.Reason != "weekly_full":
+			// A node-reported blocked or unusable provider stays unavailable
+			// even when the hub shared state has no block record yet.
 			reason = "unavailable"
 		}
 		acct.Reason = reason
@@ -240,14 +256,18 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 	}
 
 	st := e.s
-	if !ps.ResetAt.IsZero() || ps.MonthlyPct > 0 {
+	if ps.hasSnapshot() {
+		// Use this provider's own snapshot, including zero headroom (exhausted)
+		// and its own freshness; the node-level fields can belong to another
+		// provider and must not leak into this account.
 		st.MonthlyPct = ps.MonthlyPct
 		if !ps.ResetAt.IsZero() {
 			st.ResetAt = ps.ResetAt
 		}
-	}
-	if ps.Headroom > 0 {
 		st.Headroom = ps.Headroom
+		if ps.OK && !ps.Fresh {
+			st.Stale = true
+		}
 	}
 	acct.Status = st
 	reason := legacyAccountReason(e)
@@ -270,6 +290,16 @@ func (h *Hub) accountFromProvider(nodeRaw, nodeDisplay string, e statusEntry, ps
 	entry.providers = nil
 	acct.Entry = entry
 	return acct
+}
+
+// hasSnapshot reports whether this provider entry carries its own usage
+// snapshot. Decoded and edge-built statuses set OK; tests that build entries as
+// literals may leave it unset, so a positive field also counts as a snapshot.
+func (ps providerStatusEntry) hasSnapshot() bool {
+	if ps.OK {
+		return true
+	}
+	return ps.Fresh || ps.Headroom > 0 || ps.MonthlyPct > 0 || !ps.ResetAt.IsZero()
 }
 
 func placementNodeForAccount(acct hubAccount, pace float64, reason string) placementNode {

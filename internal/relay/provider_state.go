@@ -66,11 +66,27 @@ func (h *Hub) probeClaimLeaseValue() time.Duration {
 	if h != nil && h.ProbeClaimLease > 0 {
 		return h.ProbeClaimLease
 	}
-	return 30 * time.Second
+	lease := 30 * time.Second
+	if need := h.probeTimeoutValue() + 5*time.Second; need > lease {
+		lease = need
+	}
+	return lease
 }
 
 func (h *Hub) probePriorityGraceValue() time.Duration {
 	return 5 * time.Second
+}
+
+// providerControlTickTimeout keeps the scheduler's per-tick budget at least the
+// fixed base, but never below the configured probe timeout plus margin, so a
+// longer configured probe is not cancelled by the control loop. The claim lease
+// uses the same probe timeout plus margin so it cannot expire during a probe.
+func (h *Hub) providerControlTickTimeout() time.Duration {
+	timeout := 20 * time.Second
+	if need := h.probeTimeoutValue() + 5*time.Second; need > timeout {
+		timeout = need
+	}
+	return timeout
 }
 
 func (h *Hub) openDesignBlockState() (bool, map[string]openDesignAccountState) {
@@ -534,7 +550,7 @@ func (h *Hub) RunProviderControl(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			tickCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			tickCtx, cancel := context.WithTimeout(ctx, h.providerControlTickTimeout())
 			h.ProviderTick(tickCtx)
 			ticks++
 			if ticks%40 == 0 {

@@ -134,6 +134,13 @@ const HeaderEgressFailed = "X-Fluffle-Egress-Failed"
 // only: clients cannot set it, and it is stripped before reaching an upstream.
 const HeaderProviderHint = "X-Fluffle-Provider-Hint"
 
+// localProviderHinter is implemented by a Forwarder that remembers the
+// provider account of a locally served conversation, so a later local turn
+// keeps the hub-selected provider hint.
+type localProviderHinter interface {
+	LocalProviderHint(affinity, conversation string, subagent bool) string
+}
+
 // Moved reports whether h carries the move marker, current or legacy.
 func Moved(h http.Header) bool {
 	return h.Get(HeaderMoved) == "1" || h.Get(LegacyHeaderMoved) == "1"
@@ -453,8 +460,15 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// A hub-selected provider account asks this node to serve exactly that
 	// provider. The router sets it on a serve-local answer, and a hub sets it
-	// on a relayed request; a client-forged value was stripped above.
+	// on a relayed request; a client-forged value was stripped above. Later
+	// turns of a locally served provider account carry the same hint from the
+	// router record so compaction does not switch providers.
 	forcedHint := r.Header.Get(HeaderProviderHint)
+	if forcedHint == "" && !forwarded && fwd != nil {
+		if hinter, ok := fwd.(localProviderHinter); ok {
+			forcedHint = hinter.LocalProviderHint(sid, conversation, subagent)
+		}
+	}
 
 	sessionKey := providerSessionKey(sid, conversation)
 	tokens := len(body) / 4

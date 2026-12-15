@@ -362,8 +362,10 @@ before.
 
 Each configured provider deployment is an independent hub placement account
 for example `laptop/open-design` and `laptop/opencode-go`, discovered from the
-additive `/status` `providers[]` list. A legacy node without `providers[]` is
-one node-level account with no provider hint. When a hub selects an account it
+additive `/status` `providers[]` list. A minimal legacy single-provider node
+with no explicit `provider.name` emits no `providers[]` list and stays one
+node-level account with no provider hint; an explicitly named legacy provider
+exposes its named provider account. When a hub selects an account it
 sends an internal provider hint on the request (or on the serve-local answer)
 so the target node or hub edge serves exactly that provider, not its local
 priority chain; the hint is never exposed to clients or upstreams.
@@ -381,7 +383,10 @@ Any HTTP `429` from OpenDesign blocks it for five hours from detection
 request still transparently retries the next provider. Hubs promptly receive
 the block report, stop assigning OpenDesign for new sessions, re-placement and
 serve-local grants, and re-place existing hinted OpenDesign sessions under the
-normal summarize/move rules. Shared block/probe state is replicated between
+normal summarize/move rules. A later turn of a locally served OpenDesign
+session after the block is handed to a hub for that not-kept and summarize/move
+or refusal handling rather than served raw by another local provider. Shared
+block/probe state is replicated between
 peer hubs (in memory) and reconciled on change, reconnect and periodic sync.
 After expiry a hub sends a probe control message to the OpenDesign host over the
 tunnel; communicating hubs deduplicate it with a shared claim. The host runs

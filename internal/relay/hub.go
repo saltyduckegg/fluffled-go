@@ -122,6 +122,8 @@ type statusEntry struct {
 type providerStatusEntry struct {
 	Name       string
 	Usable     bool
+	OK         bool
+	Blocked    bool
 	Cooling    bool
 	WeeklyFull bool
 	Headroom   float64
@@ -638,7 +640,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		// weekly-full usage; its sole goal is exhausting weekly quota.
 		rule = placementRuleOpenDesign
 		roll := h.rnd()
-		if roll < openDesignNewSessionShare {
+		if roll < openDesignNewSessionShare || len(nonOD) == 0 {
 			branch = placementBranchOpenDesign
 			chosen = odList[0]
 			if len(odList) > 1 {
@@ -957,9 +959,22 @@ func (h *Hub) oldSide(old string, oldKnown bool, oldPace float64, p placement) (
 		oldName = canonical
 	}
 	if oldPace < 0 && oldKnown {
-		if raw == "" && prov == "" {
+		if raw == "" {
 			if p.SelfOK {
-				oldPace = p.SelfPace
+				if prov == "" {
+					oldPace = p.SelfPace
+				} else {
+					// A hub-self provider account resolves its own pace from
+					// the placement's self status read, not the legacy self
+					// pace of possibly another provider.
+					oldPace = -1
+					for _, acct := range h.accountsForEntry("", p.Self, h.now(), false) {
+						if acct.Provider == prov {
+							oldPace = health.Pace(acct.Status, h.targetPct, h.now())
+							break
+						}
+					}
+				}
 			}
 		} else {
 			oldPace = h.cachedAccountPace(oldName)
