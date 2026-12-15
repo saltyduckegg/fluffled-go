@@ -509,6 +509,34 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	log.Fatal(server.ListenAndServe())
 }
 
+// goFallbackProvider returns the configured OpenCode Go provider the Go
+// fallback must use, with that provider's own key. A hub whose provider chain
+// has no opencode-go account gets no fallback: another provider's base or key
+// must never be used for the OpenCode route. The legacy single-provider form is
+// the hub's own OpenCode Go account and keeps using the hub key.
+func goFallbackProvider(cfg *config.Config, hubKey string) (config.Provider, string, bool) {
+	if len(cfg.Providers) == 0 {
+		p := cfg.Provider
+		if p.Name == "" {
+			p.Name = "upstream"
+		}
+		return p, hubKey, true
+	}
+	for i := range cfg.Providers {
+		p := cfg.Providers[i]
+		if p.Name != edge.OpencodeProviderName {
+			continue
+		}
+		key, err := config.ReadSecret(p.KeyFile)
+		if err != nil {
+			log.Printf("WARN compact: %s key: %v; Go fallback disabled", edge.OpencodeProviderName, err)
+			return config.Provider{}, "", false
+		}
+		return p, key, true
+	}
+	return config.Provider{}, "", false
+}
+
 // newCompactor builds the ordered provider chain and the optional Go fallback
 // from the configuration. Provider keys and the hub's own key are read once at
 // startup; there is no hot reload.
@@ -537,19 +565,23 @@ func newCompactor(cfg *config.Config, hubKey string) (*compact.Manager, error) {
 	}
 
 	fallbackCfg := c.EffectiveGoFallback()
-	primary := cfg.PrimaryProvider()
+	goProvider, goKey, goOK := goFallbackProvider(cfg, hubKey)
 	var fallback *compact.Fallback
 	if fallbackCfg.Enabled != nil && *fallbackCfg.Enabled {
-		fallback = compact.NewFallback(
-			primary.BaseURL,
-			primary.PathPrefix,
-			fallbackCfg.Model,
-			primary.AuthHeader,
-			primary.AuthValue(hubKey),
-			primary.ExtraHeaders,
-			fallbackCfg.MaxInput,
-		)
-		log.Printf("WARN compact: Go fallback is enabled (model %s); when every provider fails the original conversation is sent to this hub's Go account; set go_fallback.enabled=false to disable", fallbackCfg.Model)
+		if !goOK {
+			log.Printf("WARN compact: no %s provider is configured; the Go fallback is disabled so no non-OpenCode provider is used for it", edge.OpencodeProviderName)
+		} else {
+			fallback = compact.NewFallback(
+				goProvider.BaseURL,
+				goProvider.PathPrefix,
+				fallbackCfg.Model,
+				goProvider.AuthHeader,
+				goProvider.AuthValue(goKey),
+				goProvider.ExtraHeaders,
+				fallbackCfg.MaxInput,
+			)
+			log.Printf("WARN compact: Go fallback is enabled (model %s); when every provider fails the original conversation is sent to this hub's Go account; set go_fallback.enabled=false to disable", fallbackCfg.Model)
+		}
 	}
 
 	line := "compaction via " + strings.Join(labels, ", ")

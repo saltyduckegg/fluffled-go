@@ -185,16 +185,25 @@ func TestStaleServeLocalGrantKeepsLocalBlockUntilHubRecovers(t *testing.T) {
 	r.hub.hub.RecordOpenDesignBlock("laptop/open-design", time.Now())
 	fourth := r.do(sessionID, blockedLocalMoveBody)
 	if fourth.Code != http.StatusOK {
-		t.Fatalf("recovered turn = %d %q; want 200 after the hub learned the block", fourth.Code, fourth.Body.String())
+		t.Fatalf("recovered turn = %d %q; want a raw 200 after the hub learned the block", fourth.Code, fourth.Body.String())
 	}
 	if r.od.count() != 2 || r.oc.count() != 1 {
 		t.Fatalf("recovered turn contacted local providers od=%d oc=%d; want 2/1", r.od.count(), r.oc.count())
 	}
-	if atomic.LoadInt32(&calls) == 0 {
-		t.Fatal("recovered turn was not summarized before another account served it")
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("recovered turn ran the compactor %d times; a rate-limit switch is raw", got)
 	}
-	if text := logs.String(); !strings.Contains(text, "not kept laptop/open-design") {
-		t.Fatalf("hub did not report the blocked account as not kept: %s", text)
+	select {
+	case body := <-r.hub.up.bodies:
+		if string(body) != blockedLocalMoveBody {
+			t.Fatalf("recovered upstream body = %s; want the raw conversation", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the hub's alternate account did not receive the raw conversation")
+	}
+	if text := logs.String(); !strings.Contains(text, "move laptop/open-design -> hub-a") ||
+		!strings.Contains(text, "reason=local provider account unavailable") {
+		t.Fatalf("hub did not report the rate-limit move off the blocked account: %s", text)
 	}
 }
 

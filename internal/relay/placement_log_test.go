@@ -318,7 +318,7 @@ func TestHubMoveCarriesPlacementSummary(t *testing.T) {
 	req.Header.Set(edge.HeaderWantPlacement, "1")
 	rec := httptest.NewRecorder()
 
-	h.placeMoved(rec, req, "s", "c", summaryBody(), "laptop", "laptop", true, -1)
+	h.placeMoved(rec, req, "s", "c", summaryBody(), "laptop", "laptop", true, -1, false)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d; want 200 (%s)", rec.Code, buf.String())
 	}
@@ -378,7 +378,7 @@ func TestRefusedFallbackCarriesNoPlacement(t *testing.T) {
 	req.Header.Set(edge.HeaderWantPlacement, "1")
 	rec := httptest.NewRecorder()
 
-	h.serveTarget(rec, req, "s", "c", summaryBody(), "peer", false, true, statusEntry{}, false, "", -1, intended)
+	h.serveTarget(rec, req, "s", "c", summaryBody(), "peer", false, true, statusEntry{}, false, "", -1, intended, false)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d; want the refused fallback 503", rec.Code)
@@ -417,7 +417,7 @@ func TestHubFallbackCarriesPlacementSummary(t *testing.T) {
 	req.Header.Set(edge.HeaderWantPlacement, "1")
 	rec := httptest.NewRecorder()
 
-	h.serveTarget(rec, req, "s", "c", summaryBody(), "peer", true, false, statusEntry{}, false, "", -1, intended)
+	h.serveTarget(rec, req, "s", "c", summaryBody(), "peer", true, false, statusEntry{}, false, "", -1, intended, false)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d; want 200", rec.Code)
 	}

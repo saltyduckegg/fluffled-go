@@ -23,6 +23,9 @@ type chainProvider struct {
 	name    string
 	percent int
 	mode    string
+	// model, when set, is the summariser model name this provider's client
+	// sends. It defaults to "model-<name>".
+	model string
 
 	srv          *httptest.Server
 	quotaCalls   atomic.Int32
@@ -68,7 +71,11 @@ func newChainProvider(t *testing.T, name string, percent int, mode string) *chai
 }
 
 func (p *chainProvider) client() *Client {
-	return NewClient(p.srv.URL, "key-"+p.name, "model-"+p.name)
+	model := p.model
+	if model == "" {
+		model = "model-" + p.name
+	}
+	return NewClient(p.srv.URL, "key-"+p.name, model)
 }
 
 func (p *chainProvider) provider(floor float64, maxInput int) Provider {

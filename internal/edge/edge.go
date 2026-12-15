@@ -57,6 +57,15 @@ const (
 // carries it, so that kind of arrival keeps its full prefix.
 const HeaderMoved = "X-Fluffle-Moved"
 
+// HeaderDirectSwitch marks a request that left one account for another because
+// of a rate or allowance limit: a burst or plan-spent 429, an OpenDesign
+// five-hour block, or a weekly-full window. The new account receives the
+// conversation as it stands (a cached summary when one exists, otherwise the
+// original body) instead of a new summary. HeaderMoved travels with it so an
+// older hub, which does not read this marker, keeps its old summarize-on-move
+// behavior.
+const HeaderDirectSwitch = "X-Fluffle-Direct-Switch"
+
 // LegacyHeaderMoved is the pre-rename move marker. It is still read and written
 // while older nodes are connected; remove it once every node runs this build.
 const LegacyHeaderMoved = "X-Trinity-Moved"
@@ -164,6 +173,19 @@ func Moved(h http.Header) bool {
 func SetMoved(h http.Header) {
 	h.Set(HeaderMoved, "1")
 	h.Set(LegacyHeaderMoved, "1")
+}
+
+// DirectSwitch reports whether h carries the direct-switch marker.
+func DirectSwitch(h http.Header) bool {
+	return h.Get(HeaderDirectSwitch) == "1"
+}
+
+// SetDirectSwitch marks h as a rate-limit switch whose conversation keeps its
+// current representation. HeaderMoved is set too, so an older hub that ignores
+// the new marker summarizes exactly as it did before.
+func SetDirectSwitch(h http.Header) {
+	SetMoved(h)
+	h.Set(HeaderDirectSwitch, "1")
 }
 
 // Conversation is the id that names one conversation. An OpenCode client sends
@@ -895,9 +917,10 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 	// partially parsed 429.
 	if fwd != nil && fail.spool == nil && fail.complete && !shortTermLimit(fail.body) {
 		if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
-			// The plan is spent, so this is a quota move: the hub must leave
-			// this account and summarize the prefix.
-			SetMoved(r.Header)
+			// The plan is spent: this is a rate-limit switch, so the conversation
+			// keeps its representation and is not summarized. SetMoved travels too
+			// for an older hub.
+			SetDirectSwitch(r.Header)
 			if fwd.Forward(w, r, body, peer) {
 				return
 			}

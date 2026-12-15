@@ -360,8 +360,9 @@ func TestHubSelfProviderMoveResolvesOldPace(t *testing.T) {
 const blockedLocalMoveBody = `{"model":"client-model","messages":[{"role":"user","content":"PRIVATE PREFIX"},{"role":"user","content":"two"},{"role":"user","content":"three"},{"role":"user","content":"four"},{"role":"user","content":"five"},{"role":"user","content":"six"}]}`
 
 // F8: after a local OpenDesign 429, the same request may transparently retry
-// OpenCode, but the next turn must go through hub placement so the blocked
-// account is not kept and the conversation moves with a summary.
+// OpenCode, and the next turn must go through hub placement so the blocked
+// account is not kept. Because the switch is caused by a rate limit it is
+// forwarded raw: no summary, and the conversation stays on the new account.
 func TestBlockedLocalOpenDesignSessionMovesThroughHubWithSummary(t *testing.T) {
 	logs := captureLog(t)
 	var calls int32
@@ -408,7 +409,7 @@ func TestBlockedLocalOpenDesignSessionMovesThroughHubWithSummary(t *testing.T) {
 
 	third := r.do(sessionID, blockedLocalMoveBody)
 	if third.Code != http.StatusOK {
-		t.Fatalf("third turn status = %d body=%q; want moved 200", third.Code, third.Body.String())
+		t.Fatalf("third turn status = %d body=%q; want a raw moved 200", third.Code, third.Body.String())
 	}
 	if third.Body.String() == `{"provider":"opencode-go"}` {
 		t.Fatalf("third turn was served raw by local opencode-go: %q", third.Body.String())
@@ -416,20 +417,19 @@ func TestBlockedLocalOpenDesignSessionMovesThroughHubWithSummary(t *testing.T) {
 	if r.od.count() != 2 || r.oc.count() != 1 {
 		t.Fatalf("third turn contacted local providers: od=%d oc=%d; want 2/1", r.od.count(), r.oc.count())
 	}
-	if got := atomic.LoadInt32(&calls); got == 0 {
-		t.Fatal("moved session was not summarized before the new account served it")
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("rate-limit switch ran the compactor %d times; want 0", got)
 	}
 	select {
 	case body := <-r.hub.up.bodies:
-		if strings.Contains(string(body), "PRIVATE PREFIX") || !strings.Contains(string(body), "THE SUMMARY") {
-			t.Fatalf("new account body = %s; want only the summary", body)
+		if string(body) != blockedLocalMoveBody {
+			t.Fatalf("new account body = %s; want the raw conversation", body)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("new account upstream did not receive the moved request")
 	}
 	logText := logs.String()
 	for _, want := range []string{
-		"not kept laptop/open-design reason=open-design blocked",
 		"move laptop/open-design -> hub-a",
 	} {
 		if !strings.Contains(logText, want) {
@@ -452,8 +452,8 @@ func TestBlockedLocalOpenDesignSessionMovesThroughHubWithSummary(t *testing.T) {
 }
 
 // F8 refusal path: with no summariser configured, the next turn after a local
-// OpenDesign block is refused by the hub's existing moved-session rule instead
-// of being served raw on another local provider.
+// OpenDesign block is a rate-limit switch, so the hub forwards the conversation
+// raw to the alternate account instead of refusing it or running a summary.
 func TestBlockedLocalOpenDesignSessionWithoutCompactorRefuses(t *testing.T) {
 	_ = captureLog(t)
 	r := newMPLaptopRig(t, 0.99, 0.90, nil)
@@ -476,15 +476,18 @@ func TestBlockedLocalOpenDesignSessionWithoutCompactorRefuses(t *testing.T) {
 		return len(st) == 1 && st[0].Blocked
 	})
 	third := r.do(sessionID, blockedLocalMoveBody)
-	if third.Code != http.StatusServiceUnavailable {
-		t.Fatalf("third turn without compactor = %d %q; want 503 refusal", third.Code, third.Body.String())
+	if third.Code != http.StatusOK {
+		t.Fatalf("third turn without compactor = %d %q; want a raw 200", third.Code, third.Body.String())
 	}
 	if r.od.count() != 2 || r.oc.count() != 1 {
-		t.Fatalf("refused turn still contacted local providers: od=%d oc=%d; want 2/1", r.od.count(), r.oc.count())
+		t.Fatalf("raw switched turn contacted local providers: od=%d oc=%d; want 2/1", r.od.count(), r.oc.count())
 	}
 	select {
 	case body := <-r.hub.up.bodies:
-		t.Fatalf("unexpected upstream body without compactor: %s", body)
-	default:
+		if string(body) != blockedLocalMoveBody {
+			t.Fatalf("upstream body without compactor = %s; want the raw conversation", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the alternate account did not receive the raw conversation")
 	}
 }

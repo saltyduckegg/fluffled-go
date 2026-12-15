@@ -3,18 +3,49 @@
   "role": "hub",
   "cluster_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
   "listen": "127.0.0.1:8787",
-  "provider": {
-    "name": "upstream",
-    "base_url": "https://upstream.example.com",
-    "path_prefix": "",
-    "session_header": "X-Session-Id",
-    "request_encoding": "auto",
-    "usage_url": "/v1/usage",
-    "usage_key": "provider",
-    "auth_header": "Authorization",
-    "auth_scheme": "Bearer"
-  },
-  "key_file": "key.txt",
+  "providers": [
+    {
+      "name": "minimax",
+      "base_url": "https://api.minimaxi.com",
+      "path_prefix": "",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "",
+      "usage_key": "",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "minimax.txt",
+      "model": "DeepSeek-Flash",
+      "cooldown_seconds": 60
+    },
+    {
+      "name": "open-design",
+      "base_url": "https://amr-link.open-design.ai",
+      "path_prefix": "",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "",
+      "usage_key": "",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "open-design.key",
+      "model": "deepseek-v4.1-flash-eco",
+      "cooldown_seconds": 60
+    },
+    {
+      "name": "opencode-go",
+      "base_url": "https://opencode.ai",
+      "path_prefix": "/inference/go/openai",
+      "session_header": "X-Opencode-Session",
+      "request_encoding": "auto",
+      "usage_url": "/inference/go/v1/usage",
+      "usage_key": "opencode",
+      "auth_header": "Authorization",
+      "auth_scheme": "Bearer",
+      "key_file": "opencode-go.key",
+      "cooldown_seconds": 60
+    }
+  ],
   "key_id": "hub-a-go",
   "session_salt": "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999",
   "hub_placement_state_file": "hub-placement-state.jsonl",
@@ -58,23 +89,23 @@
       {
         "name": "minimax",
         "base": "https://api.minimaxi.com/v1",
-        "model": "MiniMax-M3.1-Flash",
+        "model": "DeepSeek-Flash",
         "key_file": "minimax.txt",
         "quota_floor": 0.2,
         "max_input_tokens": 500000
       },
       {
-        "name": "future",
-        "base": "https://future.example.com/v1",
-        "model": "future-model",
-        "key_file": "future.txt",
-        "quota_floor": 0.2,
+        "name": "open-design",
+        "base": "https://amr-link.open-design.ai/v1",
+        "model": "deepseek-v4.1-flash-1214",
+        "key_file": "open-design.key",
+        "quota_floor": 0,
         "max_input_tokens": 500000
       }
     ],
     "go_fallback": {
       "enabled": true,
-      "model": "hy4-flash",
+      "model": "deepseek-v4.1-flash",
       "max_input_tokens": 500000
     },
     "keep_recent": 8,

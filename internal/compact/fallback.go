@@ -29,11 +29,16 @@ type Fallback struct {
 	HTTP           *http.Client
 }
 
+// defaultGoFallbackModel is the model the hub's own OpenCode Go account serves
+// when go_fallback names none. It matches config.DefaultGoFallbackModel; compact
+// does not import config, so the two constants are kept in step by hand.
+const defaultGoFallbackModel = "deepseek-v4.1-flash"
+
 // NewFallback builds the last-resort summariser. An empty model defaults to
-// hy4-flash and a non-positive input limit defaults to 500000.
+// deepseek-v4.1-flash and a non-positive input limit defaults to 500000.
 func NewFallback(base, pathPrefix, model, authHeader, authValue string, extraHeaders map[string]string, maxInput int) *Fallback {
 	if model == "" {
-		model = "hy4-flash"
+		model = defaultGoFallbackModel
 	}
 	if maxInput <= 0 {
 		maxInput = defaultMaxInputTokens

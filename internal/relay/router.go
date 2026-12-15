@@ -51,6 +51,9 @@ type sessionRecord struct {
 	Moved       map[string]bool   // conversation -> changed accounts
 	MovedOrder  []string          // conversations in the order they were marked moved
 	MovedAll    bool              // set when no conversation id exists (legacy)
+	Direct      map[string]bool   // conversation -> a rate-limit switch left its account
+	DirectOrder []string          // conversations in the order they were marked direct
+	DirectAll   bool              // set when no conversation id exists (legacy)
 	Sent        map[string]bool   // conversation -> a request was written to a hub
 	SentOrder   []string          // conversations in the order they were first sent
 	HomeHub     string            // owner the session started on, or the previous owner
@@ -104,6 +107,40 @@ func (rec *sessionRecord) markMoved(conversation string) {
 // markSent records that this conversation was written to a hub.
 func (rec *sessionRecord) markSent(conversation string) {
 	rec.Sent, rec.SentOrder = markConversation(rec.Sent, rec.SentOrder, conversation, stateCap)
+}
+
+// markDirect records that this conversation is switching accounts because of a
+// rate or allowance limit, so the next turn is forwarded as it stands.
+func (rec *sessionRecord) markDirect(conversation string) {
+	if conversation == "" {
+		rec.DirectAll = true
+		return
+	}
+	rec.Direct, rec.DirectOrder = markConversation(rec.Direct, rec.DirectOrder, conversation, stateCap)
+}
+
+// direct reports whether this conversation still has a pending rate-limit switch.
+func (rec *sessionRecord) direct(conversation string) bool {
+	return rec.DirectAll || rec.Direct[conversation]
+}
+
+// clearDirect drops the pending switch once the new account has served the
+// conversation; later turns on it then stay raw while it is usable.
+func (rec *sessionRecord) clearDirect(conversation string) {
+	if conversation == "" {
+		rec.DirectAll = false
+		return
+	}
+	if _, ok := rec.Direct[conversation]; !ok {
+		return
+	}
+	delete(rec.Direct, conversation)
+	for i, id := range rec.DirectOrder {
+		if id == conversation {
+			rec.DirectOrder = append(rec.DirectOrder[:i], rec.DirectOrder[i+1:]...)
+			break
+		}
+	}
 }
 
 // moved reports whether this conversation must be summarized on later turns.
@@ -572,6 +609,7 @@ func (r *NodeRouter) RecordLocalProvider(affinity, conversation string, subagent
 			}
 		}
 		rec.Served[conversation] = account
+		rec.clearDirect(conversation)
 		rec.LastSeen = time.Now()
 	})
 }
@@ -716,6 +754,15 @@ func (r *NodeRouter) snapshot(key string) (sessionRecord, bool) {
 	}
 	if rec.SentOrder != nil {
 		copy.SentOrder = append([]string(nil), rec.SentOrder...)
+	}
+	if rec.Direct != nil {
+		copy.Direct = make(map[string]bool, len(rec.Direct))
+		for k, v := range rec.Direct {
+			copy.Direct[k] = v
+		}
+	}
+	if rec.DirectOrder != nil {
+		copy.DirectOrder = append([]string(nil), rec.DirectOrder...)
 	}
 	return copy, true
 }
@@ -1117,8 +1164,10 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 			// The serving provider account on this node is unavailable (for
 			// example OpenDesign after a 429). Do not continue raw here on
 			// another local provider: send the turn to a hub so it treats the
-			// account as not kept and applies the summarize/move or refusal
-			// rules, keeping the old account hint for the move decision.
+			// account as not kept and applies the direct-switch rule, keeping
+			// the old account hint for the move decision. The switch is caused
+			// by a rate/allowance limit, so the conversation is forwarded as it
+			// stands rather than summarized.
 			hub := rec.OwnerHub
 			if hub == r.Local {
 				hub = ""
@@ -1136,6 +1185,7 @@ func (r *NodeRouter) Target(affinity, conversation string, _ int, subagent bool)
 			r.update(key, func(rec *sessionRecord) {
 				rec.HomeHub = rec.OwnerHub
 				rec.OwnerHub = next
+				rec.markDirect(conversation)
 				rec.MoveReason = "local provider account unavailable"
 				rec.Epoch++
 				epoch = rec.Epoch
@@ -1242,7 +1292,7 @@ func (r *NodeRouter) Failover(ctx context.Context, session, conversation string,
 	r.update(key, func(rec *sessionRecord) {
 		rec.HomeHub = rec.OwnerHub
 		rec.OwnerHub = next
-		rec.markMoved(conversation)
+		rec.markDirect(conversation)
 		rec.MoveReason = "plan spent"
 		rec.Epoch++
 		rec.LastSeen = time.Now()
@@ -1306,9 +1356,10 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		}
 		if hasRec {
 			moved := rec.moved(conversation) || r.restoredUnknown(key, rec, conversation)
+			direct := rec.direct(conversation)
 			out.Header.Set(edge.HeaderOwner, rec.OwnerHub)
 			out.Header.Set(edge.HeaderEpoch, fmt.Sprintf("%s-%d", rec.Boot, rec.Epoch))
-			if moved {
+			if moved || direct {
 				if rec.HomeHub != "" {
 					out.Header.Set(edge.HeaderHome, rec.HomeHub)
 				}
@@ -1320,10 +1371,14 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 			if hint != "" {
 				out.Header.Set(edge.HeaderServedBy, hint)
 			}
-			if moved {
+			if direct {
+				// A rate-limit switch keeps its representation: the new account
+				// sees the cached summary when one exists, else the raw body.
+				edge.SetDirectSwitch(out.Header)
+			} else if moved {
 				edge.SetMoved(out.Header)
 			}
-			if !rec.MovedAll && !rec.moved(conversation) && !r.restoredUnknown(key, rec, conversation) &&
+			if !direct && !rec.MovedAll && !rec.moved(conversation) && !r.restoredUnknown(key, rec, conversation) &&
 				rec.Served[conversation] == "" && !rec.Sent[conversation] {
 				out.Header.Set(edge.HeaderNewConversation, "1")
 			}
@@ -1402,6 +1457,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 				rec.OwnerHub = ""
 				rec.HomeHub = ""
 				rec.ServingKey = servedAccount
+				rec.clearDirect(conversation)
 				if rec.Served == nil {
 					rec.Served = map[string]string{}
 				}
@@ -1479,6 +1535,7 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 		if servedBy != "" {
 			r.update(key, func(rec *sessionRecord) {
 				rec.ServingKey = servedBy
+				rec.clearDirect(conversation)
 				if rec.Served == nil {
 					rec.Served = map[string]string{}
 				}

@@ -619,12 +619,12 @@ func TestNodeReportsOpenDesign429PromptlyToHubs(t *testing.T) {
 	}
 }
 
-// TestBlockedHintedOpenDesignSessionMovesWithSummary verifies that once
-// OpenDesign is blocked, a hinted session on that account is not kept or
-// granted serve-local, and moves to a non-OpenDesign account with the existing
-// summarize/refuse rules; a fresh session's serve-local grant also never
-// chooses OpenDesign during the block.
-func TestBlockedHintedOpenDesignSessionMovesWithSummary(t *testing.T) {
+// TestBlockedHintedOpenDesignSessionMovesRaw verifies that once OpenDesign is
+// blocked, a hinted session on that account is not kept or granted serve-local,
+// and moves to a non-OpenDesign account as a rate-limit switch: the
+// conversation is forwarded as it stands and no summariser runs. A fresh
+// session's serve-local grant also never chooses OpenDesign during the block.
+func TestBlockedHintedOpenDesignSessionMovesRaw(t *testing.T) {
 	logs := captureLog(t)
 	var calls int32
 	comp := countingCompactor(t, &calls)
@@ -647,15 +647,15 @@ func TestBlockedHintedOpenDesignSessionMovesWithSummary(t *testing.T) {
 	a.hub.RecordOpenDesignBlock("entry/open-design", time.Now())
 	second := sendPlacementTurn(t, s, a.id, "sess", "conv", "", "entry/open-design", false)
 	if second.StatusCode != http.StatusOK {
-		t.Fatalf("moved turn status = %d; want 200 after summary (body %s)", second.StatusCode, readAll(second))
+		t.Fatalf("moved turn status = %d; want 200 raw (body %s)", second.StatusCode, readAll(second))
 	}
-	if got := atomic.LoadInt32(&calls); got == 0 {
-		t.Fatal("moved session was not summarized before another account saw the prefix")
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("compactor calls = %d; a rate-limit switch must be forwarded raw", got)
 	}
 	select {
 	case body := <-a.up.bodies:
-		if strings.Contains(string(body), "PRIVATE PREFIX") || !strings.Contains(string(body), "THE SUMMARY") {
-			t.Fatalf("moved body = %s; want only the summary", body)
+		if string(body) != placementTestBody {
+			t.Fatalf("moved body = %s; want the raw conversation", body)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("hub self upstream did not receive the moved request")
