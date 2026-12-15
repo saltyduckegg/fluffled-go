@@ -252,6 +252,9 @@ peer's terminal egress), it picks among this process's own configured providers:
   same request is transparently retried on the next usable provider so the
   client can still receive `200`; if the last/only provider is the one that
   answered `429`, its response is passed through after recording the cooldown.
+  An upstream **HTTP 402** (allowance/Token Plan exhausted) is handled the same
+  way: cool the provider and retry the same request on the next usable provider
+  once, passing the `402` through only when it is the last usable provider.
   The request also falls to the next provider after a pre-connect transport
   failure when another provider is usable.
 - When no provider is usable before sending (all weekly full, cooling or

@@ -652,13 +652,26 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pending.close()
 			pending = nil
 		}
-
-		if fwd != nil {
-			if clearer, ok := fwd.(localProviderBlockClearer); ok {
-				clearer.ClearLocalProviderBlock(p.cfg.Name)
+		if resp.StatusCode == http.StatusPaymentRequired {
+			// An allowance exhausted at the upstream (for example MiniMax's
+			// Token Plan usage limit, HTTP 402): cool the provider and retry the
+			// same buffered request on the next usable provider. Only the last
+			// usable provider's 402 is passed through below.
+			e.recordQuotaLimit(p, resp.Header)
+			if e.anyOtherProviderUsable(tried) {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+				_ = resp.Body.Close()
+				cancelAttempt()
+				continue
 			}
+		} else {
+			if fwd != nil {
+				if clearer, ok := fwd.(localProviderBlockClearer); ok {
+					clearer.ClearLocalProviderBlock(p.cfg.Name)
+				}
+			}
+			e.clearProviderError(p)
 		}
-		e.clearProviderError(p)
 		defer cancelAttempt()
 		defer resp.Body.Close()
 		log.Printf("%s %s -> %d in %s (forwarded=%v provider=%s)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded, p.cfg.Name)

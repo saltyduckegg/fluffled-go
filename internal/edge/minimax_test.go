@@ -164,6 +164,77 @@ func TestMiniMaxPriorityAndRateLimitFallback(t *testing.T) {
 	}
 }
 
+// MiniMax's Token Plan usage limit is HTTP 402, not 429. The request must cool
+// MiniMax once and transparently retry on the next usable provider; a later
+// turn sticks to that provider while MiniMax is cooling.
+func TestMiniMaxQuota402FallsBackToNextProvider(t *testing.T) {
+	logs := captureLogs(t)
+	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"type":"error","error":{"type":"insufficient_balance_error","message":"当前已达到 Token Plan 用量上限 (2067)","http_code":"402"}}`)
+	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	oc := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, od.srv.URL, oc.srv.URL)
+	body := `{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`
+
+	first := serveChat(e, chatRequest("sess-mm-402", body))
+	if first.Code != http.StatusOK || first.Body.String() != `{"provider":"open-design"}` {
+		t.Fatalf("402 fallback = %d %q", first.Code, first.Body.String())
+	}
+	if mm.count() != 1 || od.count() != 1 || oc.count() != 0 {
+		t.Fatalf("402 fallback requests mm=%d od=%d oc=%d; want 1/1/0", mm.count(), od.count(), oc.count())
+	}
+	if got := string(od.requests()[0].body); got != string(rewrittenModel(t, body, "deepseek-v4.1-flash-eco")) {
+		t.Fatalf("fallback body = %q", got)
+	}
+	ps := e.ProviderStatuses()
+	for _, p := range ps {
+		if p.Name == "minimax" {
+			if p.Usable || !p.Cooling || p.Reason != reasonRateLimited {
+				t.Fatalf("minimax status after 402 = %+v", p)
+			}
+		}
+	}
+
+	second := serveChat(e, chatRequest("sess-mm-402", body))
+	if second.Code != http.StatusOK || second.Body.String() != `{"provider":"open-design"}` {
+		t.Fatalf("sticky turn = %d %q", second.Code, second.Body.String())
+	}
+	if mm.count() != 1 || od.count() != 2 {
+		t.Fatalf("sticky requests mm=%d od=%d; want 1/2", mm.count(), od.count())
+	}
+	text := logs.String()
+	if !strings.Contains(text, "reason=quota_exhausted") || !strings.Contains(text, "selected=minimax") || !strings.Contains(text, "selected=open-design") {
+		t.Fatalf("logs missing 402 fallback details: %s", text)
+	}
+}
+
+// A last usable provider's 402 is still passed through with its body and
+// records the cooldown; it is not turned into a summary or 503.
+func TestMiniMaxQuota402PassesThroughWhenLastProvider(t *testing.T) {
+	logs := captureLogs(t)
+	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"error":{"type":"insufficient_balance_error","http_code":"402"}}`)
+	oc := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, "http://127.0.0.1:1", oc.srv.URL)
+	// Remove the middle provider so MiniMax's 402 is the last usable response.
+	if len(e.providers) != 3 {
+		t.Fatalf("providers = %d; want 3", len(e.providers))
+	}
+	e.providers = []*providerRuntime{e.providers[0], e.providers[2]}
+	e.provMu.Lock()
+	e.providers[1].cooldownUntil = time.Now().Add(time.Hour)
+	e.provMu.Unlock()
+
+	rec := serveChat(e, chatRequest("sess-mm-402-last", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), "insufficient_balance_error") {
+		t.Fatalf("last 402 = %d %q", rec.Code, rec.Body.String())
+	}
+	if mm.count() != 1 {
+		t.Fatalf("minimax requests = %d; want 1", mm.count())
+	}
+	if !strings.Contains(logs.String(), "quota_exhausted") {
+		t.Fatalf("logs missing quota_exhausted: %s", logs.String())
+	}
+}
+
 // AC4: MiniMax appears once in status with its own state, no credential, and no
 // usage snapshot of its own (empty usage_url). A usage update on another
 // provider leaves it unchanged.
