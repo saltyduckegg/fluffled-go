@@ -577,6 +577,7 @@ func newCompactor(cfg *config.Config, hubKey string) (*compact.Manager, error) {
 				fallbackCfg.Model,
 				goProvider.AuthHeader,
 				goProvider.AuthValue(goKey),
+				goProvider.SessionHeader,
 				goProvider.ExtraHeaders,
 				fallbackCfg.MaxInput,
 			)

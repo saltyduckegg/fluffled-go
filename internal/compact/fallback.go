@@ -3,6 +3,8 @@ package compact
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +26,11 @@ type Fallback struct {
 	AuthHeader   string
 	AuthValue    string
 	ExtraHeaders map[string]string
+	// SessionHeader is the Go provider's routing header. OpenCode Go rejects a
+	// request without a session id, so the fallback supplies its own ephemeral
+	// id, just as provider probes do.
+	SessionHeader string
+	sessionValue  string
 	// MaxInputTokens caps one fallback call; longer text is split.
 	MaxInputTokens int
 	HTTP           *http.Client
@@ -35,8 +42,10 @@ type Fallback struct {
 const defaultGoFallbackModel = "deepseek-v4.1-flash"
 
 // NewFallback builds the last-resort summariser. An empty model defaults to
-// deepseek-v4.1-flash and a non-positive input limit defaults to 500000.
-func NewFallback(base, pathPrefix, model, authHeader, authValue string, extraHeaders map[string]string, maxInput int) *Fallback {
+// deepseek-v4.1-flash and a non-positive input limit defaults to 500000. A
+// non-empty sessionHeader gets one ephemeral session id reused for every
+// fallback call, so split summaries stay on the same route.
+func NewFallback(base, pathPrefix, model, authHeader, authValue, sessionHeader string, extraHeaders map[string]string, maxInput int) *Fallback {
 	if model == "" {
 		model = defaultGoFallbackModel
 	}
@@ -47,6 +56,10 @@ func NewFallback(base, pathPrefix, model, authHeader, authValue string, extraHea
 	for k, v := range extraHeaders {
 		headers[k] = v
 	}
+	sessionValue := ""
+	if sessionHeader != "" {
+		sessionValue = ephemeralCompactSession()
+	}
 	return &Fallback{
 		Base:           strings.TrimRight(base, "/"),
 		PathPrefix:     strings.TrimRight(pathPrefix, "/"),
@@ -54,9 +67,19 @@ func NewFallback(base, pathPrefix, model, authHeader, authValue string, extraHea
 		AuthHeader:     authHeader,
 		AuthValue:      authValue,
 		ExtraHeaders:   headers,
+		SessionHeader:  sessionHeader,
+		sessionValue:   sessionValue,
 		MaxInputTokens: maxInput,
 		HTTP:           &http.Client{Timeout: 5 * time.Minute, Transport: netdial.Transport(http.ProxyFromEnvironment)},
 	}
+}
+
+func ephemeralCompactSession() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "fluffle-compact-" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("fluffle-compact-%d", time.Now().UnixNano())
 }
 
 // Summarize sends one OpenAI-compatible chat request to the hub's Go upstream.
@@ -86,6 +109,9 @@ func (f *Fallback) Summarize(ctx context.Context, text string) (string, error) {
 	}
 	for k, v := range f.ExtraHeaders {
 		req.Header.Set(k, v)
+	}
+	if f.SessionHeader != "" && f.sessionValue != "" {
+		req.Header.Set(f.SessionHeader, f.sessionValue)
 	}
 
 	resp, err := f.HTTP.Do(req)

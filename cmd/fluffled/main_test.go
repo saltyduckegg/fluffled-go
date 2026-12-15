@@ -41,12 +41,17 @@ func TestGoFallbackBindsToOpencodeProvider(t *testing.T) {
 		http.Error(w, "compact down", http.StatusInternalServerError)
 	}))
 	defer mm.Close()
-	var goAuth, goModel, goPath string
+	var goAuth, goSession, goModel, goPath string
 	var goCalls int
 	goSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		goCalls++
 		goAuth = r.Header.Get("Authorization")
+		goSession = r.Header.Get("X-Opencode-Session")
 		goPath = r.URL.Path
+		if goSession == "" {
+			http.Error(w, `{"type":"error","error":{"type":"MissingSessionID"}}`, http.StatusBadRequest)
+			return
+		}
 		var v struct {
 			Model string `json:"model"`
 		}
@@ -101,9 +106,9 @@ func TestGoFallbackBindsToOpencodeProvider(t *testing.T) {
 	if !strings.Contains(string(out), "GO SUMMARY") {
 		t.Fatalf("result lacks the Go summary: %s", out)
 	}
-	if goCalls != 1 || goAuth != "Bearer go-key" || goModel != "deepseek-v4.1-flash" ||
-		goPath != "/inference/go/openai/v1/chat/completions" {
-		t.Fatalf("Go fallback = calls %d auth %q model %q path %q", goCalls, goAuth, goModel, goPath)
+	if goCalls != 1 || goAuth != "Bearer go-key" || !strings.HasPrefix(goSession, "fluffle-compact-") ||
+		goModel != "deepseek-v4.1-flash" || goPath != "/inference/go/openai/v1/chat/completions" {
+		t.Fatalf("Go fallback = calls %d auth %q session %q model %q path %q", goCalls, goAuth, goSession, goModel, goPath)
 	}
 	for _, got := range mmAuth {
 		if strings.Contains(got, "go-key") {

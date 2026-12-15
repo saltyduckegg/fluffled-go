@@ -265,7 +265,7 @@ func TestManagerNoProviderOrFallbackIsUnavailable(t *testing.T) {
 			http.Error(w, "go down", http.StatusInternalServerError)
 		}))
 		defer srv.Close()
-		fb := NewFallback(srv.URL, "", "hy4-flash", "Authorization", "Bearer go", nil, 500_000)
+		fb := NewFallback(srv.URL, "", "hy4-flash", "Authorization", "Bearer go", "", nil, 500_000)
 		m := NewManager(Config{KeepRecent: 2}, nil, fb)
 		out, err := m.Prepare(context.Background(), "conv", longBody(), true)
 		if !errors.Is(err, ErrUnavailable) {
@@ -360,7 +360,7 @@ func TestStatusAfterChain(t *testing.T) {
 			fmt.Fprint(w, `{"choices":[{"message":{"content":"GO SUMMARY"}}]}`)
 		}))
 		defer fbSrv.Close()
-		fb := NewFallback(fbSrv.URL, "", "hy4-flash", "Authorization", "Bearer go", nil, 500_000)
+		fb := NewFallback(fbSrv.URL, "", "hy4-flash", "Authorization", "Bearer go", "", nil, 500_000)
 		m := NewManager(Config{KeepRecent: 2}, []Provider{p.provider(0, 1_000_000)}, fb)
 		if _, err := m.Prepare(context.Background(), "conv", longBody(), true); err != nil {
 			t.Fatal(err)
