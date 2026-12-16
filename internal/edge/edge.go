@@ -639,6 +639,22 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(p, resp, cancelAttempt))
 			return
 		}
+		if resp.StatusCode == http.StatusBadRequest {
+			// OpenDesign occasionally returns a provider-specific invalid
+			// request wrapper for payloads that the next provider accepts.
+			// Read the small error response so we can fail over once instead
+			// of exposing a provider.invalid-request 400 to the client.
+			errorBody, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(errorBody))
+			if readErr == nil && isProviderInvalidRequest(errorBody) {
+				log.Printf("upstream: provider=%s returned invalid request status=400 body=%q",
+					p.cfg.Name, compactErrorBody(errorBody))
+				if e.anyOtherProviderUsable(tried) {
+					continue
+				}
+			}
+		}
 		if pending != nil {
 			pending.close()
 			pending = nil
@@ -1089,6 +1105,31 @@ func shouldGzipFor(p config.Provider, method string, h http.Header, body []byte)
 func isJSONHeader(contentType string) bool {
 	ct := strings.ToLower(strings.TrimSpace(contentType))
 	return ct == "application/json" || strings.HasPrefix(ct, "application/json;")
+}
+
+func isProviderInvalidRequest(body []byte) bool {
+	text := strings.ToLower(string(body))
+	for _, marker := range []string{
+		"provider.invalid-request",
+		"invalidrequesterror",
+		"upstream_error",
+		"the request could not be completed",
+		"expected a valid json body",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func compactErrorBody(body []byte) string {
+	const max = 512
+	body = bytes.TrimSpace(body)
+	if len(body) > max {
+		return string(body[:max]) + "..."
+	}
+	return string(body)
 }
 
 // isOpencodeHost matches the hosts a real client compresses for: https on
