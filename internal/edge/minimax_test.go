@@ -279,6 +279,22 @@ func TestWalletBalance402PassesThroughWhenNoProviderRemains(t *testing.T) {
 	}
 }
 
+func TestWalletBalance402PassesThroughWhenFallbackCannotConnect(t *testing.T) {
+	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"error":{"type":"insufficient_balance_error","message":"API wallet balance limit reached","http_code":"402"}}`)
+	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, od.srv.URL, od.srv.URL)
+	e.providers = e.providers[:2]
+	e.providers[1].cfg.BaseURL = "http://127.0.0.1:1"
+
+	rec := serveChat(e, chatRequest("sess-wallet-402-connect-failure", `{"model":"m"}`))
+	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), "insufficient_balance_error") {
+		t.Fatalf("402 after fallback connection failure = %d %q", rec.Code, rec.Body.String())
+	}
+	if mm.count() != 1 {
+		t.Fatalf("minimax requests = %d; want 1", mm.count())
+	}
+}
+
 // AC4: MiniMax appears once in status with its own state, no credential, and no
 // usage snapshot of its own (empty usage_url). A usage update on another
 // provider leaves it unchanged.

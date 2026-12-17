@@ -663,9 +663,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// passed through below.
 			e.recordQuotaLimit(p, resp.Header)
 			if e.anyOtherProviderUsable(tried) {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
-				_ = resp.Body.Close()
-				cancelAttempt()
+				if pending != nil {
+					pending.close()
+				}
+				pending = &pending429{p: p, resp: resp, cancel: cancelAttempt}
 				continue
 			}
 		}
@@ -754,10 +755,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.writeNoProvider(w, forwarded, nil)
 }
 
-// pending429 keeps a superseded provider's 429 response unread while another
+// pending429 keeps a superseded provider's limit response unread while another
 // provider is tried, so it can still be passed through if the fallback fails
 // without a response of its own. The request body is never drained here, so a
-// slow or stalled 429 body cannot delay the fallback.
+// slow or stalled limit body cannot delay the fallback.
 type pending429 struct {
 	p      *providerRuntime
 	resp   *http.Response
@@ -793,6 +794,7 @@ type provider429Failure struct {
 	length   int64
 	complete bool
 	provider string
+	status   int
 	release  func()
 }
 
@@ -807,6 +809,7 @@ func captureLast429(p *providerRuntime, resp *http.Response, cancel context.Canc
 	fail := &provider429Failure{
 		header:   header,
 		provider: p.cfg.Name,
+		status:   resp.StatusCode,
 	}
 	release := func() {
 		timer.Stop()
@@ -937,8 +940,9 @@ func (e *Edge) buildProviderRequest(r *http.Request, body []byte, p *providerRun
 	return req, outBody, nil
 }
 
-// finish429 passes the last upstream 429 through. For the legacy single-provider
-// spent-plan path, the existing hub failover still runs before pass-through.
+// finish429 passes the last upstream limit response through. For the legacy
+// single-provider spent-plan path, the existing hub failover still runs before
+// 429 pass-through.
 func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wantServedBy bool, servedByID, sid, conversation string, subagent bool, fwd Forwarder, fail *provider429Failure) {
 	if fail.release != nil {
 		defer fail.release()
@@ -947,7 +951,7 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 	// legacy spent-plan failover. A spooled large body or a truncated read is
 	// passed through rather than moving the account on an unclassified or
 	// partially parsed 429.
-	if fwd != nil && fail.spool == nil && fail.complete && !shortTermLimit(fail.body) {
+	if fail.status == http.StatusTooManyRequests && fwd != nil && fail.spool == nil && fail.complete && !shortTermLimit(fail.body) {
 		if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
 			// The plan is spent: this is a rate-limit switch, so the conversation
 			// keeps its representation and is not summarized. SetMoved travels too
@@ -964,7 +968,11 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 	if wantServedBy {
 		w.Header().Set(HeaderServedBy, servedByID)
 	}
-	w.WriteHeader(http.StatusTooManyRequests)
+	status := fail.status
+	if status == 0 {
+		status = http.StatusTooManyRequests
+	}
+	w.WriteHeader(status)
 	if len(fail.body) > 0 {
 		if _, err := w.Write(fail.body); err != nil {
 			return
@@ -972,11 +980,11 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 	}
 	if fail.spool != nil {
 		if _, err := fail.spool.Seek(0, io.SeekStart); err != nil {
-			log.Printf("provider: 429 pass-through failed provider=%s: %v", fail.provider, err)
+			log.Printf("provider: %d pass-through failed provider=%s: %v", status, fail.provider, err)
 			return
 		}
 		if _, err := io.Copy(w, fail.spool); err != nil {
-			log.Printf("provider: 429 pass-through interrupted provider=%s: %v", fail.provider, err)
+			log.Printf("provider: %d pass-through interrupted provider=%s: %v", status, fail.provider, err)
 		}
 	}
 }
