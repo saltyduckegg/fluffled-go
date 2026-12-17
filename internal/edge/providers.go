@@ -588,6 +588,30 @@ func (e *Edge) recordRateLimit(p *providerRuntime, header http.Header) time.Time
 	return until
 }
 
+// recordQuotaLimit marks a provider cooling after an upstream HTTP 402
+// allowance or wallet balance error. A valid Retry-After delays the cooldown;
+// otherwise the provider's configured cooldown applies.
+func (e *Edge) recordQuotaLimit(p *providerRuntime, header http.Header) time.Time {
+	now := e.nowTime()
+	wait, ok := parseRetryAfter(header.Get("Retry-After"), now)
+	if !ok {
+		wait = p.cooldown()
+	}
+	until := now.Add(wait)
+	e.provMu.Lock()
+	if until.After(p.cooldownUntil) {
+		p.cooldownUntil = until
+	} else {
+		until = p.cooldownUntil
+	}
+	p.lastUnavailableReason = reasonRateLimited
+	p.lastError = "quota exhausted (HTTP 402)"
+	e.provMu.Unlock()
+	log.Printf("provider: fallback provider=%s reason=quota_exhausted cooldown=%s cooldown_until=%s",
+		p.cfg.Name, wait.Round(time.Millisecond), until.Format(time.RFC3339))
+	return until
+}
+
 // parseRetryAfter parses a Retry-After header in delta-seconds or HTTP-date
 // form. Only a positive wait is valid.
 func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {

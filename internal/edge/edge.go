@@ -655,6 +655,19 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if resp.StatusCode == http.StatusPaymentRequired {
+			// Providers use HTTP 402 for exhausted wallet balances and plans.
+			// Cool the account and retry the buffered request elsewhere when
+			// another provider is usable; the last provider's response is
+			// passed through below.
+			e.recordQuotaLimit(p, resp.Header)
+			if e.anyOtherProviderUsable(tried) {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+				_ = resp.Body.Close()
+				cancelAttempt()
+				continue
+			}
+		}
 		if pending != nil {
 			pending.close()
 			pending = nil

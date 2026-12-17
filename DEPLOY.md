@@ -347,13 +347,15 @@ How selection behaves:
   Go has no documented public usage JSON endpoint), a missing weekly field, or
   a stale snapshot does not trigger weekly fallback. Existing headroom /
   `spill_below` thresholds do not trigger provider fallback.
-- **Rate limit (429).** Any upstream HTTP 429 from the selected provider marks
-  it cooling: deadline honors a valid `Retry-After`, otherwise
-  `cooldown_seconds` (default 60s). The buffered request is transparently
-  retried on the next usable provider so the client can still get `200`. If the
-  last/only provider returned the 429, that response is passed through after
-  recording the cooldown. A pre-connect transport failure also moves to the next
-  usable provider.
+- **Rate limit (429) and wallet/quota exhausted (402).** Any upstream HTTP 429
+  from the selected provider marks it cooling: deadline honors a valid
+  `Retry-After`, otherwise `cooldown_seconds` (default 60s). HTTP 402 wallet or
+  quota exhaustion cools the provider the same way. The buffered request is
+  transparently
+   retried on the next usable provider so the client can still get `200`. If the
+   last/only provider returned the 429 or 402, that response is passed through
+   after recording the cooldown. A pre-connect transport failure also moves to
+   the next usable provider.
 - **Recovery.** When a cooldown expires or a fresh usage poll is no longer
   weekly full, the provider is usable again and new sessions/cold points pick it
   again; `/status` clears `cooling`/`weeklyFull` and logs record the recovery.
