@@ -246,12 +246,14 @@ peer's terminal egress), it picks among this process's own configured providers:
   stale snapshot, or an empty `usage_url` does not by itself trigger weekly
   fallback, and the existing headroom/`spill_below` thresholds do not trigger
   provider fallback.
-- **Any HTTP 429** from the selected provider marks that provider cooling with a
-  deadline that honors a valid `Retry-After` (delta-seconds or HTTP-date), else
-  `cooldown_seconds` (default 60s). When the request body has been buffered, the
-  same request is transparently retried on the next usable provider so the
-  client can still receive `200`; if the last/only provider is the one that
-  answered `429`, its response is passed through after recording the cooldown.
+- **HTTP 429 or wallet/quota HTTP 402** from the selected provider marks that
+  provider cooling with a
+   deadline that honors a valid `Retry-After` (delta-seconds or HTTP-date), else
+   `cooldown_seconds` (default 60s). When the request body has been buffered, the
+   same request is transparently retried on the next usable provider so the
+   client can still receive `200`; if the last/only provider is the one that
+   answered `429` or `402`, its response is passed through after recording the
+   cooldown.
   The request also falls to the next provider after a pre-connect transport
   failure when another provider is usable.
 - When no provider is usable before sending (all weekly full, cooling or
