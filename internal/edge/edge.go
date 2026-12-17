@@ -655,7 +655,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if resp.StatusCode == http.StatusPaymentRequired {
+		quotaExhausted := resp.StatusCode == http.StatusPaymentRequired
+		if quotaExhausted {
 			// Providers use HTTP 402 for exhausted wallet balances and plans.
 			// Cool the account and retry the buffered request elsewhere when
 			// another provider is usable; the last provider's response is
@@ -673,21 +674,23 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pending = nil
 		}
 
-		if fwd != nil {
-			if clearer, ok := fwd.(localProviderBlockClearer); ok {
-				clearer.ClearLocalProviderBlock(p.cfg.Name)
-			}
-			// Record the provider that actually served this locally handled
-			// conversation. A quota fallback can use a later attempt in this
-			// request; recording the first attempt would pin the next turn to
-			// the provider that just failed and repeat the same error.
-			if e.HasProvidersList() {
-				if recorder, ok := fwd.(localProviderRecorder); ok {
-					recorder.RecordLocalProvider(sid, conversation, subagent, p.cfg.Name)
+		if !quotaExhausted {
+			if fwd != nil {
+				if clearer, ok := fwd.(localProviderBlockClearer); ok {
+					clearer.ClearLocalProviderBlock(p.cfg.Name)
+				}
+				// Record the provider that actually served this locally
+				// handled conversation. A quota fallback can use a later
+				// attempt in this request; recording the first attempt would
+				// pin the next turn to the provider that just failed.
+				if e.HasProvidersList() {
+					if recorder, ok := fwd.(localProviderRecorder); ok {
+						recorder.RecordLocalProvider(sid, conversation, subagent, p.cfg.Name)
+					}
 				}
 			}
+			e.clearProviderError(p)
 		}
-		e.clearProviderError(p)
 		defer cancelAttempt()
 		defer resp.Body.Close()
 		log.Printf("%s %s -> %d in %s (forwarded=%v provider=%s)", r.Method, r.URL.Path, resp.StatusCode, time.Since(start).Round(time.Millisecond), forwarded, p.cfg.Name)

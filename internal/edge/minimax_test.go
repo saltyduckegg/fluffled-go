@@ -272,6 +272,11 @@ func TestWalletBalance402PassesThroughWhenNoProviderRemains(t *testing.T) {
 	if mm.count() != 1 {
 		t.Fatalf("minimax requests = %d; want 1", mm.count())
 	}
+	for _, p := range e.ProviderStatuses() {
+		if p.Name == "minimax" && !strings.Contains(p.Error, "quota exhausted") {
+			t.Fatalf("minimax status after pass-through = %+v", p)
+		}
+	}
 }
 
 // AC4: MiniMax appears once in status with its own state, no credential, and no
