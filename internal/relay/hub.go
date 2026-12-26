@@ -82,6 +82,11 @@ type Hub struct {
 	// OpenDesignBlock is how long an OpenDesign 429 blocks placement and how
 	// long a failed probe waits before the next probe. Zero uses five hours.
 	OpenDesignBlock time.Duration
+	// OpenDesignPeakShare and OpenDesignOffPeakShare are the OpenDesign shares
+	// of new-session first placement during Beijing peak windows and other
+	// hours. Zero uses their defaults (0.95 and 0.50).
+	OpenDesignPeakShare    float64
+	OpenDesignOffPeakShare float64
 	// ProbeTimeout bounds one hub-initiated probe request. Zero uses 12s.
 	ProbeTimeout time.Duration
 	// ProbeClaimLease is how long a probe claim is valid. Zero uses 30s.
@@ -457,10 +462,14 @@ type placement struct {
 	UsageUnknown bool
 	Weight       float64
 	Share        float64
-	Skip         string
-	Self         statusEntry
-	SelfOK       bool
-	SelfPace     float64
+	// OpenDesignShare and Window are the time-share probability and Beijing
+	// window used when the OpenDesign time-share rule chose this placement.
+	OpenDesignShare float64
+	Window          string
+	Skip            string
+	Self            statusEntry
+	SelfOK          bool
+	SelfPace        float64
 	// Candidates is every account read for this placement, including the
 	// skipped source and unusable accounts, with their reasons. It is the same
 	// data the candidate log lines are built from.
@@ -648,13 +657,20 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 	rule := placementRuleOriginal
 	branch := placementBranchNonOpenDesign
 	reason := ""
+	openDesignShare := 0.0
+	window := ""
 	if len(odList) > 0 {
-		// Explicit 90/10 branch: the explicit share wins over any separate
+		// Explicit time-share branch: the explicit share wins over any separate
 		// numeric 10x weight. OpenDesign ignores pace, headroom, target and
-		// weekly-full usage; its sole goal is exhausting weekly quota.
+		// weekly-full usage; its sole goal is exhausting weekly quota. The
+		// share follows Beijing time: peak windows 09:00-11:00 and 14:00-18:00
+		// raise it; other hours lower it.
 		rule = placementRuleOpenDesign
+		var odShare float64
+		odShare, window = h.openDesignShareAt(now)
+		openDesignShare = odShare
 		roll := h.rnd()
-		if roll < openDesignNewSessionShare || len(nonOD) == 0 {
+		if roll < odShare || len(nonOD) == 0 {
 			branch = placementBranchOpenDesign
 			chosen = odList[0]
 			if len(odList) > 1 {
@@ -667,7 +683,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 			chosenWeight = 1
 			chosenShare = 1
 			chosenPace = accountPace(chosen, h.targetPct, now)
-			reason = placementReasonOpenDesignRule
+			reason = openDesignRuleReason(odShare, window)
 		} else {
 			branch = placementBranchNonOpenDesign
 			cands := placementCandidatesFor(nonOD)
@@ -683,7 +699,8 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 				chosenShare = chosenWeight / total
 			}
 			chosenPace = accountPace(chosen, h.targetPct, now)
-			reason = selectionReason(chosen.usageUnknown, chosenPace, chosenWeight, chosenShare, "; rule=90/10 branch=non-open-design")
+			reason = selectionReason(chosen.usageUnknown, chosenPace, chosenWeight, chosenShare,
+				fmt.Sprintf("; rule=%s branch=%s share=%d%% window=%s", placementRuleOpenDesign, placementBranchNonOpenDesign, openDesignSharePct(odShare), window))
 		}
 	} else {
 		cands := placementCandidatesFor(nonOD)
@@ -702,20 +719,22 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		reason = selectionReason(chosen.usageUnknown, chosenPace, chosenWeight, chosenShare, "")
 	}
 	best = placement{
-		Node:         chosen.Node,
-		Provider:     chosen.Provider,
-		Account:      chosen.AccountID,
-		Rule:         rule,
-		Branch:       branch,
-		Entry:        chosen.Entry,
-		Pace:         chosenPace,
-		UsageUnknown: chosen.usageUnknown,
-		Weight:       chosenWeight,
-		Share:        chosenShare,
-		Skip:         skip,
-		Candidates:   summaryCands,
-		SawStale:     sawStale,
-		SawEgress:    sawEgress,
+		Node:            chosen.Node,
+		Provider:        chosen.Provider,
+		Account:         chosen.AccountID,
+		Rule:            rule,
+		Branch:          branch,
+		Entry:           chosen.Entry,
+		Pace:            chosenPace,
+		UsageUnknown:    chosen.usageUnknown,
+		Weight:          chosenWeight,
+		Share:           chosenShare,
+		OpenDesignShare: openDesignShare,
+		Window:          window,
+		Skip:            skip,
+		Candidates:      summaryCands,
+		SawStale:        sawStale,
+		SawEgress:       sawEgress,
 	}
 	best.Self, best.SelfOK, best.SelfPace = self, selfOK, selfPace
 	bestName := chosen.AccountID
@@ -736,8 +755,9 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 	log.Printf("hub: place selected %s %s%s %s reason=%s",
 		bestName, placementMetricsLog(best.Entry, best.Pace, best.UsageUnknown), extra, fields, reason)
 	if rule == placementRuleOpenDesign {
-		log.Printf("hub: place rule=90/10 branch=%s account=%s provider=%s hint=%s explicit open-design share=90%% non-open-design pool=10%% %s",
-			branch, chosen.AccountID, chosen.Provider, chosen.Provider, fields)
+		log.Printf("hub: place rule=%s branch=%s account=%s provider=%s hint=%s explicit open-design share=%d%% window=%s non-open-design pool=%d%% %s",
+			placementRuleOpenDesign, branch, chosen.AccountID, chosen.Provider, chosen.Provider,
+			openDesignSharePct(openDesignShare), window, 100-openDesignSharePct(openDesignShare), fields)
 	}
 	h.recordPlacementStatus(rule, branch, chosen.AccountID, chosen.AccountID, chosen.Provider, reason)
 	return best, true
@@ -1944,11 +1964,17 @@ func (h *Hub) grantPlacementLocal(w http.ResponseWriter, r *http.Request, sessio
 	extra := ""
 	if p.Provider != "" || p.Rule == placementRuleOpenDesign {
 		reason += fmt.Sprintf("; rule=%s branch=%s provider=%s hint=%s", p.Rule, p.Branch, p.Provider, p.Provider)
+		if p.Rule == placementRuleOpenDesign {
+			reason += fmt.Sprintf(" share=%d%% window=%s", openDesignSharePct(p.OpenDesignShare), p.Window)
+		}
 		if p.Provider != "" {
 			extra = fmt.Sprintf(" provider=%s hint=%s", p.Provider, p.Provider)
 		}
 		if p.Rule != "" {
 			extra += fmt.Sprintf(" rule=%s branch=%s", p.Rule, p.Branch)
+		}
+		if p.Rule == placementRuleOpenDesign {
+			extra += fmt.Sprintf(" share=%d%% window=%s", openDesignSharePct(p.OpenDesignShare), p.Window)
 		}
 	}
 	log.Printf("hub: place selected %s %s%s %s reason=%s",

@@ -285,112 +285,132 @@ func TestHubProviderAccountCandidates(t *testing.T) {
 	}
 }
 
-// TestProviderPlacementNinetyTenDistribution verifies the explicit 90/10 rule,
-// that OpenDesign ignores its pace/headroom/weekly-full snapshot, and that the
-// 10% branch uses the unchanged pace-weighted draw over all non-OpenDesign
-// accounts including laptop/opencode-go.
-func TestProviderPlacementNinetyTenDistribution(t *testing.T) {
-	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
-	logs := captureLog(t)
-	h := newProviderTestHub(now, newSeededRnd(42))
-	const draws = 5000
-	counts := map[string]int{}
-	for i := 0; i < draws; i++ {
-		p, ok := h.selectNode(context.Background(), "", fmt.Sprintf("s%d", i), fmt.Sprintf("c%d", i))
-		if !ok {
-			t.Fatalf("selectNode %d refused", i)
-		}
-		counts[p.Account]++
+// TestProviderPlacementTimeShareDistribution verifies the explicit Beijing
+// time-share rule in peak and off-peak windows, that OpenDesign ignores its
+// pace/headroom/weekly-full snapshot, and that the non-OpenDesign branch uses
+// the unchanged pace-weighted draw over all non-OpenDesign accounts.
+func TestProviderPlacementTimeShareDistribution(t *testing.T) {
+	cases := []struct {
+		name      string
+		now       time.Time
+		wantShare float64
+		wantPct   string
+		wantWin   string
+	}{
+		{"off-peak 20:00 Beijing", time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC), 0.50, "50%", placementWindowOffPeak},
+		{"peak 10:00 Beijing", time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC), 0.95, "95%", placementWindowPeak},
 	}
-	odShare := float64(counts["laptop/open-design"]) / draws
-	if math.Abs(odShare-0.90) > 0.03 {
-		t.Fatalf("OpenDesign share = %.3f (counts %v); want ~0.90", odShare, counts)
-	}
-	for id := range counts {
-		switch id {
-		case "laptop/open-design", "laptop/opencode-go", "hub-a", "hub-b", "node-c":
-		default:
-			t.Fatalf("unexpected placement account %q in counts %v", id, counts)
-		}
-	}
-
-	// The OpenDesign selection log and status state the explicit 90/10 rule,
-	// the target account and its provider hint.
-	h.Rnd = func() float64 { return 0 }
-	p, ok := h.selectNode(context.Background(), "", "sess-rule", "conv-rule")
-	if !ok || p.Account != "laptop/open-design" || p.Provider != "open-design" || p.Rule != placementRuleOpenDesign {
-		t.Fatalf("OpenDesign selection = %+v ok=%v", p, ok)
-	}
-	ps := h.PlacementStatus()
-	if ps == nil || ps.Rule != "90/10" || ps.ProviderAccount != "laptop/open-design" || ps.ProviderHint != "open-design" {
-		t.Fatalf("placement status = %+v", ps)
-	}
-	for _, want := range []string{"rule=90/10", "branch=open-design", "laptop/open-design", "provider=open-design", "hint=open-design", "90/10"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Fatalf("placement logs missing %q: %s", want, logs.String())
-		}
-	}
-
-	// Conditional on the non-OpenDesign 10% branch, the draw follows the
-	// original pace weights across every non-OpenDesign account and never
-	// selects OpenDesign.
-	nonCalls := 0
-	pickRnd := newSeededRnd(7)
-	h.Rnd = func() float64 {
-		if nonCalls%2 == 0 {
-			nonCalls++
-			return 0.95
-		}
-		nonCalls++
-		return pickRnd()
-	}
-	var expectedCands []placementCandidate
-	for _, id := range []string{"", "laptop", "hub-b", "node-c"} {
-		e, ok := h.entryOf(context.Background(), id)
-		if !ok {
-			t.Fatalf("entryOf(%q) missing", id)
-		}
-		for _, acct := range h.accountsForEntry(id, e, now) {
-			if acct.IsOpenDesign {
-				continue
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := tc.now
+			logs := captureLog(t)
+			h := newProviderTestHub(now, newSeededRnd(42))
+			const draws = 5000
+			counts := map[string]int{}
+			for i := 0; i < draws; i++ {
+				p, ok := h.selectNode(context.Background(), "", fmt.Sprintf("s%d", i), fmt.Sprintf("c%d", i))
+				if !ok {
+					t.Fatalf("selectNode %d refused", i)
+				}
+				counts[p.Account]++
 			}
-			expectedCands = append(expectedCands, placementCandidate{ID: acct.AccountID, Status: acct.Status, Known: true})
-		}
-	}
-	assignPlacementWeights(expectedCands, h.targetPct, now)
-	totalWeight := 0.0
-	for _, c := range expectedCands {
-		totalWeight += c.Weight
-	}
-	expectedShare := map[string]float64{}
-	for _, c := range expectedCands {
-		expectedShare[c.ID] = c.Weight / totalWeight
-	}
-	nonCounts := map[string]int{}
-	for i := 0; i < draws; i++ {
-		p, ok := h.selectNode(context.Background(), "", fmt.Sprintf("ns%d", i), fmt.Sprintf("nc%d", i))
-		if !ok {
-			t.Fatalf("non-OD selectNode %d refused", i)
-		}
-		if p.Provider == openDesignProviderName {
-			t.Fatalf("OpenDesign appeared in the non-OpenDesign branch: %+v", p)
-		}
-		if p.Rule != placementRuleOpenDesign || p.Branch != placementBranchNonOpenDesign {
-			t.Fatalf("non-OD branch decision = %+v", p)
-		}
-		nonCounts[p.Account]++
-	}
-	for _, id := range []string{"laptop/opencode-go", "hub-a", "hub-b", "node-c"} {
-		if nonCounts[id] == 0 {
-			t.Fatalf("non-OD account %q was never selected in the 10%% pool: %v", id, nonCounts)
-		}
-		gotShare := float64(nonCounts[id]) / draws
-		if math.Abs(gotShare-expectedShare[id]) > 0.03 {
-			t.Fatalf("%s conditional share = %.3f; want %.3f (counts %v)", id, gotShare, expectedShare[id], nonCounts)
-		}
-	}
-	if nonCounts["laptop/open-design"] != 0 {
-		t.Fatalf("OpenDesign selected in non-open-design branch: %v", nonCounts)
+			odShare := float64(counts["laptop/open-design"]) / draws
+			if math.Abs(odShare-tc.wantShare) > 0.03 {
+				t.Fatalf("OpenDesign share = %.3f (counts %v); want ~%.2f", odShare, counts, tc.wantShare)
+			}
+			for id := range counts {
+				switch id {
+				case "laptop/open-design", "laptop/opencode-go", "hub-a", "hub-b", "node-c":
+				default:
+					t.Fatalf("unexpected placement account %q in counts %v", id, counts)
+				}
+			}
+
+			// The OpenDesign selection log and status state the explicit
+			// time-share rule, share/window, target account and provider hint.
+			h.Rnd = func() float64 { return 0 }
+			p, ok := h.selectNode(context.Background(), "", "sess-rule", "conv-rule")
+			if !ok || p.Account != "laptop/open-design" || p.Provider != "open-design" || p.Rule != placementRuleOpenDesign {
+				t.Fatalf("OpenDesign selection = %+v ok=%v", p, ok)
+			}
+			if p.Window != tc.wantWin || p.OpenDesignShare != tc.wantShare {
+				t.Fatalf("time-share decision = share %v window %q; want %.2f %q", p.OpenDesignShare, p.Window, tc.wantShare, tc.wantWin)
+			}
+			ps := h.PlacementStatus()
+			if ps == nil || ps.Rule != placementRuleOpenDesign || ps.ProviderAccount != "laptop/open-design" ||
+				ps.ProviderHint != "open-design" || !strings.Contains(ps.Reason, "share="+tc.wantPct) ||
+				!strings.Contains(ps.Reason, "window="+tc.wantWin) {
+				t.Fatalf("placement status = %+v", ps)
+			}
+			for _, want := range []string{"rule=time-share", "branch=open-design", "laptop/open-design",
+				"provider=open-design", "hint=open-design", "share=" + tc.wantPct, "window=" + tc.wantWin} {
+				if !strings.Contains(logs.String(), want) {
+					t.Fatalf("placement logs missing %q: %s", want, logs.String())
+				}
+			}
+
+			// Conditional on the non-OpenDesign branch, the draw follows the
+			// original pace weights across every non-OpenDesign account and
+			// never selects OpenDesign.
+			nonCalls := 0
+			pickRnd := newSeededRnd(7)
+			h.Rnd = func() float64 {
+				if nonCalls%2 == 0 {
+					nonCalls++
+					return 0.999999 // force the non-OpenDesign branch in both windows
+				}
+				nonCalls++
+				return pickRnd()
+			}
+			var expectedCands []placementCandidate
+			for _, id := range []string{"", "laptop", "hub-b", "node-c"} {
+				e, ok := h.entryOf(context.Background(), id)
+				if !ok {
+					t.Fatalf("entryOf(%q) missing", id)
+				}
+				for _, acct := range h.accountsForEntry(id, e, now) {
+					if acct.IsOpenDesign {
+						continue
+					}
+					expectedCands = append(expectedCands, placementCandidate{ID: acct.AccountID, Status: acct.Status, Known: true})
+				}
+			}
+			assignPlacementWeights(expectedCands, h.targetPct, now)
+			totalWeight := 0.0
+			for _, c := range expectedCands {
+				totalWeight += c.Weight
+			}
+			expectedShare := map[string]float64{}
+			for _, c := range expectedCands {
+				expectedShare[c.ID] = c.Weight / totalWeight
+			}
+			nonCounts := map[string]int{}
+			for i := 0; i < draws; i++ {
+				p, ok := h.selectNode(context.Background(), "", fmt.Sprintf("ns%d", i), fmt.Sprintf("nc%d", i))
+				if !ok {
+					t.Fatalf("non-OD selectNode %d refused", i)
+				}
+				if p.Provider == openDesignProviderName {
+					t.Fatalf("OpenDesign appeared in the non-OpenDesign branch: %+v", p)
+				}
+				if p.Rule != placementRuleOpenDesign || p.Branch != placementBranchNonOpenDesign {
+					t.Fatalf("non-OD branch decision = %+v", p)
+				}
+				nonCounts[p.Account]++
+			}
+			for _, id := range []string{"laptop/opencode-go", "hub-a", "hub-b", "node-c"} {
+				if nonCounts[id] == 0 {
+					t.Fatalf("non-OD account %q was never selected in the non-OpenDesign pool: %v", id, nonCounts)
+				}
+				gotShare := float64(nonCounts[id]) / draws
+				if math.Abs(gotShare-expectedShare[id]) > 0.03 {
+					t.Fatalf("%s conditional share = %.3f; want %.3f (counts %v)", id, gotShare, expectedShare[id], nonCounts)
+				}
+			}
+			if nonCounts["laptop/open-design"] != 0 {
+				t.Fatalf("OpenDesign selected in non-open-design branch: %v", nonCounts)
+			}
+		})
 	}
 }
 
@@ -588,10 +608,11 @@ func TestHubServeLocalProviderHintAndRouterConsumption(t *testing.T) {
 		summary.Selected.Hint != "opencode-go" {
 		t.Fatalf("placement summary selected = %+v", summary.Selected)
 	}
-	if !strings.Contains(summary.Reason, "rule=90/10") || !strings.Contains(summary.Reason, "provider=opencode-go") {
+	if !strings.Contains(summary.Reason, "rule=time-share") || !strings.Contains(summary.Reason, "provider=opencode-go") ||
+		!strings.Contains(summary.Reason, "window=off-peak") {
 		t.Fatalf("placement summary reason = %q", summary.Reason)
 	}
-	for _, want := range []string{"place selected laptop/opencode-go", "provider=opencode-go", "hint=opencode-go", "rule=90/10", "branch=non-open-design"} {
+	for _, want := range []string{"place selected laptop/opencode-go", "provider=opencode-go", "hint=opencode-go", "rule=time-share", "branch=non-open-design", "window=off-peak"} {
 		if !strings.Contains(logs.String(), want) {
 			t.Fatalf("logs missing %q: %s", want, logs.String())
 		}
