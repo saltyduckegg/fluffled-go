@@ -271,8 +271,8 @@ type Edge struct {
 	activeFallbackReason string
 	// now is injectable for tests; nil uses time.Now.
 	now func() time.Time
-	// openDesignBlock is how long an OpenDesign 429 blocks the provider and how
-	// long a failed probe waits before the next probe. Zero uses five hours.
+	// openDesignBlock is the default OpenDesign window-exhaustion block and
+	// failed-probe reschedule interval. Zero uses five hours.
 	openDesignBlock time.Duration
 	// probeTimeout bounds one minimal OpenDesign probe request. Zero uses
 	// DefaultProbeTimeout.
@@ -280,9 +280,12 @@ type Edge struct {
 	// openDesignBlockChecker, when set, lets a hub apply its shared OpenDesign
 	// block state for this edge's own provider account to its local edge.
 	openDesignBlockChecker func(provider string) (bool, time.Time)
-	// openDesignBlockReporter, when set, is called after an OpenDesign 429 so
-	// the node can promptly tell its hubs.
+	// openDesignBlockReporter, when set, is called after an OpenDesign block is
+	// established so tests and older wiring can observe the detection time.
 	openDesignBlockReporter func(provider string, at time.Time)
+	// openDesignBlockDeadlineReporter, when set, receives the effective block
+	// deadline so shared hub state follows an upstream Retry-After/retryAt.
+	openDesignBlockDeadlineReporter func(provider string, at, until time.Time)
 }
 
 // SetForwarder swaps the router, or clears it while the tunnel is down so
@@ -510,10 +513,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	coldPoint, _ := e.isColdPoint(sessionKey, conversation, tokens)
 	tried := map[string]bool{}
 	egressAttemptFailed := false
-	// Set only when this request actually saw an OpenDesign 429 and therefore
-	// started the five-hour local/hub block. An OpenDesign 402 sets a cooldown
-	// without blocking the hub placement, so its fallback must still record the
-	// provider that served the session.
+	// Set only when this request actually saw an OpenDesign window-exhaustion
+	// response and therefore started the local/hub block. An OpenDesign 402 or
+	// short-term 429 sets a cooldown without blocking the hub placement, so its
+	// fallback must still record the provider that served the session.
 	od429Blocked := false
 	var pending *pending429
 	defer func() {
@@ -616,14 +619,56 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.egress.Success()
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
-			// OpenDesign's 429 starts the shared five-hour block; the existing
-			// provider cooldown still governs the transparent fallback below.
 			if p.cfg.Name == OpenDesignProviderName {
-				e.markOpenDesignBlocked(p, e.nowTime())
-				od429Blocked = true
+				now := e.nowTime()
+				retryRaw := resp.Header.Get("Retry-After")
+				retryWait, retryOK := parseRetryAfter(retryRaw, now)
+				cooldownWait := retryWait
+				if !retryOK {
+					cooldownWait = p.cooldown()
+				}
+				// Record the cooldown before touching the body so the provider is
+				// immediately skipped by the next selection.
+				cooldownUntil := e.recordCooldownAt(p, cooldownWait, now, "rate_limited", "rate limited (HTTP 429)")
+				if e.anyOtherProviderUsable(tried) {
+					// Classify from a bounded, time-limited prefix so a large or
+					// stalled body cannot delay the retry; the peeked prefix is
+					// kept in front of the body for any later pass-through.
+					bodyPrefix := peekResponseBody(resp, openDesignLimitBodyCap, openDesignBodyPeekLimit, cancelAttempt)
+					decision := classifyOpenDesignLimit(resp.StatusCode, bodyPrefix, now)
+					if decision.Window {
+						blockWait, _ := resolveOpenDesignBlockWait(retryWait, retryOK, decision.RetryAt, now, e.openDesignBlockDuration())
+						blockUntil := e.markOpenDesignBlocked(p, now, blockWait)
+						od429Blocked = true
+						e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, bodyPrefix, decision, now, blockWait, blockUntil, cooldownWait, cooldownUntil)
+					} else {
+						e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, bodyPrefix, decision, now, 0, time.Time{}, cooldownWait, cooldownUntil)
+					}
+					if pending != nil {
+						pending.close()
+					}
+					pending = &pending429{p: p, resp: resp, cancel: cancelAttempt}
+					continue
+				}
+				// This is the last usable provider: capture the body for
+				// pass-through, then classify from its bounded in-memory prefix.
+				if pending != nil {
+					pending.close()
+					pending = nil
+				}
+				fail := captureLast429(p, resp, cancelAttempt)
+				decision := classifyOpenDesignLimit(resp.StatusCode, fail.body, now)
+				if decision.Window {
+					blockWait, _ := resolveOpenDesignBlockWait(retryWait, retryOK, decision.RetryAt, now, e.openDesignBlockDuration())
+					blockUntil := e.markOpenDesignBlocked(p, now, blockWait)
+					od429Blocked = true
+					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, fail.body, decision, now, blockWait, blockUntil, cooldownWait, cooldownUntil)
+				} else {
+					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, fail.body, decision, now, 0, time.Time{}, cooldownWait, cooldownUntil)
+				}
+				e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, fail)
+				return
 			}
-			// Record the cooldown before touching the body so the provider is
-			// immediately skipped by the next selection.
 			e.recordRateLimit(p, resp.Header)
 			// If another provider can take the buffered request, fall back now
 			// without reading or draining the 429 body: a large or stalled body
@@ -646,24 +691,63 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(p, resp, cancelAttempt))
 			return
 		}
+		windowPassThrough := false
 		if resp.StatusCode == http.StatusBadRequest {
-			// OpenDesign occasionally returns a provider-specific invalid
-			// request wrapper for payloads that the next provider accepts.
-			// Read the small error response so we can fail over once instead
-			// of exposing a provider.invalid-request 400 to the client.
-			errorBody, readErr := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			resp.Body = io.NopCloser(bytes.NewReader(errorBody))
-			if readErr == nil && isProviderInvalidRequest(errorBody) {
-				log.Printf("upstream: provider=%s returned invalid request status=400 body=%q",
-					p.cfg.Name, compactErrorBody(errorBody))
-				if e.anyOtherProviderUsable(tried) {
-					continue
+			if p.cfg.Name == OpenDesignProviderName {
+				now := e.nowTime()
+				bodyPrefix := peekResponseBody(resp, openDesignLimitBodyCap, openDesignBodyPeekLimit, cancelAttempt)
+				decision := classifyOpenDesignLimit(resp.StatusCode, bodyPrefix, now)
+				if decision.Window {
+					retryRaw := resp.Header.Get("Retry-After")
+					retryWait, retryOK := parseRetryAfter(retryRaw, now)
+					cooldownWait := retryWait
+					if !retryOK {
+						cooldownWait = p.cooldown()
+					}
+					cooldownUntil := e.recordCooldownAt(p, cooldownWait, now, "rate_limited", "window limit (HTTP 400)")
+					blockWait, _ := resolveOpenDesignBlockWait(retryWait, retryOK, decision.RetryAt, now, e.openDesignBlockDuration())
+					blockUntil := e.markOpenDesignBlocked(p, now, blockWait)
+					od429Blocked = true
+					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, bodyPrefix, decision, now, blockWait, blockUntil, cooldownWait, cooldownUntil)
+					if e.anyOtherProviderUsable(tried) {
+						_ = resp.Body.Close()
+						cancelAttempt()
+						continue
+					}
+					// Last/only provider: pass the upstream 400 (body, headers,
+					// Retry-After) through below after recording block+cooldown.
+					windowPassThrough = true
+				} else {
+					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, bodyPrefix, decision, now, 0, time.Time{}, 0, time.Time{})
+					if isProviderInvalidRequest(bodyPrefix) {
+						log.Printf("upstream: provider=%s returned invalid request status=400 body=%q",
+							p.cfg.Name, e.sanitizeLimitBody(bodyPrefix))
+						if e.anyOtherProviderUsable(tried) {
+							_ = resp.Body.Close()
+							cancelAttempt()
+							continue
+						}
+					}
+				}
+			} else {
+				// OpenDesign occasionally returns a provider-specific invalid
+				// request wrapper for payloads that the next provider accepts.
+				// Read the small error response so we can fail over once instead
+				// of exposing a provider.invalid-request 400 to the client.
+				errorBody, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				resp.Body = io.NopCloser(bytes.NewReader(errorBody))
+				if readErr == nil && isProviderInvalidRequest(errorBody) {
+					log.Printf("upstream: provider=%s returned invalid request status=400 body=%q",
+						p.cfg.Name, e.sanitizeLimitBody(errorBody))
+					if e.anyOtherProviderUsable(tried) {
+						continue
+					}
 				}
 			}
 		}
-		quotaExhausted := resp.StatusCode == http.StatusPaymentRequired
-		if quotaExhausted {
+		quotaExhausted := resp.StatusCode == http.StatusPaymentRequired || windowPassThrough
+		if resp.StatusCode == http.StatusPaymentRequired {
 			// Providers use HTTP 402 for exhausted wallet balances and plans.
 			// Cool the account and retry the buffered request elsewhere when
 			// another provider is usable; the last provider's response is
@@ -677,10 +761,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		// A transparent retry after an OpenDesign 429 must not repin the local
-		// conversation to the fallback provider: the hub-selected account is
-		// OpenDesign and is now blocked, so the next turn must be handed to the
-		// hub for placement instead of serving raw on another local provider.
+		// A transparent retry after an OpenDesign window-exhaustion response
+		// must not repin the local conversation to the fallback provider: the
+		// hub-selected account is OpenDesign and is now blocked, so the next
+		// turn must be handed to the hub for placement instead of serving raw
+		// on another local provider.
 		odBlockFallback := od429Blocked && p.cfg.Name != OpenDesignProviderName
 		if pending != nil {
 			pending.close()

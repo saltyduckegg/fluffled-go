@@ -388,10 +388,11 @@ func startNode(cfg *config.Config, e *edge.Edge, handler http.Handler, localStat
 	}
 	router := relay.NewNodeRouter(cfg.ID, links, cfg.Target, cfg.Policy(), localStatus)
 	router.SessionHeader = e.SessionHeader()
-	// A local OpenDesign 429 is reported promptly to every connected hub over
-	// its tunnel, without waiting for the status cache to expire.
-	e.SetOpenDesignBlockReporter(func(provider string, at time.Time) {
-		router.ReportOpenDesignBlock(provider, at)
+	// A local OpenDesign window-exhaustion block is reported promptly to every
+	// connected hub over its tunnel, with the effective deadline, without
+	// waiting for the status cache to expire.
+	e.SetOpenDesignBlockDeadlineReporter(func(provider string, at, until time.Time) {
+		router.ReportOpenDesignBlockUntil(provider, at, until)
 	})
 	router.SetStatusMaxAge(statusMaxAge(cfg))
 	// A node persists the affinities it has placed, so a restart or an evicted

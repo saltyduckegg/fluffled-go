@@ -99,14 +99,13 @@ func TestProviderHintForcesSingleProvider(t *testing.T) {
 	}
 }
 
-// Any OpenDesign 429 starts the five-hour block, ignores Retry-After for the
-// block length, transparently retries OpenCode for the same request, and
-// leaves OpenCode Go isolated as the usable fallback.
-func TestOpenDesign429BlocksFiveHoursAndRetriesOpenCode(t *testing.T) {
+// An OpenDesign window-exhaustion 429 starts the long block (five hours when
+// no Retry-After is given), transparently retries OpenCode for the same
+// request, and leaves OpenCode Go isolated as the usable fallback.
+func TestOpenDesignWindow429BlocksAndRetriesOpenCode(t *testing.T) {
 	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	now := base
-	p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":{"type":"quota_exceeded"}}`)
-	p1.setRetryAfter("120")
+	p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":{"type":"model_window_limit"}}`)
 	p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
 	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
 	e.SetNow(func() time.Time { return now })
@@ -145,7 +144,7 @@ func TestOpenDesign429BlocksFiveHoursAndRetriesOpenCode(t *testing.T) {
 	}
 	wantUntil := base.Add(5 * time.Hour).UTC().Format(time.RFC3339)
 	if od["blockedUntil"] != wantUntil || od["nextProbeAt"] != wantUntil {
-		t.Fatalf("open-design blockedUntil/nextProbeAt = %v/%v; want %s (Retry-After must not change it)",
+		t.Fatalf("open-design blockedUntil/nextProbeAt = %v/%v; want %s (default block)",
 			od["blockedUntil"], od["nextProbeAt"], wantUntil)
 	}
 	if states["opencode-go"]["usable"] != true || states["opencode-go"]["blocked"] != false ||
@@ -153,8 +152,8 @@ func TestOpenDesign429BlocksFiveHoursAndRetriesOpenCode(t *testing.T) {
 		t.Fatalf("opencode-go was affected by the OpenDesign block: %v", states["opencode-go"])
 	}
 
-	// After the short provider cooldown expires, the five-hour block still
-	// keeps OpenDesign unavailable while OpenCode Go serves new sessions.
+	// After the short provider cooldown expires, the Retry-After-derived block
+	// still keeps OpenDesign unavailable while OpenCode Go serves new sessions.
 	now = base.Add(121 * time.Second)
 	states = statusMap(t, e)
 	if states["open-design"]["reason"] != "open_design_blocked" || states["open-design"]["usable"] != false {
@@ -184,7 +183,7 @@ func TestOpenDesign429BlocksFiveHoursAndRetriesOpenCode(t *testing.T) {
 func TestOpenDesignProbeMinimalRequestAndRecovery(t *testing.T) {
 	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	now := base
-	p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":"quota"}`)
+	p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":{"type":"model_window_limit"}}`)
 	p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
 	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{
 		edit: func(p1, p2 *config.Provider) {
@@ -317,7 +316,7 @@ func TestOpenDesignProbeMinimalRequestAndRecovery(t *testing.T) {
 func TestOpenDesignProbeFailureDetailAndReschedule(t *testing.T) {
 	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	now := base
-	p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":"quota"}`)
+	p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":{"type":"model_window_limit"}}`)
 	p2 := newFakeUpstream(t, http.StatusOK, `ok`)
 	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
 	e.SetNow(func() time.Time { return now })
@@ -415,7 +414,7 @@ func (e *Edge) markOpenDesignBlockedForTest(p *providerRuntime, now time.Time) {
 }
 
 func TestOpenDesignDefaultBlockIsFiveHours(t *testing.T) {
-	p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{}`)
+	p1 := newFakeUpstream(t, http.StatusTooManyRequests, `{"error":{"type":"model_window_limit"}}`)
 	p2 := newFakeUpstream(t, http.StatusOK, `ok`)
 	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
 	if got := e.openDesignBlockDuration(); got != 5*time.Hour {

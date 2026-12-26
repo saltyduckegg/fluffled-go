@@ -18,8 +18,9 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/tunnel"
 )
 
-// DefaultOpenDesignBlock is how long an OpenDesign 429 blocks the provider and
-// how long a failed probe waits before the next probe. Five hours.
+// DefaultOpenDesignBlock is the default OpenDesign window-exhaustion block and
+// failed-probe reschedule interval when upstream gives no usable Retry-After
+// or retryAt. Five hours.
 const DefaultOpenDesignBlock = 5 * time.Hour
 
 // DefaultOpenDesignProbeTimeout bounds one minimal probe inference request.
@@ -61,11 +62,20 @@ func (e *Edge) SetOpenDesignBlockChecker(check func(provider string) (bool, time
 }
 
 // SetOpenDesignBlockReporter installs a callback invoked after an OpenDesign
-// 429 is observed, with the detection time. The callback must not receive or
-// log credentials.
+// window-exhaustion block is observed, with the detection time. The callback
+// must not receive or log credentials.
 func (e *Edge) SetOpenDesignBlockReporter(report func(provider string, at time.Time)) {
 	if e != nil {
 		e.openDesignBlockReporter = report
+	}
+}
+
+// SetOpenDesignBlockDeadlineReporter installs a callback invoked after an
+// OpenDesign window-exhaustion block is observed, with the detection time and
+// effective block deadline. The callback must not receive or log credentials.
+func (e *Edge) SetOpenDesignBlockDeadlineReporter(report func(provider string, at, until time.Time)) {
+	if e != nil {
+		e.openDesignBlockDeadlineReporter = report
 	}
 }
 
@@ -112,15 +122,23 @@ func (e *Edge) servedByProviderID(provider string) string {
 	return id + "/" + provider
 }
 
-// markOpenDesignBlocked records the five-hour block from detection and tells
-// the configured reporter promptly. The caller has already observed a 429.
-func (e *Edge) markOpenDesignBlocked(p *providerRuntime, now time.Time) time.Time {
+// markOpenDesignBlocked records a window-exhaustion block from detection and
+// tells the configured reporters promptly. The optional blockDur overrides the
+// configured default for this event (for example an upstream Retry-After). The
+// caller has already observed an explicit window-exhaustion signal.
+func (e *Edge) markOpenDesignBlocked(p *providerRuntime, now time.Time, blockDur ...time.Duration) time.Time {
 	dur := e.openDesignBlockDuration()
+	if len(blockDur) > 0 && blockDur[0] > 0 {
+		dur = blockDur[0]
+	}
+	if dur <= 0 {
+		dur = DefaultOpenDesignBlock
+	}
 	until := now.Add(dur)
 	e.provMu.Lock()
 	if p.odBlocked {
 		if now.Before(p.odLastBlockedAt) {
-			// A delayed older 429 must not shorten the active block or move
+			// A delayed older limit must not shorten the active block or move
 			// its detection time backwards.
 			until = p.odBlockedUntil
 			last := p.odLastBlockedAt
@@ -146,6 +164,9 @@ func (e *Edge) markOpenDesignBlocked(p *providerRuntime, now time.Time) time.Tim
 	e.provMu.Unlock()
 	log.Printf("provider: open-design blocked reason=rate_limited block=%s blocked_until=%s next_probe_at=%s",
 		dur.Round(time.Second), until.UTC().Format(time.RFC3339), until.UTC().Format(time.RFC3339))
+	if e.openDesignBlockDeadlineReporter != nil {
+		e.openDesignBlockDeadlineReporter(p.cfg.Name, now, until)
+	}
 	if e.openDesignBlockReporter != nil {
 		e.openDesignBlockReporter(p.cfg.Name, now)
 	}

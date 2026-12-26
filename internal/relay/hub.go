@@ -193,9 +193,9 @@ func NewHub(e *edge.Edge, peers []config.Peer, spillBelow float64, status func(c
 		e.SetOpenDesignBlockChecker(func(provider string) (bool, time.Time) {
 			return h.openDesignAccountBlock(h.SelfID() + "/" + provider)
 		})
-		e.SetOpenDesignBlockReporter(func(provider string, at time.Time) {
+		e.SetOpenDesignBlockDeadlineReporter(func(provider string, at, until time.Time) {
 			if provider == openDesignProviderName {
-				h.RecordOpenDesignBlock(h.SelfID()+"/"+provider, at)
+				h.RecordOpenDesignBlockUntil(h.SelfID()+"/"+provider, at, until)
 			}
 		})
 	}

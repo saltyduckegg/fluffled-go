@@ -595,13 +595,11 @@ func (e *Edge) anyOtherProviderUsable(tried map[string]bool) bool {
 	return false
 }
 
-// recordRateLimit marks a provider cooling after an upstream 429. A valid
-// Retry-After delays the cooldown; otherwise the provider's configured
-// cooldown (default 60s) applies.
-func (e *Edge) recordRateLimit(p *providerRuntime, header http.Header) time.Time {
-	now := e.nowTime()
-	wait, ok := parseRetryAfter(header.Get("Retry-After"), now)
-	if !ok {
+// recordCooldownAt marks a provider cooling for wait from now. A non-positive
+// wait falls back to the provider's configured cooldown (default 60s). An
+// existing later cooldown is never shortened.
+func (e *Edge) recordCooldownAt(p *providerRuntime, wait time.Duration, now time.Time, logReason, errMsg string) time.Time {
+	if wait <= 0 {
 		wait = p.cooldown()
 	}
 	until := now.Add(wait)
@@ -612,11 +610,23 @@ func (e *Edge) recordRateLimit(p *providerRuntime, header http.Header) time.Time
 		until = p.cooldownUntil
 	}
 	p.lastUnavailableReason = reasonRateLimited
-	p.lastError = "rate limited (HTTP 429)"
+	p.lastError = errMsg
 	e.provMu.Unlock()
-	log.Printf("provider: fallback provider=%s reason=rate_limited cooldown=%s cooldown_until=%s",
-		p.cfg.Name, wait.Round(time.Millisecond), until.Format(time.RFC3339))
+	log.Printf("provider: fallback provider=%s reason=%s cooldown=%s cooldown_until=%s",
+		p.cfg.Name, logReason, wait.Round(time.Millisecond), until.Format(time.RFC3339))
 	return until
+}
+
+// recordRateLimit marks a provider cooling after an upstream 429. A valid
+// Retry-After delays the cooldown; otherwise the provider's configured
+// cooldown (default 60s) applies.
+func (e *Edge) recordRateLimit(p *providerRuntime, header http.Header) time.Time {
+	now := e.nowTime()
+	wait, ok := parseRetryAfter(header.Get("Retry-After"), now)
+	if !ok {
+		wait = p.cooldown()
+	}
+	return e.recordCooldownAt(p, wait, now, "rate_limited", "rate limited (HTTP 429)")
 }
 
 // recordQuotaLimit marks a provider cooling after an upstream HTTP 402
@@ -628,33 +638,30 @@ func (e *Edge) recordQuotaLimit(p *providerRuntime, header http.Header) time.Tim
 	if !ok {
 		wait = p.cooldown()
 	}
-	until := now.Add(wait)
-	e.provMu.Lock()
-	if until.After(p.cooldownUntil) {
-		p.cooldownUntil = until
-	} else {
-		until = p.cooldownUntil
-	}
-	p.lastUnavailableReason = reasonRateLimited
-	p.lastError = "quota exhausted (HTTP 402)"
-	e.provMu.Unlock()
-	log.Printf("provider: fallback provider=%s reason=quota_exhausted cooldown=%s cooldown_until=%s",
-		p.cfg.Name, wait.Round(time.Millisecond), until.Format(time.RFC3339))
-	return until
+	return e.recordCooldownAt(p, wait, now, "quota_exhausted", "quota exhausted (HTTP 402)")
 }
 
 // parseRetryAfter parses a Retry-After header in delta-seconds or HTTP-date
-// form. Only a positive wait is valid.
+// form. Only a positive wait is valid. A huge delta-seconds value saturates to
+// the largest representable duration instead of overflowing.
 func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 	v := strings.TrimSpace(value)
 	if v == "" {
 		return 0, false
 	}
-	if secs, err := strconv.Atoi(v); err == nil {
-		if secs > 0 {
-			return secondsDuration(secs), true
+	if isPositiveDeltaSeconds(v) {
+		const maxSeconds = int64((1<<63 - 1) / int64(time.Second))
+		if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+			if secs <= 0 {
+				return 0, false
+			}
+			if secs > maxSeconds {
+				return time.Duration(1<<63 - 1), true
+			}
+			return time.Duration(secs) * time.Second, true
 		}
-		return 0, false
+		// Digits only but beyond int64 or time.Duration range: saturate.
+		return time.Duration(1<<63 - 1), true
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		if d := t.Sub(now); d > 0 {
@@ -662,6 +669,30 @@ func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 		}
 	}
 	return 0, false
+}
+
+// isPositiveDeltaSeconds reports whether v is an unsigned decimal integer
+// (optionally with a leading '+') representing a positive delta-seconds value.
+func isPositiveDeltaSeconds(v string) bool {
+	if v == "" {
+		return false
+	}
+	if v[0] == '+' {
+		v = v[1:]
+		if v == "" {
+			return false
+		}
+	}
+	allZero := true
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return false
+		}
+		if v[i] != '0' {
+			allZero = false
+		}
+	}
+	return !allZero
 }
 
 // markProviderError records a provider-level error for status and logs without

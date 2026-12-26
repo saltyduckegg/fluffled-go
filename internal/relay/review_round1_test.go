@@ -388,7 +388,7 @@ func TestBlockedLocalOpenDesignSessionMovesThroughHubWithSummary(t *testing.T) {
 		t.Fatalf("first journal entry = %+v found=%v; want %q", entry, found, oldDigest)
 	}
 
-	r.od.set(http.StatusTooManyRequests, `{"error":"rate limited"}`)
+	r.od.set(http.StatusTooManyRequests, `{"error":{"type":"quota_exceeded"}}`)
 	second := r.do(sessionID, blockedLocalMoveBody)
 	if second.Code != http.StatusOK || second.Body.String() != `{"provider":"opencode-go"}` {
 		t.Fatalf("429 transparent retry = %d %q", second.Code, second.Body.String())
@@ -466,7 +466,7 @@ func TestBlockedLocalOpenDesignSessionWithoutCompactorRefuses(t *testing.T) {
 	if first.Code != http.StatusOK || first.Body.String() != `{"provider":"open-design"}` {
 		t.Fatalf("first turn = %d %q", first.Code, first.Body.String())
 	}
-	r.od.set(http.StatusTooManyRequests, `{"error":"rate limited"}`)
+	r.od.set(http.StatusTooManyRequests, `{"error":{"type":"quota_exceeded"}}`)
 	second := r.do(sessionID, blockedLocalMoveBody)
 	if second.Code != http.StatusOK || second.Body.String() != `{"provider":"opencode-go"}` {
 		t.Fatalf("429 transparent retry = %d %q", second.Code, second.Body.String())

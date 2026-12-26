@@ -1,0 +1,368 @@
+package edge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// OpenDesign limit-response diagnostics and classification bounds. The peek
+// cap bounds how much of an upstream 429/400 body classification and logging
+// inspect; the log cap follows the existing compactErrorBody convention.
+const (
+	openDesignLimitBodyCap  = 4096
+	openDesignBodyPeekLimit = 200 * time.Millisecond
+)
+
+const (
+	openDesignBranchShortTerm = "short_term_rate_limit"
+	openDesignBranchWindow    = "window_exhausted"
+	openDesignBranchBadReq    = "bad_request"
+)
+
+// openDesignLimitDecision is the classification of one OpenDesign 429 or 400
+// response body. Only an explicit window/quota-exhaustion signal marks Window;
+// an unknown, missing or non-JSON body stays a short-term limit.
+type openDesignLimitDecision struct {
+	Window  bool
+	Branch  string
+	Signal  string
+	RetryAt time.Time
+}
+
+// peekResponseBody reads at most max bytes of resp.Body within timeout and puts
+// the consumed prefix back in front of the remaining body, so pass-through and
+// later reads still see the complete body. On timeout the attempt context is
+// cancelled and the body is replaced by the prefix already received; that
+// keeps a stalled 429/400 from delaying fallback or pass-through. Content-Length
+// is dropped when the body was cut short.
+func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cancel context.CancelFunc) []byte {
+	if resp == nil || resp.Body == nil || max <= 0 {
+		return nil
+	}
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		buf := make([]byte, max)
+		n, err := io.ReadFull(resp.Body, buf)
+		done <- readResult{data: buf[:n], err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		original := resp.Body
+		resp.Body = &prefixReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(r.data), original),
+			Closer: original,
+		}
+		return r.data
+	case <-timer.C:
+		if cancel != nil {
+			cancel()
+		}
+		var prefix []byte
+		closed := false
+		select {
+		case r := <-done:
+			prefix = r.data
+		case <-time.After(50 * time.Millisecond):
+			_ = resp.Body.Close()
+			closed = true
+			select {
+			case r := <-done:
+				prefix = r.data
+			case <-time.After(time.Second):
+			}
+		}
+		if !closed {
+			_ = resp.Body.Close()
+		}
+		resp.Header.Del("Content-Length")
+		resp.Body = io.NopCloser(bytes.NewReader(prefix))
+		return prefix
+	}
+}
+
+type prefixReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// classifyOpenDesignLimit inspects a bounded prefix of an OpenDesign 429/400
+// body. A rate_limit_error is short-term regardless of Retry-After; explicit
+// window/quota-exhaustion codes or wording start a window block; everything
+// else stays short-term/conservative.
+func classifyOpenDesignLimit(status int, body []byte, now time.Time) openDesignLimitDecision {
+	if len(body) > openDesignLimitBodyCap {
+		body = body[:openDesignLimitBodyCap]
+	}
+	typ, code, message, retryAt := extractOpenDesignLimitFields(body, now)
+	raw := strings.ToLower(string(body))
+	typeLower := strings.ToLower(strings.TrimSpace(typ))
+	codeLower := strings.ToLower(strings.TrimSpace(code))
+	msgLower := strings.ToLower(strings.TrimSpace(message))
+
+	decision := openDesignLimitDecision{Branch: openDesignBranchShortTerm, Signal: "unknown"}
+	if status == http.StatusBadRequest {
+		decision.Branch = openDesignBranchBadReq
+	}
+	if typeLower == "rate_limit_error" || codeLower == "rate_limit_error" {
+		decision.Signal = "rate_limit_error"
+		return decision
+	}
+	if marker := firstWindowCode(typeLower, codeLower, raw); marker != "" {
+		decision.Window = true
+		decision.Branch = openDesignBranchWindow
+		decision.Signal = marker
+		decision.RetryAt = retryAt
+		return decision
+	}
+	if marker := windowWording(msgLower, raw); marker != "" {
+		decision.Window = true
+		decision.Branch = openDesignBranchWindow
+		decision.Signal = marker
+		decision.RetryAt = retryAt
+		return decision
+	}
+	if marker := shortTermWording(typeLower, codeLower, msgLower, raw); marker != "" {
+		decision.Signal = marker
+		return decision
+	}
+	return decision
+}
+
+func firstWindowCode(fields ...string) string {
+	for _, marker := range []string{"model_limit_exceeded", "model_window_limit", "quota_exceeded"} {
+		for _, field := range fields {
+			if strings.Contains(field, marker) {
+				return marker
+			}
+		}
+	}
+	return ""
+}
+
+func shortTermWording(typeLower, codeLower, msgLower, raw string) string {
+	if typeLower == "rate_limit_error" || codeLower == "rate_limit_error" {
+		return "rate_limit_error"
+	}
+	for _, marker := range []string{
+		"rate_limit_error", "rate limit exceeded", "burst", "concurren", "throttl",
+		"too many requests", "并发", "突发", "短时",
+	} {
+		if strings.Contains(raw, marker) || strings.Contains(msgLower, marker) {
+			return marker
+		}
+	}
+	return ""
+}
+
+func windowWording(msgLower, raw string) string {
+	texts := []string{msgLower, raw}
+	for _, text := range texts {
+		for _, marker := range []string{
+			"model_limit_exceeded", "model_window_limit", "quota_exceeded",
+			"window_limit", "window limit", "window exhausted", "window_exhausted",
+			"quota exhausted", "quota_exhausted", "quota exceeded", "quota limit",
+			"usage limit", "usage_limit", "allowance exhausted", "allowance_exhausted",
+			"weekly limit", "weekly_limit", "out of quota", "plan spent",
+			"窗口耗尽", "额度耗尽", "配额耗尽", "窗口额度", "额度用尽", "配额用尽",
+		} {
+			if strings.Contains(text, marker) {
+				return marker
+			}
+		}
+		if (strings.Contains(text, "window") || strings.Contains(text, "quota") || strings.Contains(text, "allowance") ||
+			strings.ContainsAny(text, "额度窗口配额")) &&
+			containsAny(text, "exhaust", "exceed", "limit", "depleted", "used up", "reached", "耗尽", "用尽", "上限", "不足") {
+			return "window_or_quota_wording"
+		}
+	}
+	return ""
+}
+
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractOpenDesignLimitFields(body []byte, now time.Time) (typ, code, message string, retryAt time.Time) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil || top == nil {
+		return "", "", "", time.Time{}
+	}
+	typ = rawJSONText(top["type"])
+	code = rawJSONText(top["code"])
+	message = rawJSONText(top["message"])
+	retryAt = parseOpenDesignRetryAtMap(top, now)
+	if errRaw, ok := top["error"]; ok {
+		var errObj map[string]json.RawMessage
+		if json.Unmarshal(errRaw, &errObj) == nil && errObj != nil {
+			if typ == "" {
+				typ = rawJSONText(errObj["type"])
+			}
+			if code == "" {
+				code = rawJSONText(errObj["code"])
+			}
+			if message == "" {
+				message = rawJSONText(errObj["message"])
+			}
+			if t := parseOpenDesignRetryAtMap(errObj, now); !t.IsZero() && retryAt.IsZero() {
+				retryAt = t
+			}
+		}
+	}
+	return typ, code, message, retryAt
+}
+
+func rawJSONText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var n json.Number
+	if json.Unmarshal(raw, &n) == nil {
+		return n.String()
+	}
+	return ""
+}
+
+// parseOpenDesignRetryAtMap reads retryAt or retry_at from one JSON object as
+// an RFC3339 timestamp. Only a future timestamp is valid; past, malformed or
+// non-positive values leave the zero time so the default block applies.
+func parseOpenDesignRetryAtMap(obj map[string]json.RawMessage, now time.Time) time.Time {
+	for _, key := range []string{"retryAt", "retry_at"} {
+		raw, ok := obj[key]
+		if !ok {
+			continue
+		}
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			continue
+		}
+		if t.After(now) {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+// resolveOpenDesignBlockWait chooses the long-block duration for a window
+// exhaustion: a valid Retry-After header first, then a valid body retryAt, else
+// the configured default. Positive values are honored exactly even when
+// shorter than the default.
+func resolveOpenDesignBlockWait(headerWait time.Duration, headerValid bool, retryAt, now time.Time, defaultDur time.Duration) (time.Duration, string) {
+	if headerValid && headerWait > 0 {
+		return headerWait, "retry_after_header"
+	}
+	if !retryAt.IsZero() && retryAt.After(now) {
+		if wait := retryAt.Sub(now); wait > 0 {
+			return wait, "retry_at_body"
+		}
+	}
+	if defaultDur <= 0 {
+		defaultDur = DefaultOpenDesignBlock
+	}
+	return defaultDur, "default"
+}
+
+var (
+	openDesignAuthValueRE = regexp.MustCompile(`(?i)\b(authorization|cookie|x-api-key|api[_-]?key)\b\s*["']?\s*[:=]\s*["']?(?:bearer\s+)?[^"'\s,}\]]+`)
+	openDesignBearerRE    = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+`)
+	openDesignSkTokenRE   = regexp.MustCompile(`\bsk-[A-Za-z0-9._\-]+`)
+)
+
+// sanitizeLimitBody returns a redacted, bounded excerpt of an upstream error
+// body for logs. Configured provider keys and base URLs, plus credential-like
+// Bearer/sk-/Authorization/Cookie values, are replaced with [redacted] while
+// non-secret diagnostic text is kept.
+func (e *Edge) sanitizeLimitBody(body []byte) string {
+	if len(body) > openDesignLimitBodyCap {
+		body = body[:openDesignLimitBodyCap]
+	}
+	s := string(body)
+	redact := func(secret string) {
+		if len(secret) >= 4 {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	if e != nil {
+		redact(e.key)
+		for _, p := range e.providers {
+			redact(p.key)
+			if base := p.cfg.BaseURL; base != "" {
+				redact(base)
+				redact(strings.TrimRight(base, "/"))
+			}
+		}
+		if e.cfg != nil {
+			redact(e.cfg.Provider.BaseURL)
+			redact(strings.TrimRight(e.cfg.Provider.BaseURL, "/"))
+		}
+	}
+	s = openDesignAuthValueRE.ReplaceAllString(s, "$1=[redacted]")
+	s = openDesignBearerRE.ReplaceAllString(s, "Bearer [redacted]")
+	s = openDesignSkTokenRE.ReplaceAllString(s, "[redacted]")
+	return compactErrorBody([]byte(s))
+}
+
+func logTimeOrDash(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// logOpenDesignLimit writes one grep-able diagnostic line with the provider,
+// upstream status, decision branch, matched signal, Retry-After raw value and
+// validity, sanitized truncated body, and final block/cooldown durations and
+// deadlines. It never logs credentials.
+func (e *Edge) logOpenDesignLimit(p *providerRuntime, status int, header http.Header, body []byte, decision openDesignLimitDecision, now time.Time, blockWait time.Duration, blockUntil time.Time, cooldownWait time.Duration, cooldownUntil time.Time) {
+	rawRetryAfter := header.Get("Retry-After")
+	retryState := "absent"
+	if strings.TrimSpace(rawRetryAfter) != "" {
+		if _, ok := parseRetryAfter(rawRetryAfter, now); ok {
+			retryState = "valid"
+		} else {
+			retryState = "invalid"
+		}
+	}
+	signal := decision.Signal
+	if signal == "" {
+		signal = "none"
+	}
+	retryAt := "-"
+	if !decision.RetryAt.IsZero() {
+		retryAt = decision.RetryAt.UTC().Format(time.RFC3339)
+	}
+	log.Printf("upstream: open-design limit provider=%s status=%d branch=%s signal=%s retry_after=%q retry_after_state=%s retry_at=%s body=%q block=%s block_seconds=%d blocked_until=%s cooldown=%s cooldown_seconds=%d cooldown_until=%s",
+		p.cfg.Name, status, decision.Branch, signal,
+		rawRetryAfter, retryState, retryAt, e.sanitizeLimitBody(body),
+		blockWait.Round(time.Millisecond), int64(blockWait/time.Second), logTimeOrDash(blockUntil),
+		cooldownWait.Round(time.Millisecond), int64(cooldownWait/time.Second), logTimeOrDash(cooldownUntil))
+}

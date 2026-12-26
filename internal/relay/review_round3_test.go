@@ -44,7 +44,7 @@ func TestNewConversationUnderBlockedLocalAffinityHandsOffToHub(t *testing.T) {
 		t.Fatalf("first turn = %d %q", first.Code, first.Body.String())
 	}
 
-	r.od.set(http.StatusTooManyRequests, `{"error":"rate limited"}`)
+	r.od.set(http.StatusTooManyRequests, `{"error":{"type":"quota_exceeded"}}`)
 	second := round3DoConv(r, sessionID, "conv-1", blockedLocalMoveBody)
 	if second.Code != http.StatusOK || second.Body.String() != `{"provider":"opencode-go"}` {
 		t.Fatalf("429 transparent retry = %d %q", second.Code, second.Body.String())
