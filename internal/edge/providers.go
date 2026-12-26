@@ -208,17 +208,17 @@ func (e *Edge) providerWeeklyFullLocked(p *providerRuntime, now time.Time) bool 
 	return snap.WeeklyFull()
 }
 
-// localBlockClearable reports whether a completed provider response may clear
-// the node router's local block for p. Only a 2xx on a provider that is not
-// currently blocked or cooling proves recovery; an in-flight success that
+// localBlockClearableLocked reports whether a completed provider response may
+// clear the node router's local block for p. The caller must hold e.provMu so
+// that an OpenDesign 429 cannot establish its edge block and router block
+// between this check and the router clear. Only a 2xx on a provider that is
+// not currently blocked or cooling proves recovery; an in-flight success that
 // started before an OpenDesign 429 must not clear the five-hour block set by
 // that 429.
-func (e *Edge) localBlockClearable(p *providerRuntime, now time.Time) bool {
+func (e *Edge) localBlockClearableLocked(p *providerRuntime, now time.Time) bool {
 	if p == nil {
 		return false
 	}
-	e.provMu.Lock()
-	defer e.provMu.Unlock()
 	if p.cfg.Name == OpenDesignProviderName && p.odBlocked {
 		return false
 	}

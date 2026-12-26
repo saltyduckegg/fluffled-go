@@ -510,6 +510,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	coldPoint, _ := e.isColdPoint(sessionKey, conversation, tokens)
 	tried := map[string]bool{}
 	egressAttemptFailed := false
+	// Set only when this request actually saw an OpenDesign 429 and therefore
+	// started the five-hour local/hub block. An OpenDesign 402 sets a cooldown
+	// without blocking the hub placement, so its fallback must still record the
+	// provider that served the session.
+	od429Blocked := false
 	var pending *pending429
 	defer func() {
 		if pending != nil {
@@ -615,6 +620,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// provider cooldown still governs the transparent fallback below.
 			if p.cfg.Name == OpenDesignProviderName {
 				e.markOpenDesignBlocked(p, e.nowTime())
+				od429Blocked = true
 			}
 			// Record the cooldown before touching the body so the provider is
 			// immediately skipped by the next selection.
@@ -675,7 +681,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// conversation to the fallback provider: the hub-selected account is
 		// OpenDesign and is now blocked, so the next turn must be handed to the
 		// hub for placement instead of serving raw on another local provider.
-		odBlockFallback := pending != nil && pending.p.cfg.Name == OpenDesignProviderName && p.cfg.Name != OpenDesignProviderName
+		odBlockFallback := od429Blocked && p.cfg.Name != OpenDesignProviderName
 		if pending != nil {
 			pending.close()
 			pending = nil
@@ -684,8 +690,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !quotaExhausted {
 			if fwd != nil {
 				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					if clearer, ok := fwd.(localProviderBlockClearer); ok && e.localBlockClearable(p, e.nowTime()) {
-						clearer.ClearLocalProviderBlock(p.cfg.Name)
+					if clearer, ok := fwd.(localProviderBlockClearer); ok {
+						e.provMu.Lock()
+						if e.localBlockClearableLocked(p, e.nowTime()) {
+							clearer.ClearLocalProviderBlock(p.cfg.Name)
+						}
+						e.provMu.Unlock()
 					}
 				}
 				// Record the provider that actually served this locally

@@ -13,8 +13,10 @@ import (
 )
 
 type recordingLocalBlockFwd struct {
-	mu      sync.Mutex
-	cleared []string
+	mu           sync.Mutex
+	cleared      []string
+	recorded     []string
+	localBlocked bool
 }
 
 func (*recordingLocalBlockFwd) Target(string, string, int, bool) (string, bool, bool) {
@@ -29,6 +31,21 @@ func (f *recordingLocalBlockFwd) ClearLocalProviderBlock(provider string) {
 	defer f.mu.Unlock()
 	f.cleared = append(f.cleared, provider)
 }
+func (f *recordingLocalBlockFwd) RecordLocalProvider(_, _ string, _ bool, provider string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recorded = append(f.recorded, provider)
+}
+func (f *recordingLocalBlockFwd) setLocalBlocked(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.localBlocked = v
+}
+func (f *recordingLocalBlockFwd) isLocalBlocked() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.localBlocked
+}
 func (f *recordingLocalBlockFwd) clearedCount(provider string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -39,6 +56,14 @@ func (f *recordingLocalBlockFwd) clearedCount(provider string) int {
 		}
 	}
 	return n
+}
+func (f *recordingLocalBlockFwd) recordedLast() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.recorded) == 0 {
+		return ""
+	}
+	return f.recorded[len(f.recorded)-1]
 }
 
 // An in-flight OpenDesign success that completes after an OpenDesign 429 must
@@ -139,5 +164,116 @@ func TestHintBlockedReportsUsableProviderAsNotTried(t *testing.T) {
 	}
 	if p1.count() != 1 || p2.count() != 1 {
 		t.Fatalf("hinted blocked dialed providers: od=%d oc=%d; want 1/1", p1.count(), p2.count())
+	}
+}
+
+// An OpenDesign 402 sets a provider cooldown, not the five-hour OpenDesign
+// block. Its transparent fallback to opencode-go must still update the local
+// provider record, otherwise the next turn stays pinned to OpenDesign and
+// fails with 503 until the cooldown expires.
+func TestOpenDesign402FallbackStillRecordsFallbackProvider(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	p1 := newFakeUpstream(t, http.StatusPaymentRequired, `{"type":"error","error":{"type":"insufficient_balance_error","message":"API wallet balance limit reached"}}`)
+	p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+	e.SetNow(func() time.Time { return now })
+	fwd := &recordingLocalBlockFwd{}
+	e.SetForwarder(fwd)
+	body := `{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`
+
+	first := serveChat(e, chatRequest("sess-402", body))
+	if first.Code != http.StatusOK || first.Body.String() != `{"provider":"opencode-go"}` {
+		t.Fatalf("402 fallback = %d %q", first.Code, first.Body.String())
+	}
+	if got := fwd.recordedLast(); got != "opencode-go" {
+		t.Fatalf("recorded fallback provider = %q; want opencode-go", got)
+	}
+	e.provMu.Lock()
+	blocked := e.providers[0].odBlocked
+	e.provMu.Unlock()
+	if blocked {
+		t.Fatal("a 402 must not set the five-hour OpenDesign block")
+	}
+
+	second := serveChat(e, chatRequest("sess-402", body))
+	if second.Code != http.StatusOK || second.Body.String() != `{"provider":"opencode-go"}` {
+		t.Fatalf("next turn after 402 fallback = %d %q; want the recorded opencode-go", second.Code, second.Body.String())
+	}
+	if p1.count() != 1 || p2.count() != 2 {
+		t.Fatalf("providers after 402 fallback = od:%d oc:%d; want 1/2", p1.count(), p2.count())
+	}
+}
+
+// The 429 block reporter sets the node router's local block after releasing
+// the edge's provider mutex. An in-flight 2xx that checks eligibility while
+// the reporter is still pending must see the newer edge block and must not
+// clear the router block when the reporter completes.
+func TestInFlightOpenDesignSuccessCannotClearBlockBeforeReporter(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var odCalls atomic.Int32
+	odSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		n := odCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			close(entered)
+			<-release
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"provider":"open-design"}`)
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"type":"quota_exceeded"}}`)
+	}))
+	t.Cleanup(odSrv.Close)
+	oc := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMultiProviderEdge(t, odSrv.URL, oc.srv.URL, multiEdgeOptions{})
+	fwd := &recordingLocalBlockFwd{}
+	e.SetForwarder(fwd)
+	reporterEntered := make(chan struct{})
+	reporterRelease := make(chan struct{})
+	e.SetOpenDesignBlockReporter(func(string, time.Time) {
+		close(reporterEntered)
+		<-reporterRelease
+		fwd.setLocalBlocked(true)
+	})
+	body := `{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- serveChat(e, chatRequest("sess-inflight", body))
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight OpenDesign request never reached the upstream")
+	}
+
+	secondDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		secondDone <- serveChat(e, chatRequest("sess-429", body))
+	}()
+	select {
+	case <-reporterEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OpenDesign 429 reporter was not called")
+	}
+
+	close(release)
+	first := <-firstDone
+	if first.Code != http.StatusOK {
+		t.Fatalf("in-flight response = %d %q", first.Code, first.Body.String())
+	}
+	close(reporterRelease)
+	second := <-secondDone
+	if second.Code != http.StatusOK || second.Body.String() != `{"provider":"opencode-go"}` {
+		t.Fatalf("429 fallback = %d %q", second.Code, second.Body.String())
+	}
+	if got := fwd.clearedCount("open-design"); got != 0 {
+		t.Fatalf("in-flight OpenDesign success cleared the local block %d times", got)
+	}
+	if !fwd.isLocalBlocked() {
+		t.Fatal("reporter did not establish the local block")
 	}
 }
