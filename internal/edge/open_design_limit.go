@@ -426,11 +426,12 @@ func startsOpenDesignCredentialHeader(s string, i int) bool {
 
 // openDesignCredentialValueEnd returns the index just past a credential value
 // starting at start. In a JSON body the value runs to the closing JSON string
-// quote, consuming backslash escapes so `\"` and `\\` stay inside the value.
-// In a plain-text body quotes are part of the value and a quoted section
-// protects '}'/']' inside it. Either value ends at a newline; a non-cookie
-// value also ends before a ';' followed by another credential header so the
-// following Cookie name survives for its own redaction.
+// quote, consuming backslash escapes so `\"` and `\\` stay inside the value;
+// '}' and ']' are ordinary string characters and do not end it. In a
+// plain-text body quotes are part of the value and it runs to the end of the
+// line. A non-cookie value also ends before a ';' followed by another
+// credential header so the following Cookie name survives for its own
+// redaction.
 func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, openingQuote byte) int {
 	j := start
 	quote := byte(0)
@@ -447,22 +448,17 @@ func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, open
 				j += 2
 				continue
 			}
-			if c == '"' || c == '}' || c == ']' {
+			if c == '"' {
 				break
 			}
-		} else {
-			if c == '"' || c == '\'' {
-				if quote == 0 {
-					quote = c
-				} else if quote == c {
-					quote = 0
-				}
-				j++
-				continue
+		} else if c == '"' || c == '\'' {
+			if quote == 0 {
+				quote = c
+			} else if quote == c {
+				quote = 0
 			}
-			if quote == 0 && (c == '}' || c == ']') {
-				break
-			}
+			j++
+			continue
 		}
 		if !cookie && quote == 0 && c == ';' && startsOpenDesignCredentialHeader(s, j+1) {
 			break

@@ -974,9 +974,21 @@ func TestOpenDesignLimitSanitizerRedactsQuotedAndParameterizedCredentials(t *tes
 			keep:    []string{"rate_limit_error", "Authorization=[redacted]", "[redacted]"},
 		},
 		{
+			name:    "json quoted bearer bracket values",
+			body:    `{"error":{"type":"rate_limit_error","message":"Authorization: Bearer \"bearer}token]secret\"","detail":"diagnostic-keep"}}`,
+			secrets: []string{"bearer}token]secret", "token]secret"},
+			keep:    []string{"rate_limit_error", "Authorization=[redacted]", "diagnostic-keep"},
+		},
+		{
 			name:    "raw quoted bearer",
 			body:    `Authorization: Bearer "bearertokensecret"`,
 			secrets: []string{"bearertokensecret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "raw bearer bracket value",
+			body:    `Authorization: Bearer bearer}token]secret`,
+			secrets: []string{"bearer}token]secret", "token]secret"},
 			keep:    []string{"Authorization=[redacted]"},
 		},
 		{
@@ -986,9 +998,21 @@ func TestOpenDesignLimitSanitizerRedactsQuotedAndParameterizedCredentials(t *tes
 			keep:    []string{"rate_limit_error", "Authorization=[redacted]"},
 		},
 		{
+			name:    "json digest authorization bracket values",
+			body:    `{"error":{"type":"rate_limit_error","message":"Authorization: Digest username=\"alice}\", response=\"dead}beef]secret\", nonce=\"abc]123\"","detail":"diagnostic-keep"}}`,
+			secrets: []string{"alice}", "dead}beef]secret", "abc]123"},
+			keep:    []string{"rate_limit_error", "Authorization=[redacted]", "diagnostic-keep"},
+		},
+		{
 			name:    "raw digest authorization",
 			body:    `Authorization: Digest username="alice", response="deadbeefsecret", nonce="abc123"`,
 			secrets: []string{"alice", "deadbeefsecret", "abc123"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "raw digest authorization bracket values",
+			body:    `Authorization: Digest username=alice}, response=dead}beef]secret, nonce=abc]123`,
+			secrets: []string{"alice}", "dead}beef]secret", "abc]123"},
 			keep:    []string{"Authorization=[redacted]"},
 		},
 		{
@@ -998,9 +1022,21 @@ func TestOpenDesignLimitSanitizerRedactsQuotedAndParameterizedCredentials(t *tes
 			keep:    []string{"Authorization=[redacted]"},
 		},
 		{
+			name:    "json aws4 authorization signature bracket values",
+			body:    `{"error":{"message":"Authorization: AWS4-HMAC-SHA256 Credential=AKID/20261226/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=sig}nature]secret","detail":"diagnostic-keep"}}`,
+			secrets: []string{"AKID/20261226", "sig}nature]secret", "nature]secret"},
+			keep:    []string{"Authorization=[redacted]", "diagnostic-keep"},
+		},
+		{
 			name:    "raw aws4 authorization signature",
 			body:    `Authorization: AWS4-HMAC-SHA256 Credential=AKID/20261226/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=signaturesecret`,
 			secrets: []string{"AKID/20261226", "signaturesecret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "raw aws4 authorization signature bracket values",
+			body:    `Authorization: AWS4-HMAC-SHA256 Credential=AKID/20261226/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=sig}nature]secret`,
+			secrets: []string{"AKID/20261226", "sig}nature]secret", "nature]secret"},
 			keep:    []string{"Authorization=[redacted]"},
 		},
 		{
@@ -1008,6 +1044,12 @@ func TestOpenDesignLimitSanitizerRedactsQuotedAndParameterizedCredentials(t *tes
 			body:    `{"error":{"type":"rate_limit_error","message":"Cookie: session=\"firstsecret\"; token=\"secondsecret\""}}`,
 			secrets: []string{"firstsecret", "secondsecret"},
 			keep:    []string{"rate_limit_error", "Cookie=[redacted]"},
+		},
+		{
+			name:    "json quoted cookie pairs bracket values",
+			body:    `{"error":{"type":"rate_limit_error","message":"Cookie: session=\"abc}def\"; token=\"second]tail\"","detail":"diagnostic-keep"}}`,
+			secrets: []string{"abc}def", "second]tail"},
+			keep:    []string{"rate_limit_error", "Cookie=[redacted]", "diagnostic-keep"},
 		},
 		{
 			name:    "raw quoted cookie pairs",
@@ -1019,6 +1061,12 @@ func TestOpenDesignLimitSanitizerRedactsQuotedAndParameterizedCredentials(t *tes
 			name:    "raw cookie value with quoted semicolon",
 			body:    `Cookie: a=1; session="x;y"; z=2`,
 			secrets: []string{"a=1", "x;y", "z=2"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "raw cookie bracket values",
+			body:    `Cookie: a=1; session="x}y]z"; token=tail}secret]end`,
+			secrets: []string{"a=1", "x}y]z", "tail}secret]end", "secret]end"},
 			keep:    []string{"Cookie=[redacted]"},
 		},
 		{
@@ -1074,6 +1122,18 @@ func TestOpenDesignLimitLogsRedactQuotedAndParameterizedCredentials(t *testing.T
 			name:    "quoted cookie pairs",
 			body:    `{"error":{"type":"rate_limit_error","message":"Cookie: session=\"firstsecret\"; token=\"secondsecret\""}}`,
 			secrets: []string{"firstsecret", "secondsecret"},
+			keep:    []string{"branch=short_term_rate_limit", "Cookie=[redacted]"},
+		},
+		{
+			name:    "quoted bearer bracket characters",
+			body:    `{"error":{"type":"rate_limit_error","message":"Authorization: Bearer \"bearer}token]secret\""}}`,
+			secrets: []string{"bearer}token]secret", "token]secret"},
+			keep:    []string{"branch=short_term_rate_limit", "Authorization=[redacted]"},
+		},
+		{
+			name:    "quoted cookie pairs bracket characters",
+			body:    `{"error":{"type":"rate_limit_error","message":"Cookie: session=\"abc}def\"; token=\"second]tail\""}}`,
+			secrets: []string{"abc}def", "second]tail"},
 			keep:    []string{"branch=short_term_rate_limit", "Cookie=[redacted]"},
 		},
 	}
