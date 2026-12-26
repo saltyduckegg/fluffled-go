@@ -85,7 +85,23 @@ function send(obj) {
 // Parse hub placement lines so every account shows the pace/weight/share from
 // the last time a task was placed on it.
 function parsePlacementLine(src, line) {
-  let m = line.match(/hub: place candidate (\S+) .*?\bpace=([0-9.]+)\b/);
+  let m = line.match(/hub: place candidate (\S+) month=(\d+)% reset=(\S+) pace=([0-9.]+) headroom=([0-9.]+)(.*)$/);
+  if (m) {
+    const [, account, month, reset, pace, headroom, rest] = m;
+    const prev = placementScores.get(account) || {};
+    placementScores.set(account, {
+      ...prev,
+      monthPct: Number(month),
+      resetAt: reset,
+      pace: Number(pace),
+      headroom: Number(headroom),
+      usable: /\busable=true\b/.test(rest),
+      fromLog: true,
+      seenAt: Date.now(),
+    });
+    return;
+  }
+  m = line.match(/hub: place candidate (\S+) .*?\bpace=([0-9.]+)\b/);
   if (m) {
     const [, account, pace] = m;
     const prev = placementScores.get(account) || {};
@@ -337,14 +353,27 @@ function windowView(w, ok, fresh) {
     : null;
 }
 
+// Beijing time (UTC+8, no DST) time-share rule, matching the hub placement.
+function beijingTimeShare(now = new Date()) {
+  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
+  const minutes = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+  const peak = (minutes >= 9 * 60 && minutes < 11 * 60) || (minutes >= 14 * 60 && minutes < 18 * 60);
+  return { share: peak ? 95 : 50, window: peak ? "peak" : "off-peak" };
+}
+
 async function pollQuotas() {
   const results = await Promise.allSettled(endpoints.map(async (ep) => ({ ep, status: await fetchStatus(ep) })));
   const rows = [];
   const placements = [];
+  const seen = new Set();
+  const odProbes = new Map();
   for (const r of results) {
     if (r.status !== "fulfilled") continue;
     const { ep, status } = r.value;
     const nodeId = status.id || ep.id;
+    for (const acct of (status.openDesign && status.openDesign.accounts) || []) {
+      odProbes.set(acct.account, { ...acct, blocked: !!acct.blocked });
+    }
     if (status.placement) {
       recordStatusPlacement(nodeId, status.placement);
       placements.push({ node: ep.label || nodeId, ...status.placement });
@@ -353,6 +382,8 @@ async function pollQuotas() {
       const w = p.windows || {};
       const ok = !!p.ok;
       const fresh = !!p.fresh;
+      const account = `${nodeId}/${p.name}`;
+      seen.add(account);
       rows.push({
         node: ep.label || nodeId,
         nodeId,
@@ -365,7 +396,13 @@ async function pollQuotas() {
         weeklyFull: !!p.weeklyFull,
         reason: p.reason || p.error || "",
         selections: p.selections || 0,
-        score: placementScores.get(`${nodeId}/${p.name}`) || null,
+        // OpenDesign ignores pace/headroom and is placed purely by the
+        // Beijing-time share; show the active rule instead of its synthetic
+        // floor pace (4.5000) from placement logs.
+        score: p.name === "open-design"
+          ? { ...beijingTimeShare(), rule: "time-share", fromRule: true }
+          : (placementScores.get(account) || null),
+        odProbe: p.name === "open-design" ? (odProbes.get(account) || null) : null,
         rolling: windowView(w.rolling, ok, fresh),
         weekly: windowView(w.weekly, ok, fresh),
         monthly: windowView(w.monthly, ok, fresh),
@@ -374,8 +411,61 @@ async function pollQuotas() {
       });
     }
   }
+  // When a node's management tunnel is down, use the most recent per-account
+  // snapshot from hub placement logs so its monthly quota and pace stay visible.
+  const nodeLabels = Object.fromEntries(endpoints.map((ep) => [ep.id, ep.label || ep.id]));
+  for (const [account, score] of placementScores) {
+    if (seen.has(account) || !score.fromLog || (!score.pace && score.monthPct == null)) continue;
+    const i = account.indexOf("/");
+    if (i <= 0) continue;
+    const nodeId = account.slice(0, i);
+    const provider = account.slice(i + 1);
+    rows.push({
+      node: nodeLabels[nodeId] || nodeId,
+      nodeId,
+      provider,
+      model: "",
+      usable: score.usable !== false,
+      active: false,
+      blocked: false,
+      cooling: false,
+      weeklyFull: false,
+      reason: "来自 hub 放置日志（该节点 /status 暂不可达）",
+      fromLog: true,
+      score,
+      odProbe: null,
+      rolling: null,
+      weekly: null,
+      monthly: score.monthPct == null ? null : { pct: score.monthPct, resetsAt: score.resetAt, status: "ok" },
+      fetchedAt: score.seenAt ? new Date(score.seenAt).toISOString() : null,
+      statusAt: null,
+    });
+  }
   lastQuotas = { rows, placements, at: Date.now() };
   send({ type: "quotas", ...lastQuotas });
+}
+
+// ---- recent placement history for nodes whose /status is not directly reachable ----
+function runRemoteLines(host, cmd) {
+  return new Promise((resolve) => {
+    const child = spawn(SSH, [...sshOpts, host, cmd], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", done = false;
+    const timer = setTimeout(() => { if (!done) { done = true; child.kill(); resolve(""); } }, 10000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (c) => { if (out.length < 2_000_000) out += c; });
+    child.on("error", () => { if (!done) { done = true; clearTimeout(timer); resolve(""); } });
+    child.on("close", () => { if (!done) { done = true; clearTimeout(timer); resolve(out); } });
+  });
+}
+
+async function pollPlacementHistory() {
+  const [a, b] = await Promise.all([
+    runRemoteLines(sources.huba.host, "grep -aE 'hub: place (candidate|selected)' ~/trinity/hub.log | tail -n 300"),
+    runRemoteLines(sources.hubb.host, "journalctl -u trinity-hub-b -n 6000 --no-pager -o cat 2>/dev/null | grep -E 'hub: place (candidate|selected)' | tail -n 300"),
+  ]);
+  for (const line of a.split(/\r?\n/)) if (line) parsePlacementLine("huba", line);
+  for (const line of b.split(/\r?\n/)) if (line) parsePlacementLine("hubb", line);
+  pollQuotas();
 }
 
 // ---- HTTP ----
@@ -440,6 +530,8 @@ server.listen(PORT, "127.0.0.1", () => {
   setInterval(pollNodeFile, 350);
   pollQuotas();
   setInterval(pollQuotas, STATUS_INTERVAL);
+  pollPlacementHistory();
+  setInterval(pollPlacementHistory, 30000);
 });
 
 function shutdown() {

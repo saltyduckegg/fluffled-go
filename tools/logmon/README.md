@@ -37,10 +37,15 @@ up).
 
 - **5h / weekly / monthly limits**: `windows.rolling`, `windows.weekly`,
   `windows.monthly` percent and reset time (Beijing time) from the most recent
-  `/status` probe of each provider. Providers without a usage endpoint show `—`.
+  `/status` probe of each provider. Providers without a usage endpoint
+  (including `open-design`) show `—`; for OpenDesign the status column shows
+  the latest 429 block / probe recovery state.
 - **Placement score**: the last `pace`, `weight`, `share` and (for the
   time-share rule) `peak`/`off-peak` window for that provider account, read from
-  hub placement logs and `/status.placement`.
+  hub placement logs and `/status.placement`. If a node's management tunnel is
+  down (for example node-c on port 22022), its most recent per-account snapshot
+  from hub placement logs is shown as a `(放置日志)` row with the monthly quota
+  and pace it contains.
 - **Logs**: live tails of the local node log, hub A `hub.log` and hub B journal,
   with keyword filtering and an errors-only toggle.
 

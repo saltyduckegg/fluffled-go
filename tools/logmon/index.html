@@ -57,6 +57,10 @@
     border-radius: 999px; padding: 2px 9px; white-space: nowrap;
   }
   .plchip b { color: #dbe6f3; font-weight: 600; }
+  .legend {
+    padding: 3px 12px; font-size: 11px; color: var(--muted);
+    background: #0c1219; border-bottom: 1px solid var(--border);
+  }
   .tableWrap { overflow: auto; }
   table { border-collapse: collapse; width: 100%; min-width: 920px; }
   th, td {
@@ -158,6 +162,7 @@
 </header>
 <section id="quotaPanel">
   <div class="placements" id="placements"></div>
+  <div class="legend">open-design 无公开用量接口，限额显示 —（以 429 后的 5h 封禁/探活状态为准）；管理隧道不可达的节点，其月限额与 pace 取自 hub 最近放置日志。</div>
   <div class="tableWrap">
     <table id="quotaTable">
       <thead>
@@ -273,7 +278,7 @@
     if (!parts.length) { td.textContent = "—"; td.className = "muted"; return td; }
     const span = document.createElement("span");
     span.className = "score";
-    span.textContent = parts.join(" · ");
+    span.textContent = (score.fromRule ? "按规则 " : "") + parts.join(" · ");
     if (score.reason) span.title = score.reason;
     td.appendChild(span);
     return td;
@@ -317,20 +322,24 @@
     for (const r of state.rows) {
       const tr = document.createElement("tr");
       const acct = cell(r.node + " / " + r.provider, "acct");
-      if (r.model) {
+      if (r.model || r.fromLog) {
         const small = document.createElement("small");
-        small.textContent = " " + r.model;
+        small.textContent = (r.model ? " " + r.model : "") + (r.fromLog ? " (放置日志)" : "");
         acct.appendChild(small);
       }
       tr.appendChild(acct);
 
       let pill = "可用", pillCls = "pill";
-      if (r.blocked) { pill = "封禁"; pillCls = "pill blocked"; }
+      if (r.blocked || (r.odProbe && r.odProbe.blocked)) { pill = "封禁"; pillCls = "pill blocked"; }
       else if (r.cooling) { pill = "冷却"; pillCls = "pill cooling"; }
       else if (!r.usable) { pill = "不可用"; pillCls = "pill bad"; }
+      else if (r.odProbe && r.odProbe.lastProbeResult === "success") { pill = "探活成功"; pillCls = "pill active"; }
       else if (r.active) { pill = "在用"; pillCls = "pill active"; }
       const statusTd = cell(pill, pillCls);
-      if (r.reason) statusTd.title = r.reason;
+      if (r.odProbe) {
+        const od = r.odProbe;
+        statusTd.title = `blocked=${!!od.blocked} blockedUntil=${od.blockedUntil || "—"} lastProbe=${od.lastProbeResult || "—"} lastProbeAt=${od.lastProbeAt || "—"} recoveredAt=${od.recoveredAt || "—"}`;
+      } else if (r.reason) statusTd.title = r.reason;
       tr.appendChild(statusTd);
 
       tr.appendChild(pctCell(r.rolling));
