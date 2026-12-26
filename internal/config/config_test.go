@@ -677,6 +677,42 @@ func TestOpenDesignBlockConfigDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
+func TestOpenDesignTimeShareConfigDefaultsAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key.txt")
+	if err := os.WriteFile(key, []byte("k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &Config{
+		Role: "node", Listen: "127.0.0.1:0", KeyFile: key, SessionSalt: strings.Repeat("0a", 32),
+		Provider: Provider{BaseURL: "https://upstream.example.com", SessionHeader: "X-Session-Id"},
+	}
+	if c.OpenDesignPeakShareValue() != DefaultOpenDesignPeakShare ||
+		c.OpenDesignOffPeakShareValue() != DefaultOpenDesignOffPeakShare {
+		t.Fatalf("default shares = %.2f/%.2f; want %.2f/%.2f",
+			c.OpenDesignPeakShareValue(), c.OpenDesignOffPeakShareValue(),
+			DefaultOpenDesignPeakShare, DefaultOpenDesignOffPeakShare)
+	}
+	c.OpenDesignPeakShare = 0.80
+	c.OpenDesignOffPeakShare = 0.20
+	if c.OpenDesignPeakShareValue() != 0.80 || c.OpenDesignOffPeakShareValue() != 0.20 {
+		t.Fatalf("overridden shares = %.2f/%.2f; want 0.80/0.20",
+			c.OpenDesignPeakShareValue(), c.OpenDesignOffPeakShareValue())
+	}
+	c.OpenDesignPeakShare = 1.2
+	if c.OpenDesignPeakShareValue() != DefaultOpenDesignPeakShare {
+		t.Fatalf("out-of-range peak share fell back to %.2f; want default", c.OpenDesignPeakShareValue())
+	}
+	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "open_design_peak_share") {
+		t.Fatalf("out-of-range peak share validation = %v", err)
+	}
+	c.OpenDesignPeakShare = 0
+	c.OpenDesignOffPeakShare = -0.1
+	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "open_design_offpeak_share") {
+		t.Fatalf("negative off-peak share validation = %v", err)
+	}
+}
+
 func writeKeyFile(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)

@@ -226,6 +226,75 @@ func TestMiniMaxFallbackUpdatesLocalProviderHint(t *testing.T) {
 	}
 }
 
+func TestWalletBalance402FallsBackToAnotherProvider(t *testing.T) {
+	logs := captureLogs(t)
+	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"type":"error","error":{"type":"insufficient_balance_error","message":"API wallet balance limit reached","http_code":"402"}}`)
+	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	oc := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, od.srv.URL, oc.srv.URL)
+	body := `{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`
+
+	first := serveChat(e, chatRequest("sess-wallet-402", body))
+	if first.Code != http.StatusOK || first.Body.String() != `{"provider":"open-design"}` {
+		t.Fatalf("402 fallback = %d %q", first.Code, first.Body.String())
+	}
+	if mm.count() != 1 || od.count() != 1 || oc.count() != 0 {
+		t.Fatalf("requests = minimax:%d open-design:%d opencode:%d; want 1/1/0", mm.count(), od.count(), oc.count())
+	}
+	for _, p := range e.ProviderStatuses() {
+		if p.Name == "minimax" && (p.Usable || !p.Cooling || p.Reason != reasonRateLimited) {
+			t.Fatalf("minimax status after 402 = %+v", p)
+		}
+	}
+
+	second := serveChat(e, chatRequest("sess-wallet-402", body))
+	if second.Code != http.StatusOK || second.Body.String() != `{"provider":"open-design"}` {
+		t.Fatalf("sticky fallback = %d %q", second.Code, second.Body.String())
+	}
+	if mm.count() != 1 || od.count() != 2 {
+		t.Fatalf("sticky requests = minimax:%d open-design:%d; want 1/2", mm.count(), od.count())
+	}
+	if text := logs.String(); !strings.Contains(text, "reason=quota_exhausted") {
+		t.Fatalf("logs missing quota fallback: %s", text)
+	}
+}
+
+func TestWalletBalance402PassesThroughWhenNoProviderRemains(t *testing.T) {
+	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"error":{"type":"insufficient_balance_error","message":"API wallet balance limit reached","http_code":"402"}}`)
+	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, "http://127.0.0.1:1", od.srv.URL)
+	e.providers = []*providerRuntime{e.providers[0]}
+
+	rec := serveChat(e, chatRequest("sess-wallet-402-last", `{"model":"m"}`))
+	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), "insufficient_balance_error") {
+		t.Fatalf("last 402 = %d %q", rec.Code, rec.Body.String())
+	}
+	if mm.count() != 1 {
+		t.Fatalf("minimax requests = %d; want 1", mm.count())
+	}
+	for _, p := range e.ProviderStatuses() {
+		if p.Name == "minimax" && !strings.Contains(p.Error, "quota exhausted") {
+			t.Fatalf("minimax status after pass-through = %+v", p)
+		}
+	}
+}
+
+func TestWalletBalance402PassesThroughWhenFallbackCannotConnect(t *testing.T) {
+	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"error":{"type":"insufficient_balance_error","message":"API wallet balance limit reached","http_code":"402"}}`)
+	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, od.srv.URL, od.srv.URL)
+	e.providers = e.providers[:2]
+	e.providers[1].cfg.BaseURL = "http://127.0.0.1:1"
+
+	rec := serveChat(e, chatRequest("sess-wallet-402-connect-failure", `{"model":"m"}`))
+	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), "insufficient_balance_error") {
+		t.Fatalf("402 after fallback connection failure = %d %q", rec.Code, rec.Body.String())
+	}
+	if mm.count() != 1 {
+		t.Fatalf("minimax requests = %d; want 1", mm.count())
+	}
+}
+
 // AC4: MiniMax appears once in status with its own state, no credential, and no
 // usage snapshot of its own (empty usage_url). A usage update on another
 // provider leaves it unchanged.
