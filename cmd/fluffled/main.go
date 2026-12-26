@@ -473,6 +473,8 @@ func runHub(cfg *config.Config, e *edge.Edge, localStatus func(context.Context) 
 	hub.PlacementJournal = relay.OpenHubPlacementJournal(cfg.HubPlacementStateFile, hub.SelfID(), cfg.SessionSalt)
 	hub.MaxStatusAge = statusMaxAge(cfg)
 	hub.OpenDesignBlock = cfg.OpenDesignBlockDuration()
+	hub.OpenDesignPeakShare = cfg.OpenDesignPeakShareValue()
+	hub.OpenDesignOffPeakShare = cfg.OpenDesignOffPeakShareValue()
 	hub.ProbeTimeout = cfg.OpenDesignProbeTimeoutDuration() + 3*time.Second
 	hub.Status = hub.StatusHandler(statusHandler)
 	register(hub)

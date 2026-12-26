@@ -510,6 +510,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	coldPoint, _ := e.isColdPoint(sessionKey, conversation, tokens)
 	tried := map[string]bool{}
 	egressAttemptFailed := false
+	// Set only when this request actually saw an OpenDesign 429 and therefore
+	// started the five-hour local/hub block. An OpenDesign 402 sets a cooldown
+	// without blocking the hub placement, so its fallback must still record the
+	// provider that served the session.
+	od429Blocked := false
 	var pending *pending429
 	defer func() {
 		if pending != nil {
@@ -578,6 +583,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// only then report the failure as not served so the relay can move the
 		// session.
 		attemptCtx, cancelAttempt := context.WithCancel(r.Context())
+		defer cancelAttempt()
 		resp, wroteRequest, attempts, err := e.doUpstream(attemptCtx, req, outBody)
 		if err != nil {
 			cancelAttempt()
@@ -609,20 +615,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if e.egress != nil {
 			e.egress.Success()
 		}
-		if attempt == 0 && e.HasProvidersList() && fwd != nil {
-			// Record the provider the edge actually used for this locally
-			// handled conversation, so a later local turn and a local 429
-			// block name the same provider account.
-			if recorder, ok := fwd.(localProviderRecorder); ok {
-				recorder.RecordLocalProvider(sid, conversation, subagent, p.cfg.Name)
-			}
-		}
-
 		if resp.StatusCode == http.StatusTooManyRequests {
 			// OpenDesign's 429 starts the shared five-hour block; the existing
 			// provider cooldown still governs the transparent fallback below.
 			if p.cfg.Name == OpenDesignProviderName {
 				e.markOpenDesignBlocked(p, e.nowTime())
+				od429Blocked = true
 			}
 			// Record the cooldown before touching the body so the provider is
 			// immediately skipped by the next selection.
@@ -648,26 +646,66 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, captureLast429(p, resp, cancelAttempt))
 			return
 		}
+		if resp.StatusCode == http.StatusBadRequest {
+			// OpenDesign occasionally returns a provider-specific invalid
+			// request wrapper for payloads that the next provider accepts.
+			// Read the small error response so we can fail over once instead
+			// of exposing a provider.invalid-request 400 to the client.
+			errorBody, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(errorBody))
+			if readErr == nil && isProviderInvalidRequest(errorBody) {
+				log.Printf("upstream: provider=%s returned invalid request status=400 body=%q",
+					p.cfg.Name, compactErrorBody(errorBody))
+				if e.anyOtherProviderUsable(tried) {
+					continue
+				}
+			}
+		}
+		quotaExhausted := resp.StatusCode == http.StatusPaymentRequired
+		if quotaExhausted {
+			// Providers use HTTP 402 for exhausted wallet balances and plans.
+			// Cool the account and retry the buffered request elsewhere when
+			// another provider is usable; the last provider's response is
+			// passed through below.
+			e.recordQuotaLimit(p, resp.Header)
+			if e.anyOtherProviderUsable(tried) {
+				if pending != nil {
+					pending.close()
+				}
+				pending = &pending429{p: p, resp: resp, cancel: cancelAttempt}
+				continue
+			}
+		}
+		// A transparent retry after an OpenDesign 429 must not repin the local
+		// conversation to the fallback provider: the hub-selected account is
+		// OpenDesign and is now blocked, so the next turn must be handed to the
+		// hub for placement instead of serving raw on another local provider.
+		odBlockFallback := od429Blocked && p.cfg.Name != OpenDesignProviderName
 		if pending != nil {
 			pending.close()
 			pending = nil
 		}
-		if resp.StatusCode == http.StatusPaymentRequired {
-			// An allowance exhausted at the upstream (for example MiniMax's
-			// Token Plan usage limit, HTTP 402): cool the provider and retry the
-			// same buffered request on the next usable provider. Only the last
-			// usable provider's 402 is passed through below.
-			e.recordQuotaLimit(p, resp.Header)
-			if e.anyOtherProviderUsable(tried) {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
-				_ = resp.Body.Close()
-				cancelAttempt()
-				continue
-			}
-		} else {
+
+		if !quotaExhausted {
 			if fwd != nil {
-				if clearer, ok := fwd.(localProviderBlockClearer); ok {
-					clearer.ClearLocalProviderBlock(p.cfg.Name)
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					if clearer, ok := fwd.(localProviderBlockClearer); ok {
+						e.provMu.Lock()
+						if e.localBlockClearableLocked(p, e.nowTime()) {
+							clearer.ClearLocalProviderBlock(p.cfg.Name)
+						}
+						e.provMu.Unlock()
+					}
+				}
+				// Record the provider that actually served this locally
+				// handled conversation. A quota fallback can use a later
+				// attempt in this request; recording the first attempt would
+				// pin the next turn to the provider that just failed.
+				if e.HasProvidersList() && !odBlockFallback {
+					if recorder, ok := fwd.(localProviderRecorder); ok {
+						recorder.RecordLocalProvider(sid, conversation, subagent, p.cfg.Name)
+					}
 				}
 			}
 			e.clearProviderError(p)
@@ -735,10 +773,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.writeNoProvider(w, forwarded, nil)
 }
 
-// pending429 keeps a superseded provider's 429 response unread while another
+// pending429 keeps a superseded provider's limit response unread while another
 // provider is tried, so it can still be passed through if the fallback fails
 // without a response of its own. The request body is never drained here, so a
-// slow or stalled 429 body cannot delay the fallback.
+// slow or stalled limit body cannot delay the fallback.
 type pending429 struct {
 	p      *providerRuntime
 	resp   *http.Response
@@ -774,6 +812,7 @@ type provider429Failure struct {
 	length   int64
 	complete bool
 	provider string
+	status   int
 	release  func()
 }
 
@@ -788,6 +827,7 @@ func captureLast429(p *providerRuntime, resp *http.Response, cancel context.Canc
 	fail := &provider429Failure{
 		header:   header,
 		provider: p.cfg.Name,
+		status:   resp.StatusCode,
 	}
 	release := func() {
 		timer.Stop()
@@ -918,8 +958,9 @@ func (e *Edge) buildProviderRequest(r *http.Request, body []byte, p *providerRun
 	return req, outBody, nil
 }
 
-// finish429 passes the last upstream 429 through. For the legacy single-provider
-// spent-plan path, the existing hub failover still runs before pass-through.
+// finish429 passes the last upstream limit response through. For the legacy
+// single-provider spent-plan path, the existing hub failover still runs before
+// 429 pass-through.
 func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wantServedBy bool, servedByID, sid, conversation string, subagent bool, fwd Forwarder, fail *provider429Failure) {
 	if fail.release != nil {
 		defer fail.release()
@@ -928,7 +969,7 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 	// legacy spent-plan failover. A spooled large body or a truncated read is
 	// passed through rather than moving the account on an unclassified or
 	// partially parsed 429.
-	if fwd != nil && fail.spool == nil && fail.complete && !shortTermLimit(fail.body) {
+	if fail.status == http.StatusTooManyRequests && fwd != nil && fail.spool == nil && fail.complete && !shortTermLimit(fail.body) {
 		if peer := fwd.Failover(r.Context(), sid, conversation, subagent); peer != "" {
 			// The plan is spent: this is a rate-limit switch, so the conversation
 			// keeps its representation and is not summarized. SetMoved travels too
@@ -945,7 +986,11 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 	if wantServedBy {
 		w.Header().Set(HeaderServedBy, servedByID)
 	}
-	w.WriteHeader(http.StatusTooManyRequests)
+	status := fail.status
+	if status == 0 {
+		status = http.StatusTooManyRequests
+	}
+	w.WriteHeader(status)
 	if len(fail.body) > 0 {
 		if _, err := w.Write(fail.body); err != nil {
 			return
@@ -953,11 +998,11 @@ func (e *Edge) finish429(w http.ResponseWriter, r *http.Request, body []byte, wa
 	}
 	if fail.spool != nil {
 		if _, err := fail.spool.Seek(0, io.SeekStart); err != nil {
-			log.Printf("provider: 429 pass-through failed provider=%s: %v", fail.provider, err)
+			log.Printf("provider: %d pass-through failed provider=%s: %v", status, fail.provider, err)
 			return
 		}
 		if _, err := io.Copy(w, fail.spool); err != nil {
-			log.Printf("provider: 429 pass-through interrupted provider=%s: %v", fail.provider, err)
+			log.Printf("provider: %d pass-through interrupted provider=%s: %v", status, fail.provider, err)
 		}
 	}
 }
@@ -976,6 +1021,8 @@ func providerReasonText(reason string) string {
 		return "egress failed (egress_failure)"
 	case reasonUnavailable:
 		return "unavailable"
+	case reasonHintUnavailable:
+		return "not tried: selected provider is unavailable (hint_unavailable)"
 	default:
 		if reason == "" {
 			return reasonUnavailable
@@ -1102,6 +1149,31 @@ func shouldGzipFor(p config.Provider, method string, h http.Header, body []byte)
 func isJSONHeader(contentType string) bool {
 	ct := strings.ToLower(strings.TrimSpace(contentType))
 	return ct == "application/json" || strings.HasPrefix(ct, "application/json;")
+}
+
+func isProviderInvalidRequest(body []byte) bool {
+	text := strings.ToLower(string(body))
+	for _, marker := range []string{
+		"provider.invalid-request",
+		"invalidrequesterror",
+		"upstream_error",
+		"the request could not be completed",
+		"expected a valid json body",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func compactErrorBody(body []byte) string {
+	const max = 512
+	body = bytes.TrimSpace(body)
+	if len(body) > max {
+		return string(body[:max]) + "..."
+	}
+	return string(body)
 }
 
 // isOpencodeHost matches the hosts a real client compresses for: https on

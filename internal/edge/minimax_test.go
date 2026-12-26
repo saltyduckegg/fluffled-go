@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -10,6 +11,30 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/config"
 	"github.com/saltyduckegg/fluffled-go/internal/meter"
 )
+
+type providerHintRecorder struct {
+	provider string
+}
+
+func (r *providerHintRecorder) Target(string, string, int, bool) (string, bool, bool) {
+	return "", false, false
+}
+
+func (r *providerHintRecorder) Failover(context.Context, string, string, bool) string {
+	return ""
+}
+
+func (r *providerHintRecorder) Forward(http.ResponseWriter, *http.Request, []byte, string) bool {
+	return false
+}
+
+func (r *providerHintRecorder) LocalProviderHint(string, string, bool) string {
+	return r.provider
+}
+
+func (r *providerHintRecorder) RecordLocalProvider(_, _ string, _ bool, provider string) {
+	r.provider = provider
+}
 
 const (
 	// MiniMax's default traffic chain on a hub: MiniMax -> OpenDesign ->
@@ -164,74 +189,109 @@ func TestMiniMaxPriorityAndRateLimitFallback(t *testing.T) {
 	}
 }
 
-// MiniMax's Token Plan usage limit is HTTP 402, not 429. The request must cool
-// MiniMax once and transparently retry on the next usable provider; a later
-// turn sticks to that provider while MiniMax is cooling.
-func TestMiniMaxQuota402FallsBackToNextProvider(t *testing.T) {
+// A provider hint must follow the provider that actually served the request.
+// Otherwise a local fallback succeeds once but the next turn is pinned back to
+// the provider that just returned the quota error.
+func TestMiniMaxFallbackUpdatesLocalProviderHint(t *testing.T) {
+	mm := newFakeUpstream(t, http.StatusOK, `{"provider":"minimax"}`)
+	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	oc := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, od.srv.URL, oc.srv.URL)
+	fwd := &providerHintRecorder{}
+	e.SetForwarder(fwd)
+	body := `{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`
+
+	if rec := serveChat(e, chatRequest("sess-mm-hint", body)); rec.Code != http.StatusOK {
+		t.Fatalf("initial response = %d %q", rec.Code, rec.Body.String())
+	}
+	if fwd.provider != "minimax" {
+		t.Fatalf("initial provider hint = %q, want minimax", fwd.provider)
+	}
+
+	mm.set(http.StatusTooManyRequests, `{"error":{"code":2067,"message":"Token Plan usage limit reached"}}`)
+	rec := serveChat(e, chatRequest("sess-mm-hint", body))
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"open-design"}` {
+		t.Fatalf("fallback response = %d %q", rec.Code, rec.Body.String())
+	}
+	if fwd.provider != "open-design" {
+		t.Fatalf("fallback provider hint = %q, want open-design", fwd.provider)
+	}
+
+	rec = serveChat(e, chatRequest("sess-mm-hint", body))
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"open-design"}` {
+		t.Fatalf("sticky fallback response = %d %q", rec.Code, rec.Body.String())
+	}
+	if mm.count() != 2 || od.count() != 2 || oc.count() != 0 {
+		t.Fatalf("requests = minimax:%d open-design:%d opencode:%d; want 2/2/0", mm.count(), od.count(), oc.count())
+	}
+}
+
+func TestWalletBalance402FallsBackToAnotherProvider(t *testing.T) {
 	logs := captureLogs(t)
-	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"type":"error","error":{"type":"insufficient_balance_error","message":"当前已达到 Token Plan 用量上限 (2067)","http_code":"402"}}`)
+	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"type":"error","error":{"type":"insufficient_balance_error","message":"API wallet balance limit reached","http_code":"402"}}`)
 	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
 	oc := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
 	e := newMiniMaxHubEdge(t, mm.srv.URL, od.srv.URL, oc.srv.URL)
 	body := `{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`
 
-	first := serveChat(e, chatRequest("sess-mm-402", body))
+	first := serveChat(e, chatRequest("sess-wallet-402", body))
 	if first.Code != http.StatusOK || first.Body.String() != `{"provider":"open-design"}` {
 		t.Fatalf("402 fallback = %d %q", first.Code, first.Body.String())
 	}
 	if mm.count() != 1 || od.count() != 1 || oc.count() != 0 {
-		t.Fatalf("402 fallback requests mm=%d od=%d oc=%d; want 1/1/0", mm.count(), od.count(), oc.count())
+		t.Fatalf("requests = minimax:%d open-design:%d opencode:%d; want 1/1/0", mm.count(), od.count(), oc.count())
 	}
-	if got := string(od.requests()[0].body); got != string(rewrittenModel(t, body, "deepseek-v4.1-flash-eco")) {
-		t.Fatalf("fallback body = %q", got)
-	}
-	ps := e.ProviderStatuses()
-	for _, p := range ps {
-		if p.Name == "minimax" {
-			if p.Usable || !p.Cooling || p.Reason != reasonRateLimited {
-				t.Fatalf("minimax status after 402 = %+v", p)
-			}
+	for _, p := range e.ProviderStatuses() {
+		if p.Name == "minimax" && (p.Usable || !p.Cooling || p.Reason != reasonRateLimited) {
+			t.Fatalf("minimax status after 402 = %+v", p)
 		}
 	}
 
-	second := serveChat(e, chatRequest("sess-mm-402", body))
+	second := serveChat(e, chatRequest("sess-wallet-402", body))
 	if second.Code != http.StatusOK || second.Body.String() != `{"provider":"open-design"}` {
-		t.Fatalf("sticky turn = %d %q", second.Code, second.Body.String())
+		t.Fatalf("sticky fallback = %d %q", second.Code, second.Body.String())
 	}
 	if mm.count() != 1 || od.count() != 2 {
-		t.Fatalf("sticky requests mm=%d od=%d; want 1/2", mm.count(), od.count())
+		t.Fatalf("sticky requests = minimax:%d open-design:%d; want 1/2", mm.count(), od.count())
 	}
-	text := logs.String()
-	if !strings.Contains(text, "reason=quota_exhausted") || !strings.Contains(text, "selected=minimax") || !strings.Contains(text, "selected=open-design") {
-		t.Fatalf("logs missing 402 fallback details: %s", text)
+	if text := logs.String(); !strings.Contains(text, "reason=quota_exhausted") {
+		t.Fatalf("logs missing quota fallback: %s", text)
 	}
 }
 
-// A last usable provider's 402 is still passed through with its body and
-// records the cooldown; it is not turned into a summary or 503.
-func TestMiniMaxQuota402PassesThroughWhenLastProvider(t *testing.T) {
-	logs := captureLogs(t)
-	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"error":{"type":"insufficient_balance_error","http_code":"402"}}`)
-	oc := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
-	e := newMiniMaxHubEdge(t, mm.srv.URL, "http://127.0.0.1:1", oc.srv.URL)
-	// Remove the middle provider so MiniMax's 402 is the last usable response.
-	if len(e.providers) != 3 {
-		t.Fatalf("providers = %d; want 3", len(e.providers))
-	}
-	e.providers = []*providerRuntime{e.providers[0], e.providers[2]}
-	e.provMu.Lock()
-	e.providers[1].cooldownUntil = time.Now().Add(time.Hour)
-	e.provMu.Unlock()
+func TestWalletBalance402PassesThroughWhenNoProviderRemains(t *testing.T) {
+	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"error":{"type":"insufficient_balance_error","message":"API wallet balance limit reached","http_code":"402"}}`)
+	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, "http://127.0.0.1:1", od.srv.URL)
+	e.providers = []*providerRuntime{e.providers[0]}
 
-	rec := serveChat(e, chatRequest("sess-mm-402-last", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	rec := serveChat(e, chatRequest("sess-wallet-402-last", `{"model":"m"}`))
 	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), "insufficient_balance_error") {
 		t.Fatalf("last 402 = %d %q", rec.Code, rec.Body.String())
 	}
 	if mm.count() != 1 {
 		t.Fatalf("minimax requests = %d; want 1", mm.count())
 	}
-	if !strings.Contains(logs.String(), "quota_exhausted") {
-		t.Fatalf("logs missing quota_exhausted: %s", logs.String())
+	for _, p := range e.ProviderStatuses() {
+		if p.Name == "minimax" && !strings.Contains(p.Error, "quota exhausted") {
+			t.Fatalf("minimax status after pass-through = %+v", p)
+		}
+	}
+}
+
+func TestWalletBalance402PassesThroughWhenFallbackCannotConnect(t *testing.T) {
+	mm := newFakeUpstream(t, http.StatusPaymentRequired, `{"error":{"type":"insufficient_balance_error","message":"API wallet balance limit reached","http_code":"402"}}`)
+	od := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	e := newMiniMaxHubEdge(t, mm.srv.URL, od.srv.URL, od.srv.URL)
+	e.providers = e.providers[:2]
+	e.providers[1].cfg.BaseURL = "http://127.0.0.1:1"
+
+	rec := serveChat(e, chatRequest("sess-wallet-402-connect-failure", `{"model":"m"}`))
+	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), "insufficient_balance_error") {
+		t.Fatalf("402 after fallback connection failure = %d %q", rec.Code, rec.Body.String())
+	}
+	if mm.count() != 1 {
+		t.Fatalf("minimax requests = %d; want 1", mm.count())
 	}
 }
 

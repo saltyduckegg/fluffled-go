@@ -347,15 +347,15 @@ How selection behaves:
   Go has no documented public usage JSON endpoint), a missing weekly field, or
   a stale snapshot does not trigger weekly fallback. Existing headroom /
   `spill_below` thresholds do not trigger provider fallback.
-- **Rate limit (429) and quota exhausted (402).** Any upstream HTTP 429 from
-  the selected provider marks it cooling: deadline honors a valid
-  `Retry-After`, otherwise `cooldown_seconds` (default 60s). HTTP 402
-  (allowance/Token Plan exhausted, e.g. MiniMax `insufficient_balance_error`)
-  cools the provider the same way. The buffered request is transparently
-  retried on the next usable provider so the client can still get `200`. If the
-  last/only provider returned the 429 or 402, that response is passed through
-  after recording the cooldown. A pre-connect transport failure also moves to the
-  next usable provider.
+- **Rate limit (429) and wallet/quota exhausted (402).** Any upstream HTTP 429
+  from the selected provider marks it cooling: deadline honors a valid
+  `Retry-After`, otherwise `cooldown_seconds` (default 60s). HTTP 402 wallet or
+  quota exhaustion cools the provider the same way. The buffered request is
+  transparently
+   retried on the next usable provider so the client can still get `200`. If the
+   last/only provider returned the 429 or 402, that response is passed through
+   after recording the cooldown. A pre-connect transport failure also moves to
+   the next usable provider.
 - **Recovery.** When a cooldown expires or a fresh usage poll is no longer
   weekly full, the provider is usable again and new sessions/cold points pick it
   again; `/status` clears `cooling`/`weeklyFull` and logs record the recovery.
@@ -398,12 +398,16 @@ so the target node or hub edge serves exactly that provider, not its local
 priority chain; the hint is never exposed to clients or upstreams.
 
 While at least one OpenDesign (`name: "open-design"`) account is usable, new
-session first placements use an explicit 90/10 rule: 90% OpenDesign, ignoring
+session first placements use an explicit time-share rule: OpenDesign ignores
 OpenDesign pace/headroom/target/weekly-full because its sole goal is exhausting
-weekly quota, and 10% the original pace-weighted draw over all non-OpenDesign
-accounts including `laptop/opencode-go`. No separate numeric 10x weight is
-applied. When OpenDesign is blocked or absent, placement is 100% the original
-non-OpenDesign pool.
+weekly quota, and the remaining share uses the original pace-weighted draw over
+all non-OpenDesign accounts including `laptop/opencode-go`. No separate numeric
+10x weight is applied. By Beijing time (fixed UTC+8, no DST), the peak windows
+`[09:00, 11:00)` and `[14:00, 18:00)` use `open_design_peak_share` (default
+0.95) and all other hours use `open_design_offpeak_share` (default 0.50). Both
+shares can be set in the hub configuration (values in `(0, 1]`). When
+OpenDesign is blocked or absent, placement is 100% the original non-OpenDesign
+pool. Local fallback after a peer failure uses the same time-share rule.
 
 Any HTTP `429` from OpenDesign blocks that provider account (`node/open-design`)
 for five hours from detection (`open_design_block_seconds`, default 18000),
@@ -422,7 +426,7 @@ it with a shared claim. The host runs one minimal OpenAI-compatible chat
 completion with OpenDesign's own base URL, path prefix, model, auth, extra
 headers and key file in an ephemeral probe session that does not touch client
 stickiness. A 2xx from a probe claimed against the current block clears the
-block and resumes 90/10 placement; a result from an older block generation is
+block and resumes time-share placement; a result from an older block generation is
 discarded so it cannot clear a newer 429 block. Any non-2xx, transport error or
 timeout keeps it blocked and schedules the next probe one block interval after
 the failed probe completes. `open_design_probe_timeout_seconds` bounds the
@@ -443,8 +447,8 @@ fallback provider, `fallbackReason`. OpenDesign providers add `blocked`,
 and, on hubs, `placement` with the last decision's `rule`, `branch`,
 `selected`, `providerAccount` and `providerHint`. Logs name provider
 selection, every fallback/skip reason (`weekly_full`, `rate_limited`,
-`open_design_blocked`, `egress_failure`/`unavailable`), the 90/10 placement
-rule/target/hint, probe claims/results and recovery, never credentials.
+`open_design_blocked`, `egress_failure`/`unavailable`), the time-share placement
+rule/share/window/target/hint, probe claims/results and recovery, never credentials.
 
 The client keeps pointing at the local Fluffle router
 (`http://127.0.0.1:8787/v1`, or the node's own port) with a placeholder key, so

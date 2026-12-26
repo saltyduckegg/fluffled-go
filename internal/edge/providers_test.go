@@ -1737,6 +1737,22 @@ func TestLargeBurst429PassesThroughWithoutFailover(t *testing.T) {
 	})
 }
 
+func TestProviderInvalidRequest400FallsBackToNextProvider(t *testing.T) {
+	p1 := newFakeUpstream(t, http.StatusBadRequest,
+		`{"code":"upstream_error","message":"The request could not be completed"}`)
+	p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+
+	req := chatRequest("sess-invalid-request", `{"model":"client-model","messages":[{"role":"user","content":"hello"}]}`)
+	rec := serveChat(e, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+		t.Fatalf("invalid-request fallback = %d %q", rec.Code, rec.Body.String())
+	}
+	if p1.count() != 1 || p2.count() != 1 {
+		t.Fatalf("requests = open-design:%d opencode:%d; want 1/1", p1.count(), p2.count())
+	}
+}
+
 // When a provider answers 429 and a later fallback fails before connecting,
 // the earlier 429 is passed through instead of an egress-failure 503, both
 // locally and for relayed requests.

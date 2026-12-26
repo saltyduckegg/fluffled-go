@@ -24,6 +24,10 @@ const (
 	reasonEgressCool        = "egress_cooling"
 	reasonEgressFailed      = "egress_failure"
 	reasonUnavailable       = "unavailable"
+	// reasonHintUnavailable marks a usable provider that was not tried because
+	// the hub-selected provider hint was already unavailable before any attempt.
+	// It must not be reported as plain "unavailable".
+	reasonHintUnavailable = "hint_unavailable"
 )
 
 // OpenDesignProviderName is the configured provider name that identifies an
@@ -202,6 +206,29 @@ func (e *Edge) providerWeeklyFullLocked(p *providerRuntime, now time.Time) bool 
 		return false
 	}
 	return snap.WeeklyFull()
+}
+
+// localBlockClearableLocked reports whether a completed provider response may
+// clear the node router's local block for p. The caller must hold e.provMu so
+// that an OpenDesign 429 cannot establish its edge block and router block
+// between this check and the router clear. Only a 2xx on a provider that is
+// not currently blocked or cooling proves recovery; an in-flight success that
+// started before an OpenDesign 429 must not clear the five-hour block set by
+// that 429.
+func (e *Edge) localBlockClearableLocked(p *providerRuntime, now time.Time) bool {
+	if p == nil {
+		return false
+	}
+	if p.cfg.Name == OpenDesignProviderName && p.odBlocked {
+		return false
+	}
+	if now.Before(p.cooldownUntil) {
+		return false
+	}
+	if p.cfg.Name != OpenDesignProviderName && e.providerWeeklyFullLocked(p, now) {
+		return false
+	}
+	return true
 }
 
 // providerReasonLocked returns why a provider cannot serve right now, or "".
@@ -394,7 +421,11 @@ func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold 
 		for i, p := range e.providers {
 			r := eff[i]
 			if r == "" {
-				r = reasonUnavailable
+				if hintUnavailable {
+					r = reasonHintUnavailable
+				} else {
+					r = reasonUnavailable
+				}
 			}
 			info.unavailable = append(info.unavailable, providerSkip{name: p.cfg.Name, reason: r})
 		}
@@ -589,7 +620,7 @@ func (e *Edge) recordRateLimit(p *providerRuntime, header http.Header) time.Time
 }
 
 // recordQuotaLimit marks a provider cooling after an upstream HTTP 402
-// (allowance or Token Plan exhausted). A valid Retry-After delays the cooldown;
+// allowance or wallet balance error. A valid Retry-After delays the cooldown;
 // otherwise the provider's configured cooldown applies.
 func (e *Edge) recordQuotaLimit(p *providerRuntime, header http.Header) time.Time {
 	now := e.nowTime()

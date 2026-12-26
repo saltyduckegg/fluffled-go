@@ -175,10 +175,10 @@ func TestProviderHintServeLocalRuntimeAndStickiness(t *testing.T) {
 		t.Fatalf("hub affinity for od session = %q", affOD)
 	}
 	ps := r.hub.hub.PlacementStatus()
-	if ps == nil || ps.Rule != "90/10" || ps.Branch != "open-design" || ps.ProviderAccount != "laptop/open-design" || ps.ProviderHint != "open-design" {
+	if ps == nil || ps.Rule != placementRuleOpenDesign || ps.Branch != "open-design" || ps.ProviderAccount != "laptop/open-design" || ps.ProviderHint != "open-design" {
 		t.Fatalf("hub placement status = %+v", ps)
 	}
-	for _, want := range []string{"rule=90/10", "provider=opencode-go", "hint=opencode-go", "provider=open-design", "hint=open-design"} {
+	for _, want := range []string{"rule=time-share", "provider=opencode-go", "hint=opencode-go", "provider=open-design", "hint=open-design"} {
 		if !strings.Contains(logs.String(), want) {
 			t.Fatalf("logs missing %q: %s", want, logs.String())
 		}
@@ -355,7 +355,7 @@ func TestHubOwnEdgeProviderHint(t *testing.T) {
 	if got.auth != "Bearer sk-hub-oc-key" || !strings.Contains(string(got.body), `"model":"oc-model"`) {
 		t.Fatalf("hub own opencode request = %s %s", got.auth, got.body)
 	}
-	for _, want := range []string{"hub-own/opencode-go", "provider=opencode-go", "hint=opencode-go", "rule=90/10"} {
+	for _, want := range []string{"hub-own/opencode-go", "provider=opencode-go", "hint=opencode-go", "rule=time-share"} {
 		if !strings.Contains(logs.String(), want) {
 			t.Fatalf("logs missing %q: %s", want, logs.String())
 		}

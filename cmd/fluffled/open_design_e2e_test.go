@@ -234,7 +234,8 @@ func tailString(s string, n int) string {
 
 // TestDaemonOpenDesignPlacementAndProbeEndToEnd runs two hubs, a multi-provider
 // laptop node and a legacy node-c over loopback with fake upstreams. It proves
-// the 90/10 new-session placement, laptop/opencode-go as an independent hinted
+// the time-share new-session placement (both shares configured to 0.90 for a
+// wall-clock-independent distribution), laptop/opencode-go as an independent hinted
 // candidate, a 429 -> shared 5h-style block -> failed probe -> next probe 5h
 // later (configured short) -> successful probe -> 90% resumption, probe dedup
 // across hubs, and no key leakage in logs, status or control messages.
@@ -317,6 +318,7 @@ func TestDaemonOpenDesignPlacementAndProbeEndToEnd(t *testing.T) {
 		"hub_placement_state_file": filepath.Join(hubADir, "placement.jsonl"),
 		"status_refresh_seconds":   1, "status_max_age_seconds": 60,
 		"open_design_block_seconds": 2, "open_design_probe_timeout_seconds": 1,
+		"open_design_peak_share": 0.90, "open_design_offpeak_share": 0.90,
 		"client_identity": map[string]any{"mode": "off"}, "network": map[string]any{"family": "auto"},
 		"providers": []map[string]any{hubAProvider},
 		"peers": []map[string]any{
@@ -333,6 +335,7 @@ func TestDaemonOpenDesignPlacementAndProbeEndToEnd(t *testing.T) {
 		"hub_placement_state_file": filepath.Join(hubBDir, "placement.jsonl"),
 		"status_refresh_seconds":   1, "status_max_age_seconds": 60,
 		"open_design_block_seconds": 2, "open_design_probe_timeout_seconds": 1,
+		"open_design_peak_share": 0.90, "open_design_offpeak_share": 0.90,
 		"client_identity": map[string]any{"mode": "off"}, "network": map[string]any{"family": "auto"},
 		"providers": []map[string]any{hubBProvider},
 		"peers": []map[string]any{
@@ -347,6 +350,7 @@ func TestDaemonOpenDesignPlacementAndProbeEndToEnd(t *testing.T) {
 		"session_state_file":     filepath.Join(dir, "laptop-session-state.jsonl"),
 		"status_refresh_seconds": 1, "status_max_age_seconds": 60,
 		"open_design_block_seconds": 2, "open_design_probe_timeout_seconds": 1,
+		"open_design_peak_share": 0.90, "open_design_offpeak_share": 0.90,
 		"client_identity": map[string]any{"mode": "off"}, "network": map[string]any{"family": "auto"},
 		"providers": []map[string]any{
 			{
@@ -440,8 +444,8 @@ func TestDaemonOpenDesignPlacementAndProbeEndToEnd(t *testing.T) {
 	// Let the first hub status fetch populate placement caches.
 	time.Sleep(100 * time.Millisecond)
 
-	// Phase 1: 90/10 new-session distribution with laptop/opencode-go as an
-	// independent hinted candidate.
+	// Phase 1: time-share new-session distribution with laptop/opencode-go as an
+	// independent hinted candidate (both shares configured to 0.90).
 	const baselineN = 150
 	for i := 0; i < baselineN; i++ {
 		session := fmt.Sprintf("e2e-placement-%03d", i)
@@ -718,11 +722,11 @@ func TestDaemonOpenDesignPlacementAndProbeEndToEnd(t *testing.T) {
 				t.Fatalf("%s status missing openDesign/placement: %v", d.name, v)
 			}
 			pl, _ := v["placement"].(map[string]any)
-			if pl["rule"] != "90/10" || pl["providerAccount"] == "" {
+			if pl["rule"] != "time-share" || pl["providerAccount"] == "" {
 				t.Fatalf("%s placement status = %v", d.name, pl)
 			}
 			logText := d.logs.String()
-			for _, want := range []string{"rule=90/10", "open-design blocked"} {
+			for _, want := range []string{"rule=time-share", "open-design blocked"} {
 				if !strings.Contains(logText, want) {
 					t.Fatalf("%s logs missing %q", d.name, want)
 				}
@@ -731,7 +735,7 @@ func TestDaemonOpenDesignPlacementAndProbeEndToEnd(t *testing.T) {
 	}
 	allLogs := hubA.logs.String() + hubB.logs.String() + laptop.logs.String() + nodeC.logs.String()
 	for _, want := range []string{
-		"rule=90/10", "provider=open-design", "hint=open-design", "hint=opencode-go",
+		"rule=time-share", "provider=open-design", "hint=open-design", "hint=opencode-go",
 		"open-design blocked", "open-design probe result=failed", "open-design probe result=success",
 	} {
 		if !strings.Contains(allLogs, want) {

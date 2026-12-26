@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trinity 日志与限额监控</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #10161e;
+    --panel2: #141c26;
+    --border: #1f2a37;
+    --fg: #cbd5e1;
+    --muted: #7c8a9c;
+    --green: #34d399;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --blue: #60a5fa;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column;
+    background: var(--bg); color: var(--fg);
+    font-family: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+    font-size: 12.5px;
+  }
+  header {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .brand h1 { font-size: 14px; margin: 0; font-weight: 600; letter-spacing: .02em; }
+  #connDot { width: 9px; height: 9px; border-radius: 50%; background: var(--amber); display: inline-block; }
+  #connDot.on { background: var(--green); box-shadow: 0 0 6px rgba(52,211,153,.7); }
+  #connDot.off { background: var(--red); box-shadow: 0 0 6px rgba(239,68,68,.7); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+  button.act {
+    background: var(--panel2); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 9px; cursor: pointer; font: inherit;
+  }
+  button.act:hover { border-color: #34465a; }
+
+  #quotaPanel {
+    background: #0e141c; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; max-height: 44vh;
+  }
+  #quotaPanel.hidden { display: none; }
+  .placements {
+    display: flex; gap: 6px; flex-wrap: wrap; padding: 6px 12px;
+    border-bottom: 1px solid var(--border); background: var(--panel);
+    overflow-x: auto;
+  }
+  .plchip {
+    font-size: 11px; color: #a8b6c8; background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 999px; padding: 2px 9px; white-space: nowrap;
+  }
+  .plchip b { color: #dbe6f3; font-weight: 600; }
+  .legend {
+    padding: 3px 12px; font-size: 11px; color: var(--muted);
+    background: #0c1219; border-bottom: 1px solid var(--border);
+  }
+  .tableWrap { overflow: auto; }
+  table { border-collapse: collapse; width: 100%; min-width: 920px; }
+  th, td {
+    text-align: left; padding: 5px 10px; border-bottom: 1px solid #18222e;
+    white-space: nowrap; vertical-align: middle;
+  }
+  th {
+    position: sticky; top: 0; background: var(--panel); color: var(--muted);
+    font-weight: 600; font-size: 11px; z-index: 1;
+  }
+  tbody tr:hover { background: rgba(255,255,255,.025); }
+  .acct { font-weight: 600; color: #e2e8f0; }
+  .acct small { color: var(--muted); font-weight: 400; }
+  .pill {
+    display: inline-block; font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+    background: #1d2a3a; color: #9fb1c6;
+  }
+  .pill.active { background: rgba(52,211,153,.16); color: #7ee7bf; }
+  .pill.blocked { background: rgba(239,68,68,.2); color: #ff9d9d; }
+  .pill.cooling { background: rgba(245,158,11,.18); color: #f5c97a; }
+  .pill.bad { background: rgba(239,68,68,.12); color: #ffb4b4; }
+  .pct { display: inline-flex; align-items: center; gap: 6px; }
+  .pct .bar { display: inline-block; width: 44px; height: 5px; border-radius: 3px; background: #1c2735; overflow: hidden; }
+  .pct .bar i { display: block; height: 100%; background: var(--green); }
+  .pct .bar i.warn { background: var(--amber); }
+  .pct .bar i.hot { background: var(--red); }
+  .pct.hot { color: #ff9e9e; }
+  .pct.warn { color: #f3c677; }
+  .score { color: #a5c4e8; }
+  .score b { color: #dbeafe; font-weight: 600; }
+
+  nav.tabs {
+    display: flex; gap: 4px; padding: 6px 14px 0; background: var(--panel);
+    border-bottom: 1px solid var(--border); overflow-x: auto;
+  }
+  .tab {
+    display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;
+    padding: 7px 14px; border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0;
+    color: var(--muted); background: transparent; font: inherit; white-space: nowrap;
+  }
+  .tab:hover { color: var(--fg); background: rgba(255,255,255,.03); }
+  .tab.active { color: var(--fg); background: var(--bg); border-color: var(--border); position: relative; top: 1px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); display: inline-block; flex: none; }
+  .dot.up { background: var(--green); }
+  .dot.down { background: var(--red); }
+  .dot.connecting { background: var(--amber); animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .badge {
+    font-size: 11px; padding: 1px 7px; border-radius: 999px; background: #1d2a3a; color: #9fb1c6;
+  }
+  .badge.bad { background: rgba(239,68,68,.2); color: #ff9d9d; }
+  .badge.warn { background: rgba(245,158,11,.16); color: #f3c677; }
+  .toolbar {
+    display: flex; align-items: center; gap: 12px; padding: 7px 14px;
+    background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  #filter {
+    flex: 1 1 260px; max-width: 460px; padding: 5px 10px; border-radius: 6px;
+    border: 1px solid var(--border); background: #0a0f15; color: var(--fg);
+    font: inherit; outline: none;
+  }
+  #filter:focus { border-color: #2f4a6b; }
+  .chk { display: flex; align-items: center; gap: 5px; color: #a8b6c8; cursor: pointer; white-space: nowrap; }
+  #stats { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  main { flex: 1; min-height: 140px; overflow-y: auto; padding: 6px 0 24px; background: var(--bg); }
+  .line {
+    padding: 1px 14px 1px 11px; white-space: pre-wrap; word-break: break-word;
+    border-left: 3px solid transparent; color: #b9c7d8; line-height: 1.5;
+  }
+  .line.lv1 { color: #f1c470; background: rgba(245,158,11,.07); border-left-color: var(--amber); }
+  .line.lv2 { color: #ff9e9e; background: rgba(239,68,68,.11); border-left-color: var(--red); }
+  .empty { color: var(--muted); padding: 24px 18px; text-align: center; }
+  #banner {
+    display: none; padding: 7px 16px; background: rgba(239,68,68,.16); color: #ffb4b4;
+    border-bottom: 1px solid rgba(239,68,68,.35); font-size: 12px;
+  }
+  #banner.show { display: block; }
+  @media (max-width: 720px) {
+    header { gap: 6px 10px; padding: 6px 10px; }
+    .brand h1 { font-size: 13px; }
+    nav.tabs { padding: 6px 8px 0; flex-wrap: wrap; overflow-x: visible; gap: 2px 4px; }
+    .tab { padding: 6px 10px; }
+    .toolbar { padding: 6px 10px; gap: 8px; }
+    #filter { flex-basis: 100%; max-width: none; }
+    .line { padding: 1px 9px 1px 6px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="connDot"></span>
+    <h1>Trinity 日志与限额监控</h1>
+    <span id="connText" class="muted">连接中…</span>
+  </div>
+  <span id="quotaMeta" class="muted"></span>
+  <span class="spacer"></span>
+  <button class="act" id="toggleQuota">收起限额面板</button>
+</header>
+<section id="quotaPanel">
+  <div class="placements" id="placements"></div>
+  <div class="legend">open-design 无公开用量接口，限额显示 —（以 429 后的 5h 封禁/探活状态为准）；管理隧道不可达的节点，其月限额与 pace 取自 hub 最近放置日志。</div>
+  <div class="tableWrap">
+    <table id="quotaTable">
+      <thead>
+        <tr>
+          <th>节点 / 供应商</th>
+          <th>状态</th>
+          <th>5h 限额</th><th>5h 重置</th>
+          <th>周限额</th><th>周重置</th>
+          <th>月限额</th><th>月重置</th>
+          <th>投任务时倾向打分</th>
+          <th>最近探查</th>
+        </tr>
+      </thead>
+      <tbody id="quotaBody"><tr><td colspan="10" class="empty">等待 /status 探查…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+<div id="banner">与监控服务的连接已断开，正在自动重连…（若一直如此，说明本地监控进程已退出，需要重新启动）</div>
+<nav class="tabs" id="tabs"></nav>
+<div class="toolbar">
+  <input id="filter" placeholder="过滤：空格分隔多个关键词（不区分大小写）" autocomplete="off" spellcheck="false">
+  <label class="chk"><input type="checkbox" id="onlyBad"> 只看异常</label>
+  <label class="chk"><input type="checkbox" id="follow" checked> 自动滚动</label>
+  <span class="spacer"></span>
+  <span id="stats"></span>
+  <button class="act" id="clearBtn" title="只清空当前视图，不影响日志文件">清空视图</button>
+</div>
+<main id="log"><div class="empty">等待日志…</div></main>
+
+<script>
+(() => {
+  const MAX_LINES = 2500;
+  const KEYS = ["node", "huba", "hubb"];
+  const RE_BAD = /->\s*50[23]\b|\bHTTP 50[23]\b|session account is unavailable|fail-closed|panic:|fatal error/i;
+  const RE_WARN = /\berror\b|\bfailed\b|deadline exceeded|keepalive|EOF\b|connection refused|reset by peer|\bblocked\b|cannot be continued|unreachable|rejoining|connection closed|timeout/i;
+  const RE_OK = /->\s*200\b|answered 200\b/;
+
+  const state = {
+    active: "node",
+    nodeLog: "",
+    sources: {},
+    rows: [],
+    placements: [],
+    quotaAt: 0,
+  };
+  for (const k of KEYS) state.sources[k] = { label: k, state: "connecting", detail: "", entries: [], bad: 0, warn: 0 };
+  state.sources.node.label = "laptop node";
+
+  const $ = (id) => document.getElementById(id);
+  const logEl = $("log"), tabsEl = $("tabs"), filterEl = $("filter"), onlyBadEl = $("onlyBad");
+  const followEl = $("follow"), statsEl = $("stats"), clearBtn = $("clearBtn");
+  const connDot = $("connDot"), connText = $("connText"), banner = $("banner");
+  const quotaBody = $("quotaBody"), placementsEl = $("placements"), quotaMeta = $("quotaMeta"), quotaPanel = $("quotaPanel");
+  const toggleQuota = $("toggleQuota");
+
+  const bjDate = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+  const bjTime = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  });
+  function fmtDate(iso) {
+    if (!iso || String(iso).startsWith("0001-")) return "—";
+    const d = new Date(iso);
+    return isNaN(d) ? "—" : bjDate.format(d);
+  }
+  function fmtTime(iso) {
+    if (!iso || String(iso).startsWith("0001-")) return "—";
+    const d = new Date(iso);
+    return isNaN(d) ? "—" : bjTime.format(d);
+  }
+  function levelOf(line) {
+    if (RE_BAD.test(line)) return 2;
+    if (RE_WARN.test(line)) return 1;
+    return 0;
+  }
+
+  function cell(text, cls) {
+    const td = document.createElement("td");
+    if (cls) td.className = cls;
+    td.textContent = text;
+    return td;
+  }
+  function pctCell(w) {
+    const td = document.createElement("td");
+    if (!w) { td.textContent = "—"; td.className = "muted"; return td; }
+    const wrap = document.createElement("span");
+    wrap.className = "pct" + (w.pct >= 90 ? " hot" : w.pct >= 70 ? " warn" : "");
+    const val = document.createElement("span");
+    val.textContent = w.pct + "%";
+    const bar = document.createElement("span");
+    bar.className = "bar";
+    const fill = document.createElement("i");
+    fill.style.width = Math.min(100, Math.max(0, w.pct)) + "%";
+    if (w.pct >= 90) fill.className = "hot";
+    else if (w.pct >= 70) fill.className = "warn";
+    bar.appendChild(fill);
+    wrap.appendChild(val);
+    wrap.appendChild(bar);
+    td.appendChild(wrap);
+    if (w.status && w.status !== "ok") td.title = "window status: " + w.status;
+    return td;
+  }
+  function scoreCell(score) {
+    const td = document.createElement("td");
+    if (!score) { td.textContent = "—"; td.className = "muted"; return td; }
+    const parts = [];
+    if (typeof score.pace === "number") parts.push("pace " + score.pace.toFixed(4));
+    if (typeof score.weight === "number") parts.push("weight " + score.weight.toFixed(4));
+    if (typeof score.share === "number") parts.push("share " + score.share + "%");
+    if (score.rule === "time-share" && score.window) parts.push("time-share " + score.window);
+    if (!parts.length) { td.textContent = "—"; td.className = "muted"; return td; }
+    const span = document.createElement("span");
+    span.className = "score";
+    span.textContent = (score.fromRule ? "按规则 " : "") + parts.join(" · ");
+    if (score.reason) span.title = score.reason;
+    td.appendChild(span);
+    return td;
+  }
+
+  function renderQuotas() {
+    quotaMeta.textContent = state.quotaAt
+      ? `限额探查 ${fmtTime(new Date(state.quotaAt).toISOString())}（北京时间）`
+      : "等待 /status 探查…";
+    placementsEl.textContent = "";
+    const order = {};
+    (state.placements || []).forEach((p, i) => { order[p.node] = p; });
+    for (const p of Object.values(order)) {
+      const chip = document.createElement("span");
+      chip.className = "plchip";
+      const b = document.createElement("b");
+      b.textContent = p.node + " → " + (p.providerAccount || p.selected || "—");
+      chip.appendChild(b);
+      chip.appendChild(document.createTextNode(" · " + (p.reason || p.rule || "") + " · " + fmtTime(p.at)));
+      chip.title = p.reason || "";
+      placementsEl.appendChild(chip);
+    }
+    if (!placementsEl.childNodes.length) {
+      const chip = document.createElement("span");
+      chip.className = "plchip muted";
+      chip.textContent = "尚无 hub 放置决策";
+      placementsEl.appendChild(chip);
+    }
+
+    quotaBody.textContent = "";
+    if (!state.rows.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 10;
+      td.className = "empty";
+      td.textContent = "等待 /status 探查…";
+      tr.appendChild(td);
+      quotaBody.appendChild(tr);
+      return;
+    }
+    for (const r of state.rows) {
+      const tr = document.createElement("tr");
+      const acct = cell(r.node + " / " + r.provider, "acct");
+      if (r.model || r.fromLog) {
+        const small = document.createElement("small");
+        small.textContent = (r.model ? " " + r.model : "") + (r.fromLog ? " (放置日志)" : "");
+        acct.appendChild(small);
+      }
+      tr.appendChild(acct);
+
+      let pill = "可用", pillCls = "pill";
+      if (r.blocked || (r.odProbe && r.odProbe.blocked)) { pill = "封禁"; pillCls = "pill blocked"; }
+      else if (r.cooling) { pill = "冷却"; pillCls = "pill cooling"; }
+      else if (!r.usable) { pill = "不可用"; pillCls = "pill bad"; }
+      else if (r.odProbe && r.odProbe.lastProbeResult === "success") { pill = "探活成功"; pillCls = "pill active"; }
+      else if (r.active) { pill = "在用"; pillCls = "pill active"; }
+      const statusTd = cell(pill, pillCls);
+      if (r.odProbe) {
+        const od = r.odProbe;
+        statusTd.title = `blocked=${!!od.blocked} blockedUntil=${od.blockedUntil || "—"} lastProbe=${od.lastProbeResult || "—"} lastProbeAt=${od.lastProbeAt || "—"} recoveredAt=${od.recoveredAt || "—"}`;
+      } else if (r.reason) statusTd.title = r.reason;
+      tr.appendChild(statusTd);
+
+      tr.appendChild(pctCell(r.rolling));
+      tr.appendChild(cell(fmtDate(r.rolling && r.rolling.resetsAt), "muted"));
+      tr.appendChild(pctCell(r.weekly));
+      tr.appendChild(cell(fmtDate(r.weekly && r.weekly.resetsAt), "muted"));
+      tr.appendChild(pctCell(r.monthly));
+      tr.appendChild(cell(fmtDate(r.monthly && r.monthly.resetsAt), "muted"));
+      tr.appendChild(scoreCell(r.score));
+      tr.appendChild(cell(fmtTime(r.fetchedAt), "muted"));
+      quotaBody.appendChild(tr);
+    }
+  }
+
+  function terms() { return filterEl.value.trim().toLowerCase().split(/\s+/).filter(Boolean); }
+  function lineNode(entry) {
+    const div = document.createElement("div");
+    div.className = "line" + (entry.lv === 2 ? " lv2" : entry.lv === 1 ? " lv1" : "");
+    if (entry.lv === 0 && RE_OK.test(entry.t)) div.style.color = "#7fae9b";
+    div.textContent = entry.t;
+    return div;
+  }
+  function scrollToBottom() { if (followEl.checked) logEl.scrollTop = logEl.scrollHeight; }
+
+  function rebuild() {
+    logEl.textContent = "";
+    const src = state.sources[state.active];
+    const q = terms();
+    let shown = 0;
+    const frag = document.createDocumentFragment();
+    for (const e of src.entries) {
+      if (onlyBadEl.checked && e.lv === 0) continue;
+      if (q.length) {
+        const lower = e.t.toLowerCase();
+        let ok = true;
+        for (const term of q) if (!lower.includes(term)) { ok = false; break; }
+        if (!ok) continue;
+      }
+      frag.appendChild(lineNode(e));
+      shown++;
+      if (shown >= MAX_LINES) break;
+    }
+    if (shown === 0) {
+      const d = document.createElement("div");
+      d.className = "empty";
+      d.textContent = src.entries.length === 0 ? "等待日志…" : "没有符合当前过滤条件的行";
+      logEl.appendChild(d);
+    } else {
+      logEl.appendChild(frag);
+      scrollToBottom();
+    }
+    renderStats();
+  }
+
+  function appendEntries(src, entries) {
+    const isActive = state.active === src;
+    const q = terms();
+    const frag = isActive ? document.createDocumentFragment() : null;
+    for (const e of entries) {
+      if (e.lv === 2) state.sources[src].bad++;
+      else if (e.lv === 1) state.sources[src].warn++;
+      if (!isActive) continue;
+      let ok = true;
+      if (onlyBadEl.checked && e.lv === 0) ok = false;
+      if (ok && q.length) {
+        const lower = e.t.toLowerCase();
+        for (const term of q) if (!lower.includes(term)) { ok = false; break; }
+      }
+      if (!ok) continue;
+      if (logEl.querySelector(".empty")) logEl.textContent = "";
+      frag.appendChild(lineNode(e));
+    }
+    if (isActive && frag.childNodes.length) {
+      logEl.appendChild(frag);
+      while (logEl.childNodes.length > MAX_LINES) logEl.removeChild(logEl.firstChild);
+      scrollToBottom();
+    }
+    renderStats();
+  }
+  function addLines(src, lines) {
+    const s = state.sources[src];
+    if (!s) return;
+    const entries = lines.map((t) => ({ t, lv: levelOf(t) }));
+    s.entries.push(...entries);
+    if (s.entries.length > MAX_LINES) {
+      const drop = s.entries.splice(0, s.entries.length - MAX_LINES);
+      for (const e of drop) { if (e.lv === 2) s.bad = Math.max(0, s.bad - 1); else if (e.lv === 1) s.warn = Math.max(0, s.warn - 1); }
+    }
+    appendEntries(src, entries);
+  }
+  function replaceLines(src, lines) {
+    const s = state.sources[src];
+    if (!s) return;
+    s.entries = lines.map((t) => ({ t, lv: levelOf(t) }));
+    s.bad = 0; s.warn = 0;
+    for (const e of s.entries) { if (e.lv === 2) s.bad++; else if (e.lv === 1) s.warn++; }
+    if (state.active === src) rebuild(); else renderTabs();
+  }
+
+  function renderTabs() {
+    tabsEl.textContent = "";
+    for (const k of KEYS) {
+      const s = state.sources[k];
+      const btn = document.createElement("button");
+      btn.className = "tab" + (state.active === k ? " active" : "");
+      btn.title = s.detail || s.label;
+      const dot = document.createElement("span");
+      dot.className = "dot " + s.state;
+      const name = document.createElement("span");
+      name.textContent = s.label;
+      btn.appendChild(dot);
+      btn.appendChild(name);
+      if (s.bad > 0) {
+        const b = document.createElement("span");
+        b.className = "badge bad";
+        b.textContent = s.bad + " 异常";
+        btn.appendChild(b);
+      } else if (s.warn > 0) {
+        const b = document.createElement("span");
+        b.className = "badge warn";
+        b.textContent = s.warn + " 警告";
+        btn.appendChild(b);
+      }
+      btn.onclick = () => { if (state.active !== k) { state.active = k; renderTabs(); rebuild(); } };
+      tabsEl.appendChild(btn);
+    }
+  }
+  function renderStats() {
+    const s = state.sources[state.active];
+    const detail = s.detail ? " · " + s.detail : "";
+    statsEl.textContent = `${s.label} · ${s.entries.length} 行` + (s.state === "up" ? detail : ` · ${s.state === "down" ? "断开" : "连接中"}${detail}`);
+  }
+
+  filterEl.addEventListener("input", rebuild);
+  onlyBadEl.addEventListener("change", rebuild);
+  clearBtn.addEventListener("click", () => {
+    const s = state.sources[state.active];
+    s.entries = []; s.bad = 0; s.warn = 0;
+    renderTabs(); rebuild();
+  });
+  toggleQuota.addEventListener("click", () => {
+    const hidden = quotaPanel.classList.toggle("hidden");
+    toggleQuota.textContent = hidden ? "展开限额面板" : "收起限额面板";
+  });
+  logEl.addEventListener("wheel", (ev) => {
+    if (ev.deltaY < 0 && followEl.checked) followEl.checked = false;
+  }, { passive: true });
+
+  let es = null;
+  let retryTimer = null;
+  function connect() {
+    if (es) { try { es.close(); } catch {} }
+    es = new EventSource("/api/stream");
+    es.onopen = () => {
+      connDot.className = "on"; connText.textContent = "实时";
+      banner.classList.remove("show");
+    };
+    es.onerror = () => {
+      connDot.className = "off"; connText.textContent = "重连中…";
+      banner.classList.add("show");
+      if (es && es.readyState === 2) {
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(connect, 3000);
+      }
+    };
+    es.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "hello") {
+        state.nodeLog = msg.nodeLog || "";
+        for (const k of KEYS) {
+          const s = state.sources[k];
+          const h = msg.sources && msg.sources[k];
+          if (!h) continue;
+          s.label = h.label || s.label;
+          s.state = h.state || "connecting";
+          s.detail = h.detail || "";
+          s.entries = (h.lines || []).map((t) => ({ t, lv: levelOf(t) }));
+          s.bad = 0; s.warn = 0;
+          for (const e of s.entries) { if (e.lv === 2) s.bad++; else if (e.lv === 1) s.warn++; }
+        }
+        state.rows = msg.rows || [];
+        state.placements = msg.placements || [];
+        state.quotaAt = msg.at || 0;
+        renderTabs(); rebuild(); renderQuotas();
+      } else if (msg.type === "lines") {
+        addLines(msg.src, msg.lines || []);
+        renderTabs();
+      } else if (msg.type === "snapshot") {
+        replaceLines(msg.src, msg.lines || []);
+        renderTabs();
+      } else if (msg.type === "reset") {
+        replaceLines(msg.src, []);
+        renderTabs();
+      } else if (msg.type === "conn") {
+        const s = state.sources[msg.src];
+        if (!s) return;
+        s.state = msg.state; s.detail = msg.detail || "";
+        renderTabs(); renderStats();
+      } else if (msg.type === "quotas") {
+        state.rows = msg.rows || [];
+        state.placements = msg.placements || [];
+        state.quotaAt = msg.at || 0;
+        renderQuotas();
+      }
+    };
+  }
+
+  renderTabs();
+  rebuild();
+  renderQuotas();
+  connect();
+})();
+</script>
+</body>
+</html>
