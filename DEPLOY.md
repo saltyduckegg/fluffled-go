@@ -356,9 +356,10 @@ How selection behaves:
    last/only provider returned the 429 or 402, that response is passed through
    after recording the cooldown. A pre-connect transport failure also moves to
    the next usable provider.
-- **OpenDesign limit classification.** For `open-design`, 429/400 responses are
-  classified from the inference status, headers and a bounded body prefix (no
-  console/session calls, no local 7-day quota math). Short-term/concurrency
+- **OpenDesign limit classification.** For `open-design`, 429/400 responses on
+  real inference traffic are classified from the inference status, headers and a
+  bounded body prefix (no console/session calls, no local 7-day quota math).
+  Short-term/concurrency
   limits (`rate_limit_error`, burst/concurrency wording, or unknown/empty
   bodies) only cool and fall back, never long-block, even with a long
   `Retry-After`. Explicit window/quota-exhaustion signals (`model_window_limit`,
@@ -428,16 +429,17 @@ shares can be set in the hub configuration (values in `(0, 1]`). When
 OpenDesign is blocked or absent, placement is 100% the original non-OpenDesign
 pool. Local fallback after a peer failure uses the same time-share rule.
 
-An OpenDesign window/quota-exhaustion `429` or `400` blocks that provider
-account (`node/open-design`) until the effective deadline: a valid `Retry-After`
-header (delta-seconds or HTTP-date), else a body `retryAt`/`retry_at` RFC3339
-timestamp, else `open_design_block_seconds` (default 18000 / five hours). A
-positive upstream wait is honored exactly even when shorter than five hours;
-the same request still transparently retries the next provider, and the
-last/only provider's 400 window response is passed through as upstream 400
-after recording the block. A short-term or concurrency `429` (for example
-`rate_limit_error`, burst/concurrency wording, or an unknown/empty body) only
-cools the provider and falls back without blocking it. Other OpenDesign
+An OpenDesign window/quota-exhaustion `429` or `400` on real inference traffic
+blocks that provider account (`node/open-design`) until the effective deadline:
+a valid `Retry-After` header (delta-seconds or HTTP-date), else a body
+`retryAt`/`retry_at` RFC3339 timestamp, else `open_design_block_seconds`
+(default 18000 / five hours). A positive upstream wait is honored exactly even
+when shorter than five hours; the same request still transparently retries the
+next provider, and the last/only provider's 400 window response is passed
+through as upstream 400 after recording the block. A short-term or concurrency
+`429` on real inference traffic (for example `rate_limit_error`,
+burst/concurrency wording, or an unknown/empty body) only cools the provider and
+falls back without blocking it. Other OpenDesign
 accounts on other nodes or the hub stay independent and usable according to
 their own state. Hubs promptly receive the window-exhaustion block report with
 the effective deadline, stop assigning the blocked account for new sessions,
@@ -454,7 +456,8 @@ OpenDesign's own base URL, path prefix, model, auth, extra headers and key file
 in an ephemeral probe session that does not touch client stickiness. A 2xx
 from a probe claimed against the current block clears the block and resumes
 time-share placement; a result from an older block generation is discarded so
-it cannot clear a newer block. Any non-2xx, transport error or timeout keeps it
+it cannot clear a newer block. A probe response's own body and `Retry-After` are
+not classified: any non-2xx, transport error or timeout keeps it
 blocked and schedules the next probe one block interval after the failed probe
 completes. `open_design_probe_timeout_seconds` bounds the probe (default 10).
 OpenDesign block state is not persisted across a simultaneous full-cluster

@@ -632,17 +632,19 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				cooldownUntil := e.recordCooldownAt(p, cooldownWait, now, "rate_limited", "rate limited (HTTP 429)")
 				if e.anyOtherProviderUsable(tried) {
 					// Classify from a bounded, time-limited prefix so a large or
-					// stalled body cannot delay the retry; the peeked prefix is
-					// kept in front of the body for any later pass-through.
+					// stalled body cannot delay the retry; the peeked raw prefix is
+					// kept in front of the body for any later pass-through, and a
+					// gzip-compressed body is decoded for classification and logs.
 					bodyPrefix := peekResponseBody(resp, openDesignLimitBodyCap, openDesignBodyPeekLimit, cancelAttempt)
-					decision := classifyOpenDesignLimit(resp.StatusCode, bodyPrefix, now)
+					inspectBody := plainLimitBody(bodyPrefix, resp.Header)
+					decision := classifyOpenDesignLimit(resp.StatusCode, inspectBody, now)
 					if decision.Window {
 						blockWait, _ := resolveOpenDesignBlockWait(retryWait, retryOK, decision.RetryAt, now, e.openDesignBlockDuration())
 						blockUntil := e.markOpenDesignBlocked(p, now, blockWait)
 						od429Blocked = true
-						e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, bodyPrefix, decision, now, blockWait, blockUntil, cooldownWait, cooldownUntil)
+						e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, inspectBody, decision, now, blockWait, blockUntil, cooldownWait, cooldownUntil)
 					} else {
-						e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, bodyPrefix, decision, now, 0, time.Time{}, cooldownWait, cooldownUntil)
+						e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, inspectBody, decision, now, 0, time.Time{}, cooldownWait, cooldownUntil)
 					}
 					if pending != nil {
 						pending.close()
@@ -657,14 +659,15 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					pending = nil
 				}
 				fail := captureLast429(p, resp, cancelAttempt)
-				decision := classifyOpenDesignLimit(resp.StatusCode, fail.body, now)
+				inspectBody := plainLimitBody(fail.body, resp.Header)
+				decision := classifyOpenDesignLimit(resp.StatusCode, inspectBody, now)
 				if decision.Window {
 					blockWait, _ := resolveOpenDesignBlockWait(retryWait, retryOK, decision.RetryAt, now, e.openDesignBlockDuration())
 					blockUntil := e.markOpenDesignBlocked(p, now, blockWait)
 					od429Blocked = true
-					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, fail.body, decision, now, blockWait, blockUntil, cooldownWait, cooldownUntil)
+					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, inspectBody, decision, now, blockWait, blockUntil, cooldownWait, cooldownUntil)
 				} else {
-					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, fail.body, decision, now, 0, time.Time{}, cooldownWait, cooldownUntil)
+					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, inspectBody, decision, now, 0, time.Time{}, cooldownWait, cooldownUntil)
 				}
 				e.finish429(w, r, body, wantServedBy, servedByID, sid, conversation, subagent, fwd, fail)
 				return
@@ -696,7 +699,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if p.cfg.Name == OpenDesignProviderName {
 				now := e.nowTime()
 				bodyPrefix := peekResponseBody(resp, openDesignLimitBodyCap, openDesignBodyPeekLimit, cancelAttempt)
-				decision := classifyOpenDesignLimit(resp.StatusCode, bodyPrefix, now)
+				inspectBody := plainLimitBody(bodyPrefix, resp.Header)
+				decision := classifyOpenDesignLimit(resp.StatusCode, inspectBody, now)
 				if decision.Window {
 					retryRaw := resp.Header.Get("Retry-After")
 					retryWait, retryOK := parseRetryAfter(retryRaw, now)
@@ -708,7 +712,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					blockWait, _ := resolveOpenDesignBlockWait(retryWait, retryOK, decision.RetryAt, now, e.openDesignBlockDuration())
 					blockUntil := e.markOpenDesignBlocked(p, now, blockWait)
 					od429Blocked = true
-					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, bodyPrefix, decision, now, blockWait, blockUntil, cooldownWait, cooldownUntil)
+					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, inspectBody, decision, now, blockWait, blockUntil, cooldownWait, cooldownUntil)
 					if e.anyOtherProviderUsable(tried) {
 						_ = resp.Body.Close()
 						cancelAttempt()
@@ -718,10 +722,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					// Retry-After) through below after recording block+cooldown.
 					windowPassThrough = true
 				} else {
-					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, bodyPrefix, decision, now, 0, time.Time{}, 0, time.Time{})
-					if isProviderInvalidRequest(bodyPrefix) {
+					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, inspectBody, decision, now, 0, time.Time{}, 0, time.Time{})
+					// The classification peek sees only the bounded prefix, so a
+					// provider invalid-request wrapper whose marker sits past it
+					// would be missed. Read a larger bounded prefix for that check
+					// alone (same peek timeout, fixed memory, raw prefix restored
+					// for pass-through) instead of an unbounded read.
+					invalidBody := inspectBody
+					if len(bodyPrefix) >= openDesignLimitBodyCap || len(inspectBody) >= openDesignLimitBodyCap {
+						invalidBody = plainLimitBodyWithCap(
+							peekResponseBody(resp, openDesignInvalidRequestBodyCap, openDesignBodyPeekLimit, cancelAttempt),
+							resp.Header, openDesignInvalidRequestBodyCap)
+					}
+					if isProviderInvalidRequest(invalidBody) {
 						log.Printf("upstream: provider=%s returned invalid request status=400 body=%q",
-							p.cfg.Name, e.sanitizeLimitBody(bodyPrefix))
+							p.cfg.Name, e.sanitizeLimitBody(invalidBody))
 						if e.anyOtherProviderUsable(tried) {
 							_ = resp.Body.Close()
 							cancelAttempt()

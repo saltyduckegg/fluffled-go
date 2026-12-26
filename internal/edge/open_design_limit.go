@@ -2,6 +2,7 @@ package edge
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -14,10 +15,14 @@ import (
 
 // OpenDesign limit-response diagnostics and classification bounds. The peek
 // cap bounds how much of an upstream 429/400 body classification and logging
-// inspect; the log cap follows the existing compactErrorBody convention.
+// inspect; the log cap follows the existing compactErrorBody convention. The
+// invalid-request cap bounds the separate prefix an OpenDesign 400 reads only to
+// detect a provider invalid-request wrapper past the classification peek, so
+// that fallback keeps working on wrappers whose marker sits beyond it.
 const (
-	openDesignLimitBodyCap  = 4096
-	openDesignBodyPeekLimit = 200 * time.Millisecond
+	openDesignLimitBodyCap          = 4096
+	openDesignInvalidRequestBodyCap = 64 << 10
+	openDesignBodyPeekLimit         = 200 * time.Millisecond
 )
 
 const (
@@ -41,7 +46,9 @@ type openDesignLimitDecision struct {
 // later reads still see the complete body. On timeout the attempt context is
 // cancelled and the body is replaced by the prefix already received; that
 // keeps a stalled 429/400 from delaying fallback or pass-through. Content-Length
-// is dropped when the body was cut short.
+// is dropped when the body was cut short. The returned bytes are the raw prefix
+// (compressed for a gzip-encoded upstream body); pass-through keeps them and
+// callers take a decoded inspection copy from plainLimitBody.
 func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cancel context.CancelFunc) []byte {
 	if resp == nil || resp.Body == nil || max <= 0 {
 		return nil
@@ -96,6 +103,35 @@ func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cance
 type prefixReadCloser struct {
 	io.Reader
 	io.Closer
+}
+
+// plainLimitBody returns the bytes classification and logging should inspect.
+// A gzip-compressed upstream body (the edge forwards the client's
+// Accept-Encoding, so the upstream may answer compressed) is decoded first, up
+// to openDesignLimitBodyCap. The raw prefix is still what pass-through restores,
+// so only the inspected copy changes.
+func plainLimitBody(body []byte, header http.Header) []byte {
+	return plainLimitBodyWithCap(body, header, openDesignLimitBodyCap)
+}
+
+// plainLimitBodyWithCap is plainLimitBody with an explicit decoded plaintext bound.
+func plainLimitBodyWithCap(body []byte, header http.Header, limit int) []byte {
+	if limit <= 0 {
+		limit = openDesignLimitBodyCap
+	}
+	if len(body) == 0 || header == nil || !strings.EqualFold(strings.TrimSpace(header.Get("Content-Encoding")), "gzip") {
+		return body
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return body
+	}
+	defer zr.Close()
+	plain, err := io.ReadAll(io.LimitReader(zr, int64(limit)))
+	if err != nil && len(plain) == 0 {
+		return body
+	}
+	return plain
 }
 
 // classifyOpenDesignLimit inspects a bounded prefix of an OpenDesign 429/400
@@ -212,10 +248,10 @@ func extractOpenDesignLimitFields(body []byte, now time.Time) (typ, code, messag
 	if errRaw, ok := top["error"]; ok {
 		var errObj map[string]json.RawMessage
 		if json.Unmarshal(errRaw, &errObj) == nil && errObj != nil {
-			if typ == "" {
+			if typ == "" || strings.EqualFold(strings.TrimSpace(typ), "error") {
 				typ = rawJSONText(errObj["type"])
 			}
-			if code == "" {
+			if code == "" || strings.EqualFold(strings.TrimSpace(code), "error") {
 				code = rawJSONText(errObj["code"])
 			}
 			if message == "" {
@@ -292,9 +328,14 @@ func resolveOpenDesignBlockWait(headerWait time.Duration, headerValid bool, retr
 }
 
 var (
-	openDesignAuthValueRE = regexp.MustCompile(`(?i)\b(authorization|cookie|x-api-key|api[_-]?key)\b\s*["']?\s*[:=]\s*["']?(?:bearer\s+)?[^"'\s,}\]]+`)
-	openDesignBearerRE    = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+`)
-	openDesignSkTokenRE   = regexp.MustCompile(`\bsk-[A-Za-z0-9._\-]+`)
+	// openDesignAuthValueRE redacts a non-cookie credential header value up to
+	// the next delimiter. A value stops at ';' so a following Cookie header
+	// keeps its name for openDesignCookieValueRE; the scheme word may be any
+	// single word (Bearer, Basic, Token, ...) with whitespace after it.
+	openDesignAuthValueRE   = regexp.MustCompile(`(?i)\b(authorization|x-api-key|api[_-]?key)\b\s*["']?\s*[:=]\s*["']?(?:\S+\s+)?[^"'\r\n,;}\]]+`)
+	openDesignCookieValueRE = regexp.MustCompile(`(?i)\b(cookie)\b\s*["']?\s*[:=]\s*["']?(?:\S+\s+)?[^"'\r\n}\]]+`)
+	openDesignBearerRE      = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+`)
+	openDesignSkTokenRE     = regexp.MustCompile(`\bsk-[A-Za-z0-9._\-]+`)
 )
 
 // sanitizeLimitBody returns a redacted, bounded excerpt of an upstream error
@@ -326,6 +367,7 @@ func (e *Edge) sanitizeLimitBody(body []byte) string {
 		}
 	}
 	s = openDesignAuthValueRE.ReplaceAllString(s, "$1=[redacted]")
+	s = openDesignCookieValueRE.ReplaceAllString(s, "$1=[redacted]")
 	s = openDesignBearerRE.ReplaceAllString(s, "Bearer [redacted]")
 	s = openDesignSkTokenRE.ReplaceAllString(s, "[redacted]")
 	return compactErrorBody([]byte(s))

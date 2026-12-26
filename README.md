@@ -256,9 +256,10 @@ peer's terminal egress), it picks among this process's own configured providers:
    cooldown.
   The request also falls to the next provider after a pre-connect transport
   failure when another provider is usable.
-- **OpenDesign limit classification.** For `open-design`, 429/400 responses are
-  classified from the inference status, headers and a bounded prefix of the
-  body only (no console/session API calls and no local 7-day quota calculation).
+- **OpenDesign limit classification.** For `open-design`, 429/400 responses on
+  real inference traffic are classified from the inference status, headers and a
+  bounded prefix of the body only (no console/session API calls and no local
+  7-day quota calculation).
   Short-term/concurrency limits (`rate_limit_error`, burst/concurrency wording,
   or a missing/unknown/non-JSON body) only cool the provider (valid
   `Retry-After` else `cooldown_seconds`) and fall back; they never start the
@@ -348,16 +349,19 @@ cannot shift the windows. When no OpenDesign account is usable, placement is
 100% the unchanged original non-OpenDesign pool. Local fallback after a peer
 failure uses the same time-share rule.
 
-A window/quota-exhaustion `429` or `400` from `open-design` (real traffic or
-probe) blocks that provider account (`node/open-design`) until the effective
+A window/quota-exhaustion `429` or `400` from `open-design` on real inference
+traffic blocks that provider account (`node/open-design`) until the effective
 deadline: a valid `Retry-After` header (delta-seconds or HTTP-date), else a body
 `retryAt`/`retry_at` RFC3339 timestamp, else `open_design_block_seconds`
 (default 18000 / five hours). A positive upstream wait is honored exactly even
 when shorter than five hours; the same buffered request still retries the next
 provider transparently, and the last/only provider's 400 window response is
 passed through as upstream 400 after recording the block. A short-term or
-concurrency `429` (for example `rate_limit_error`, burst/concurrency wording, or
-an unknown/empty body) only cools the provider and does not block it. Other
+concurrency `429` on real inference traffic (for example `rate_limit_error`,
+burst/concurrency wording, or an unknown/empty body) only cools the provider and
+does not block it. A probe response body and its `Retry-After` are not
+classified: any non-2xx probe result keeps the block and reschedules the next
+probe one configured block interval later. Other
 OpenDesign accounts on other nodes or the hub stay independent and usable
 according to their own state. A later turn of a locally served OpenDesign
 session whose local account is blocked is sent to a hub for the normal not-kept
