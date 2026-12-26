@@ -367,10 +367,17 @@ func isOpenDesignWordByte(b byte) bool {
 	return b == '_' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
+func isOpenDesignWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
 // matchOpenDesignCredentialHeader reports whether s[i:] starts a credential
 // header: a word-bounded name, an optional quote, ':' or '=', then an optional
-// quote opening the value. valueStart is just past that opening quote, which
-// openingQuote records for plain-text quote tracking.
+// quote opening the value. Any whitespace, including a line break, may separate
+// those parts, so a header whose value is folded onto the next line and a
+// pretty-printed JSON field whose value follows a newline are still matched.
+// valueStart is just past the opening quote, which openingQuote records for
+// plain-text quote tracking.
 func matchOpenDesignCredentialHeader(s string, i int) (openDesignCredentialHeaderMatch, bool) {
 	if i > 0 && isOpenDesignWordByte(s[i-1]) {
 		return openDesignCredentialHeaderMatch{}, false
@@ -384,20 +391,20 @@ func matchOpenDesignCredentialHeader(s string, i int) (openDesignCredentialHeade
 			continue
 		}
 		j := end
-		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+		for j < len(s) && isOpenDesignWhitespace(s[j]) {
 			j++
 		}
 		if j < len(s) && (s[j] == '"' || s[j] == '\'') {
 			j++
 		}
-		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+		for j < len(s) && isOpenDesignWhitespace(s[j]) {
 			j++
 		}
 		if j >= len(s) || (s[j] != ':' && s[j] != '=') {
 			return openDesignCredentialHeaderMatch{}, false
 		}
 		j++
-		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+		for j < len(s) && isOpenDesignWhitespace(s[j]) {
 			j++
 		}
 		var opening byte
@@ -405,7 +412,11 @@ func matchOpenDesignCredentialHeader(s string, i int) (openDesignCredentialHeade
 			opening = s[j]
 			j++
 		}
-		if j >= len(s) || s[j] == '\r' || s[j] == '\n' {
+		if opening != 0 {
+			if j >= len(s) || s[j] == opening {
+				return openDesignCredentialHeaderMatch{}, false
+			}
+		} else if j >= len(s) || s[j] == '}' || s[j] == ']' || s[j] == ',' || s[j] == ';' {
 			return openDesignCredentialHeaderMatch{}, false
 		}
 		return openDesignCredentialHeaderMatch{nameLen: len(h.name), valueStart: j, openingQuote: opening, cookie: h.cookie}, true
@@ -468,11 +479,23 @@ func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, open
 	return j
 }
 
+// looksLikeJSONExcerpt reports whether s starts, after optional whitespace, as
+// a JSON object or array. A JSON body cut to the log cap is no longer valid
+// JSON but must keep JSON value boundaries so fields after a credential value
+// survive instead of the plain-text rule consuming the rest of the line.
+func looksLikeJSONExcerpt(s string) bool {
+	i := 0
+	for i < len(s) && isOpenDesignWhitespace(s[i]) {
+		i++
+	}
+	return i < len(s) && (s[i] == '{' || s[i] == '[')
+}
+
 // redactOpenDesignCredentialHeaders replaces each complete Authorization,
 // X-Api-Key/Api-Key and Cookie-style value with [redacted], keeping the header
 // name, surrounding diagnostic text and following JSON fields.
 func redactOpenDesignCredentialHeaders(s string) string {
-	inJSON := json.Valid([]byte(s))
+	inJSON := json.Valid([]byte(s)) || looksLikeJSONExcerpt(s)
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {

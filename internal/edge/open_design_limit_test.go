@@ -3,6 +3,7 @@ package edge
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1162,6 +1163,222 @@ func TestOpenDesignLimitLogsRedactQuotedAndParameterizedCredentials(t *testing.T
 				}
 			}
 		})
+	}
+}
+
+// Credentials whose value is folded onto the next line, in plain text or
+// pretty-printed JSON, must be redacted while diagnostic text stays.
+func TestOpenDesignLimitSanitizerRedactsNextLineCredentials(t *testing.T) {
+	e := &Edge{}
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    []string
+	}{
+		{
+			name:    "folded plain text authorization and cookie",
+			body:    "gateway rejected the request\nAuthorization:\n Basic dXNlcjpwYXNzd29yZA==\nCookie:\n session=sessioncookievalue123\n",
+			secrets: []string{"dXNlcjpwYXNzd29yZA==", "sessioncookievalue123"},
+			keep:    []string{"gateway rejected the request", "Authorization=[redacted]", "Cookie=[redacted]"},
+		},
+		{
+			name:    "folded plain text digest authorization",
+			body:    "Authorization:\n Digest username=\"alice\", response=\"deadbeefsecret\"\n",
+			secrets: []string{"deadbeefsecret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "pretty printed json authorization value on next line",
+			body:    "{\n  \"request\": {\n    \"headers\": {\n      \"Authorization\":\n        \"Basic dXNlcjpwYXNzd29yZA==\"\n    }\n  }\n}",
+			secrets: []string{"dXNlcjpwYXNzd29yZA=="},
+			keep:    []string{"Authorization=[redacted]", "request", "headers"},
+		},
+		{
+			name:    "pretty printed json cookie value on next line",
+			body:    "{\n  \"Cookie\":\n    \"session=sessioncookievalue123\",\n  \"type\": \"model_window_limit\",\n  \"message\": \"diagnostic-keep\"\n}",
+			secrets: []string{"sessioncookievalue123"},
+			keep:    []string{"Cookie=[redacted]", "model_window_limit", "diagnostic-keep"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := e.sanitizeLimitBody([]byte(tc.body))
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("sanitized body leaked %q: %s", secret, got)
+				}
+			}
+			for _, keep := range tc.keep {
+				if !strings.Contains(got, keep) {
+					t.Fatalf("sanitized body lost %q: %s", keep, got)
+				}
+			}
+			if !strings.Contains(got, "[redacted]") {
+				t.Fatalf("sanitized body has no redaction marker: %s", got)
+			}
+		})
+	}
+}
+
+// A credential header with no value at all must not be matched, including
+// across a line break or before a JSON closing bracket.
+func TestOpenDesignLimitSanitizerLeavesMissingCredentialValues(t *testing.T) {
+	e := &Edge{}
+	for _, body := range []string{
+		"Authorization:",
+		"Authorization: ",
+		"Authorization:\n",
+		"Authorization:\n  \n",
+		"Authorization:\n}",
+		"Authorization: \"",
+		`{"Authorization": ""}`,
+		"Cookie=",
+		"api_key=;",
+	} {
+		got := e.sanitizeLimitBody([]byte(body))
+		if strings.Contains(got, "[redacted]") {
+			t.Fatalf("missing credential value %q was redacted: %s", body, got)
+		}
+	}
+}
+
+// End-to-end log regression: folded plain-text and pretty-printed JSON
+// credentials in a 429 body never reach the body=%q log line.
+func TestOpenDesignLimitLogsRedactNextLineCredentials(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+	}{
+		{
+			name:    "folded plain text authorization and cookie",
+			body:    "gateway rejected: missing entitlement\nAuthorization:\n Basic dXNlcjpwYXNzd29yZA==\nCookie:\n session=sessioncookievalue123",
+			secrets: []string{"dXNlcjpwYXNzd29yZA==", "sessioncookievalue123"},
+		},
+		{
+			name:    "pretty printed json authorization and cookie",
+			body:    "{\n  \"request\": {\n    \"headers\": {\n      \"Authorization\":\n        \"Basic dXNlcjpwYXNzd29yZA==\",\n      \"Cookie\":\n        \"session=sessioncookievalue123\"\n    }\n  }\n}",
+			secrets: []string{"dXNlcjpwYXNzd29yZA==", "sessioncookievalue123"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := newFakeUpstream(t, http.StatusTooManyRequests, tc.body)
+			p1.setRetryAfter("2")
+			p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+			e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+			e.SetNow(fixedNow(base))
+			logs := captureLogs(t)
+
+			rec := serveChat(e, chatRequest("sess-next-line-redact", `{"model":"m"}`))
+			if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+				t.Fatalf("next-line credential fallback = %d %q", rec.Code, rec.Body.String())
+			}
+			logText := logs.String()
+			for _, secret := range tc.secrets {
+				if strings.Contains(logText, secret) {
+					t.Fatalf("logs leaked %q: %s", secret, logText)
+				}
+			}
+			for _, want := range []string{"branch=short_term_rate_limit", "[redacted]"} {
+				if !strings.Contains(logText, want) {
+					t.Fatalf("logs missing %q: %s", want, logText)
+				}
+			}
+		})
+	}
+}
+
+// A JSON body over the 4 KiB log cap is truncated before sanitizing, so it is
+// no longer valid JSON; its credential values must still end at the JSON
+// string quote so later diagnostic fields survive in the excerpt.
+func TestOpenDesignLimitSanitizerKeepsJSONFieldsPastCap(t *testing.T) {
+	e := &Edge{}
+	authSecret := "cappedauthorizationsecret"
+	cookieSecret := "cappedcookiesecret"
+	compact := `{"request":{"headers":{"Authorization":"Bearer ` + authSecret +
+		`","Cookie":"session=` + cookieSecret +
+		`"}},"error":{"type":"model_window_limit","message":"diagnostic-keep"},"pad":"` +
+		strings.Repeat("p", 5000) + `"}`
+	pretty := "{\n  \"request\": {\n    \"headers\": {\n      \"Authorization\":\n        \"Basic " + authSecret +
+		"\",\n      \"Cookie\":\n        \"session=" + cookieSecret +
+		"\"\n    }\n  },\n  \"error\": {\n    \"type\": \"model_window_limit\",\n    \"message\": \"diagnostic-keep\"\n  },\n  \"pad\": \"" +
+		strings.Repeat("p", 5000) + "\"\n}"
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"compact json over cap", compact},
+		{"pretty json over cap", pretty},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.body) <= openDesignLimitBodyCap {
+				t.Fatalf("test body length = %d; want over the %d cap", len(tc.body), openDesignLimitBodyCap)
+			}
+			if !json.Valid([]byte(tc.body)) {
+				t.Fatal("test body is not valid JSON")
+			}
+			got := e.sanitizeLimitBody([]byte(tc.body))
+			for _, secret := range []string{authSecret, cookieSecret} {
+				if strings.Contains(got, secret) {
+					t.Fatalf("sanitized body leaked %q: %s", secret, got)
+				}
+			}
+			for _, keep := range []string{"Authorization=[redacted]", "Cookie=[redacted]", "model_window_limit", "diagnostic-keep"} {
+				if !strings.Contains(got, keep) {
+					t.Fatalf("sanitized body lost %q: %s", keep, got)
+				}
+			}
+			if len(got) > 515 {
+				t.Fatalf("sanitized body length = %d; want bounded excerpt", len(got))
+			}
+		})
+	}
+}
+
+// A truncated JSON excerpt whose credential closing quote falls past the cap
+// must redact the value to the end of the excerpt without leaking any part.
+func TestOpenDesignLimitSanitizerRedactsTruncatedJSONCredential(t *testing.T) {
+	e := &Edge{}
+	const prefix = `{"Authorization":"Bearer `
+	secret := "truncatedcredentialsecret"
+	body := prefix + secret + " " + strings.Repeat("x", 5000) + `","error":{"type":"model_window_limit","message":"diagnostic-keep"}}`
+	closingQuote := len(prefix) + len("Bearer ") + len(secret) + 1 + 5000
+	if closingQuote <= openDesignLimitBodyCap {
+		t.Fatalf("closing quote at %d is inside the %d cap; test does not truncate the value", closingQuote, openDesignLimitBodyCap)
+	}
+	got := e.sanitizeLimitBody([]byte(body))
+	for _, leaked := range []string{secret, "Bearer", strings.Repeat("x", 32)} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("sanitized truncated body leaked %q: %s", leaked, got)
+		}
+	}
+	if !strings.Contains(got, "Authorization=[redacted]") {
+		t.Fatalf("sanitized truncated body missing redaction marker: %s", got)
+	}
+}
+
+// A malformed body that starts like a JSON object still uses JSON value
+// boundaries: escaped quotes stay inside the credential value and the fields
+// after it remain visible.
+func TestOpenDesignLimitSanitizerKeepsFieldsInMalformedJSONLikeBody(t *testing.T) {
+	e := &Edge{}
+	body := `{"Authorization":"Bearer malformedsecret\"tailsecret","detail":"diagnostic-keep",}`
+	if json.Valid([]byte(body)) {
+		t.Fatal("test body is valid JSON; want malformed JSON-like body")
+	}
+	got := e.sanitizeLimitBody([]byte(body))
+	for _, leaked := range []string{"malformedsecret", "tailsecret"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("sanitized body leaked %q: %s", leaked, got)
+		}
+	}
+	for _, keep := range []string{"Authorization=[redacted]", "diagnostic-keep"} {
+		if !strings.Contains(got, keep) {
+			t.Fatalf("sanitized body lost %q: %s", keep, got)
+		}
 	}
 }
 
