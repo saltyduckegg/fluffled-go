@@ -956,6 +956,155 @@ func TestOpenDesignLimitLogsNeverContainMultiWordCredentials(t *testing.T) {
 	}
 }
 
+// Quoted Bearer, Digest/AWS4 parameterized Authorization and quoted Cookie
+// values must be redacted completely in both JSON-escaped and raw plain-text
+// bodies, while diagnostic text and header names stay.
+func TestOpenDesignLimitSanitizerRedactsQuotedAndParameterizedCredentials(t *testing.T) {
+	e := &Edge{}
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    []string
+	}{
+		{
+			name:    "json quoted bearer",
+			body:    `{"error":{"type":"rate_limit_error","message":"Authorization: Bearer \"bearertokensecret\""}}`,
+			secrets: []string{"bearertokensecret"},
+			keep:    []string{"rate_limit_error", "Authorization=[redacted]", "[redacted]"},
+		},
+		{
+			name:    "raw quoted bearer",
+			body:    `Authorization: Bearer "bearertokensecret"`,
+			secrets: []string{"bearertokensecret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "json digest authorization",
+			body:    `{"error":{"type":"rate_limit_error","message":"Authorization: Digest username=\"alice\", response=\"deadbeefsecret\", nonce=\"abc123\""}}`,
+			secrets: []string{"alice", "deadbeefsecret", "abc123"},
+			keep:    []string{"rate_limit_error", "Authorization=[redacted]"},
+		},
+		{
+			name:    "raw digest authorization",
+			body:    `Authorization: Digest username="alice", response="deadbeefsecret", nonce="abc123"`,
+			secrets: []string{"alice", "deadbeefsecret", "abc123"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "json aws4 authorization signature",
+			body:    `{"error":{"message":"Authorization: AWS4-HMAC-SHA256 Credential=AKID/20261226/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=signaturesecret"}}`,
+			secrets: []string{"AKID/20261226", "signaturesecret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "raw aws4 authorization signature",
+			body:    `Authorization: AWS4-HMAC-SHA256 Credential=AKID/20261226/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=signaturesecret`,
+			secrets: []string{"AKID/20261226", "signaturesecret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "json quoted cookie pairs",
+			body:    `{"error":{"type":"rate_limit_error","message":"Cookie: session=\"firstsecret\"; token=\"secondsecret\""}}`,
+			secrets: []string{"firstsecret", "secondsecret"},
+			keep:    []string{"rate_limit_error", "Cookie=[redacted]"},
+		},
+		{
+			name:    "raw quoted cookie pairs",
+			body:    `Cookie: session="firstsecret"; token="secondsecret"`,
+			secrets: []string{"firstsecret", "secondsecret"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "raw cookie value with quoted semicolon",
+			body:    `Cookie: a=1; session="x;y"; z=2`,
+			secrets: []string{"a=1", "x;y", "z=2"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "json diagnostic fields after credential stay",
+			body:    `{"error":{"type":"rate_limit_error","message":"Authorization: Bearer \"bearertokensecret\"","detail":"diagnostic-keep"}}`,
+			secrets: []string{"bearertokensecret"},
+			keep:    []string{"rate_limit_error", "Authorization=[redacted]", "diagnostic-keep"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := e.sanitizeLimitBody([]byte(tc.body))
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("sanitized body leaked %q: %s", secret, got)
+				}
+			}
+			for _, keep := range tc.keep {
+				if !strings.Contains(got, keep) {
+					t.Fatalf("sanitized body lost %q: %s", keep, got)
+				}
+			}
+			if !strings.Contains(got, "[redacted]") {
+				t.Fatalf("sanitized body has no redaction marker: %s", got)
+			}
+		})
+	}
+}
+
+// End-to-end log regression: a 429 body carrying a quoted Bearer, Digest
+// Authorization or quoted Cookie value is logged only redacted.
+func TestOpenDesignLimitLogsRedactQuotedAndParameterizedCredentials(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    []string
+	}{
+		{
+			name:    "quoted bearer",
+			body:    `{"error":{"type":"rate_limit_error","message":"Authorization: Bearer \"bearertokensecret\""}}`,
+			secrets: []string{"bearertokensecret"},
+			keep:    []string{"branch=short_term_rate_limit", "Authorization=[redacted]"},
+		},
+		{
+			name:    "digest authorization",
+			body:    `{"error":{"type":"rate_limit_error","message":"Authorization: Digest username=\"alice\", response=\"deadbeefsecret\", nonce=\"abc123\""}}`,
+			secrets: []string{"deadbeefsecret", "alice", "abc123"},
+			keep:    []string{"branch=short_term_rate_limit", "Authorization=[redacted]"},
+		},
+		{
+			name:    "quoted cookie pairs",
+			body:    `{"error":{"type":"rate_limit_error","message":"Cookie: session=\"firstsecret\"; token=\"secondsecret\""}}`,
+			secrets: []string{"firstsecret", "secondsecret"},
+			keep:    []string{"branch=short_term_rate_limit", "Cookie=[redacted]"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := newFakeUpstream(t, http.StatusTooManyRequests, tc.body)
+			p1.setRetryAfter("2")
+			p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+			e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+			e.SetNow(fixedNow(base))
+			logs := captureLogs(t)
+
+			rec := serveChat(e, chatRequest("sess-quoted-redact", `{"model":"m"}`))
+			if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+				t.Fatalf("credential fallback = %d %q", rec.Code, rec.Body.String())
+			}
+			logText := logs.String()
+			for _, secret := range tc.secrets {
+				if strings.Contains(logText, secret) {
+					t.Fatalf("logs leaked %q: %s", secret, logText)
+				}
+			}
+			for _, keep := range tc.keep {
+				if !strings.Contains(logText, keep) {
+					t.Fatalf("logs missing %q: %s", keep, logText)
+				}
+			}
+		})
+	}
+}
+
 // F3 regression: the edge forwards the client's Accept-Encoding, so an upstream
 // gzip-compressed window-exhaustion 429 must still classify as a window block
 // and report the effective deadline.
@@ -1167,6 +1316,76 @@ func TestOpenDesignInvalidRequestMarkerBeyondClassificationPeek(t *testing.T) {
 		if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` || hits.Load() != 1 {
 			t.Fatalf("gzip late invalid-request = %d %q hits=%d; want fallback 200",
 				rec.Code, rec.Body.String(), hits.Load())
+		}
+	})
+}
+
+// The larger invalid-request scan must not replace a slow non-window 400 body
+// with only the prefix received before its timeout: a last/only provider's
+// complete body still streams through, and with another provider usable the
+// edge falls back instead of forwarding a truncated 400.
+func TestOpenDesignSlowLarge400NotTruncatedByInvalidRequestScan(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	const total = 20045
+	head := `{"error":{"type":"invalid_request_error","message":"`
+	tail := `"}}`
+	if len(head)+len(tail) >= total {
+		t.Fatal("slow body head/tail exceed the test total")
+	}
+	body := head + strings.Repeat("s", total-len(head)-len(tail)) + tail
+	if len(body) != total || len(body) <= openDesignLimitBodyCap {
+		t.Fatalf("slow body length = %d; want %d over the %d classification peek",
+			len(body), total, openDesignLimitBodyCap)
+	}
+	newSlow400 := func(t *testing.T) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		hits := &atomic.Int32{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, body[:openDesignLimitBodyCap])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, body[openDesignLimitBodyCap:])
+		}))
+		t.Cleanup(srv.Close)
+		return srv, hits
+	}
+
+	t.Run("last or only provider passes complete slow 400 through", func(t *testing.T) {
+		srv, hits := newSlow400(t)
+		e := newSingleOpenDesignEdge(t, srv.URL, nil)
+		e.SetNow(fixedNow(base))
+		rec := serveChat(e, chatRequest("sess-slow-400-last", `{"model":"m"}`))
+		if rec.Code != http.StatusBadRequest || rec.Body.String() != body {
+			t.Fatalf("slow last 400 = %d bodylen=%d; want 400 complete %d",
+				rec.Code, rec.Body.Len(), len(body))
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("slow last 400 upstream hits = %d; want 1", hits.Load())
+		}
+	})
+
+	t.Run("another usable provider serves the retry instead of a truncated 400", func(t *testing.T) {
+		srv, hits := newSlow400(t)
+		p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+		e := newMultiProviderEdge(t, srv.URL, p2.srv.URL, multiEdgeOptions{})
+		e.SetNow(fixedNow(base))
+		rec := serveChat(e, chatRequest("sess-slow-400-fallback", `{"model":"m"}`))
+		if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+			t.Fatalf("slow 400 fallback = %d bodylen=%d; want 200 from next provider",
+				rec.Code, rec.Body.Len())
+		}
+		if hits.Load() != 1 || p2.count() != 1 {
+			t.Fatalf("slow 400 requests = p1:%d p2:%d; want 1/1", hits.Load(), p2.count())
 		}
 	})
 }

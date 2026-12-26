@@ -50,8 +50,16 @@ type openDesignLimitDecision struct {
 // (compressed for a gzip-encoded upstream body); pass-through keeps them and
 // callers take a decoded inspection copy from plainLimitBody.
 func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cancel context.CancelFunc) []byte {
+	prefix, _ := peekResponseBodyResult(resp, max, timeout, cancel)
+	return prefix
+}
+
+// peekResponseBodyResult is peekResponseBody with whether the timeout cut the
+// body short. A caller that must not forward a truncated body (the OpenDesign
+// 400 invalid-request scan) checks truncated and falls back instead.
+func peekResponseBodyResult(resp *http.Response, max int, timeout time.Duration, cancel context.CancelFunc) ([]byte, bool) {
 	if resp == nil || resp.Body == nil || max <= 0 {
-		return nil
+		return nil, false
 	}
 	original := resp.Body
 	type readResult struct {
@@ -72,7 +80,7 @@ func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cance
 			Reader: io.MultiReader(bytes.NewReader(r.data), original),
 			Closer: original,
 		}
-		return r.data
+		return r.data, false
 	case <-timer.C:
 		if cancel != nil {
 			cancel()
@@ -96,7 +104,7 @@ func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cance
 		}
 		resp.Header.Del("Content-Length")
 		resp.Body = io.NopCloser(bytes.NewReader(prefix))
-		return prefix
+		return prefix, true
 	}
 }
 
@@ -328,15 +336,163 @@ func resolveOpenDesignBlockWait(headerWait time.Duration, headerValid bool, retr
 }
 
 var (
-	// openDesignAuthValueRE redacts a non-cookie credential header value up to
-	// the next delimiter. A value stops at ';' so a following Cookie header
-	// keeps its name for openDesignCookieValueRE; the scheme word may be any
-	// single word (Bearer, Basic, Token, ...) with whitespace after it.
-	openDesignAuthValueRE   = regexp.MustCompile(`(?i)\b(authorization|x-api-key|api[_-]?key)\b\s*["']?\s*[:=]\s*["']?(?:\S+\s+)?[^"'\r\n,;}\]]+`)
-	openDesignCookieValueRE = regexp.MustCompile(`(?i)\b(cookie)\b\s*["']?\s*[:=]\s*["']?(?:\S+\s+)?[^"'\r\n}\]]+`)
-	openDesignBearerRE      = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+`)
-	openDesignSkTokenRE     = regexp.MustCompile(`\bsk-[A-Za-z0-9._\-]+`)
+	openDesignBearerRE  = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+`)
+	openDesignSkTokenRE = regexp.MustCompile(`\bsk-[A-Za-z0-9._\-]+`)
 )
+
+// openDesignCredentialHeaderNames are the credential header names whose whole
+// value sanitizeLimitBody replaces with [redacted]. Longer multi-word names
+// come before their suffixes so the marker keeps the full header name.
+var openDesignCredentialHeaderNames = []struct {
+	name   string
+	cookie bool
+}{
+	{name: "authorization"},
+	{name: "x-api-key"},
+	{name: "set-cookie", cookie: true},
+	{name: "api-key"},
+	{name: "api_key"},
+	{name: "apikey"},
+	{name: "cookie", cookie: true},
+}
+
+type openDesignCredentialHeaderMatch struct {
+	nameLen      int
+	valueStart   int
+	openingQuote byte
+	cookie       bool
+}
+
+func isOpenDesignWordByte(b byte) bool {
+	return b == '_' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// matchOpenDesignCredentialHeader reports whether s[i:] starts a credential
+// header: a word-bounded name, an optional quote, ':' or '=', then an optional
+// quote opening the value. valueStart is just past that opening quote, which
+// openingQuote records for plain-text quote tracking.
+func matchOpenDesignCredentialHeader(s string, i int) (openDesignCredentialHeaderMatch, bool) {
+	if i > 0 && isOpenDesignWordByte(s[i-1]) {
+		return openDesignCredentialHeaderMatch{}, false
+	}
+	for _, h := range openDesignCredentialHeaderNames {
+		end := i + len(h.name)
+		if end > len(s) || !strings.EqualFold(s[i:end], h.name) {
+			continue
+		}
+		if end < len(s) && isOpenDesignWordByte(s[end]) {
+			continue
+		}
+		j := end
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j++
+		}
+		if j < len(s) && (s[j] == '"' || s[j] == '\'') {
+			j++
+		}
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j++
+		}
+		if j >= len(s) || (s[j] != ':' && s[j] != '=') {
+			return openDesignCredentialHeaderMatch{}, false
+		}
+		j++
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j++
+		}
+		var opening byte
+		if j < len(s) && (s[j] == '"' || s[j] == '\'') {
+			opening = s[j]
+			j++
+		}
+		if j >= len(s) || s[j] == '\r' || s[j] == '\n' {
+			return openDesignCredentialHeaderMatch{}, false
+		}
+		return openDesignCredentialHeaderMatch{nameLen: len(h.name), valueStart: j, openingQuote: opening, cookie: h.cookie}, true
+	}
+	return openDesignCredentialHeaderMatch{}, false
+}
+
+// startsOpenDesignCredentialHeader reports whether another credential header
+// follows at s[i:] after optional spaces, so an Authorization value can stop
+// before the ';' that separates it from a Cookie header.
+func startsOpenDesignCredentialHeader(s string, i int) bool {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	_, ok := matchOpenDesignCredentialHeader(s, i)
+	return ok
+}
+
+// openDesignCredentialValueEnd returns the index just past a credential value
+// starting at start. In a JSON body the value runs to the closing JSON string
+// quote, consuming backslash escapes so `\"` and `\\` stay inside the value.
+// In a plain-text body quotes are part of the value and a quoted section
+// protects '}'/']' inside it. Either value ends at a newline; a non-cookie
+// value also ends before a ';' followed by another credential header so the
+// following Cookie name survives for its own redaction.
+func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, openingQuote byte) int {
+	j := start
+	quote := byte(0)
+	if !inJSON {
+		quote = openingQuote
+	}
+	for j < len(s) {
+		c := s[j]
+		if c == '\r' || c == '\n' {
+			break
+		}
+		if inJSON {
+			if c == '\\' && j+1 < len(s) {
+				j += 2
+				continue
+			}
+			if c == '"' || c == '}' || c == ']' {
+				break
+			}
+		} else {
+			if c == '"' || c == '\'' {
+				if quote == 0 {
+					quote = c
+				} else if quote == c {
+					quote = 0
+				}
+				j++
+				continue
+			}
+			if quote == 0 && (c == '}' || c == ']') {
+				break
+			}
+		}
+		if !cookie && quote == 0 && c == ';' && startsOpenDesignCredentialHeader(s, j+1) {
+			break
+		}
+		j++
+	}
+	return j
+}
+
+// redactOpenDesignCredentialHeaders replaces each complete Authorization,
+// X-Api-Key/Api-Key and Cookie-style value with [redacted], keeping the header
+// name, surrounding diagnostic text and following JSON fields.
+func redactOpenDesignCredentialHeaders(s string) string {
+	inJSON := json.Valid([]byte(s))
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		m, ok := matchOpenDesignCredentialHeader(s, i)
+		if !ok {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		end := openDesignCredentialValueEnd(s, m.valueStart, m.cookie, inJSON, m.openingQuote)
+		b.WriteString(s[i : i+m.nameLen])
+		b.WriteString("=[redacted]")
+		i = end
+	}
+	return b.String()
+}
 
 // sanitizeLimitBody returns a redacted, bounded excerpt of an upstream error
 // body for logs. Configured provider keys and base URLs, plus credential-like
@@ -366,8 +522,7 @@ func (e *Edge) sanitizeLimitBody(body []byte) string {
 			redact(strings.TrimRight(e.cfg.Provider.BaseURL, "/"))
 		}
 	}
-	s = openDesignAuthValueRE.ReplaceAllString(s, "$1=[redacted]")
-	s = openDesignCookieValueRE.ReplaceAllString(s, "$1=[redacted]")
+	s = redactOpenDesignCredentialHeaders(s)
 	s = openDesignBearerRE.ReplaceAllString(s, "Bearer [redacted]")
 	s = openDesignSkTokenRE.ReplaceAllString(s, "[redacted]")
 	return compactErrorBody([]byte(s))

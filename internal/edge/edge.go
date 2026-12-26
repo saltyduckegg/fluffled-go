@@ -725,14 +725,23 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					e.logOpenDesignLimit(p, resp.StatusCode, resp.Header, inspectBody, decision, now, 0, time.Time{}, 0, time.Time{})
 					// The classification peek sees only the bounded prefix, so a
 					// provider invalid-request wrapper whose marker sits past it
-					// would be missed. Read a larger bounded prefix for that check
-					// alone (same peek timeout, fixed memory, raw prefix restored
-					// for pass-through) instead of an unbounded read.
+					// would be missed. When another provider is usable, read a
+					// larger bounded prefix for that check alone (same peek
+					// timeout, fixed memory) instead of an unbounded read. A
+					// last/only provider has no fallback to win, so its first
+					// peek body stays intact and streams through complete; a
+					// larger scan that itself times out falls back rather than
+					// passing a truncated 400 through.
 					invalidBody := inspectBody
-					if len(bodyPrefix) >= openDesignLimitBodyCap || len(inspectBody) >= openDesignLimitBodyCap {
-						invalidBody = plainLimitBodyWithCap(
-							peekResponseBody(resp, openDesignInvalidRequestBodyCap, openDesignBodyPeekLimit, cancelAttempt),
-							resp.Header, openDesignInvalidRequestBodyCap)
+					if e.anyOtherProviderUsable(tried) &&
+						(len(bodyPrefix) >= openDesignLimitBodyCap || len(inspectBody) >= openDesignLimitBodyCap) {
+						invalidPrefix, truncated := peekResponseBodyResult(resp, openDesignInvalidRequestBodyCap, openDesignBodyPeekLimit, cancelAttempt)
+						if truncated {
+							_ = resp.Body.Close()
+							cancelAttempt()
+							continue
+						}
+						invalidBody = plainLimitBodyWithCap(invalidPrefix, resp.Header, openDesignInvalidRequestBodyCap)
 					}
 					if isProviderInvalidRequest(invalidBody) {
 						log.Printf("upstream: provider=%s returned invalid request status=400 body=%q",
