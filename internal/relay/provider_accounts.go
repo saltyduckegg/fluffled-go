@@ -3,7 +3,9 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -12,23 +14,59 @@ import (
 	"github.com/saltyduckegg/fluffled-go/internal/status"
 )
 
-// OpenDesign placement rule constants. The explicit 90/10 branch wins: there
-// is no separate numeric 10x weight folded into the original pace-weighted
-// draw. When an OpenDesign candidate is usable, 90% of new-session first
-// placements pick an OpenDesign account directly (ignoring its pace, headroom,
-// target and weekly-full usage snapshot; its only goal is exhausting weekly
-// quota) and the remaining 10% draw the original pace-weighted pool over
+// OpenDesign placement rule constants. The explicit time-share branch wins:
+// there is no separate numeric 10x weight folded into the original
+// pace-weighted draw. When an OpenDesign candidate is usable, its share of
+// new-session first placements depends on Beijing time: during 09:00-11:00
+// and 14:00-18:00 the peak share applies (default 95%), and all other hours
+// use the off-peak share (default 50%). The OpenDesign draw ignores its pace,
+// headroom, target and weekly-full usage snapshot; its only goal is exhausting
+// weekly quota. The remaining share draws the original pace-weighted pool over
 // non-OpenDesign accounts. When no OpenDesign candidate is usable, 100% of
 // placements use the original pool.
 const (
 	openDesignProviderName        = edge.OpenDesignProviderName
-	openDesignNewSessionShare     = 0.90
-	placementRuleOpenDesign       = "90/10"
+	defaultOpenDesignPeakShare    = 0.95
+	defaultOpenDesignOffPeakShare = 0.50
+	placementRuleOpenDesign       = "time-share"
 	placementRuleOriginal         = "original"
 	placementBranchOpenDesign     = "open-design"
 	placementBranchNonOpenDesign  = "non-open-design"
-	placementReasonOpenDesignRule = "90/10 explicit open-design share; ignores pace/headroom/weekly-full (consume weekly quota)"
+	placementWindowPeak           = "peak"
+	placementWindowOffPeak        = "off-peak"
 )
+
+// beijingZone is fixed UTC+8: China has no daylight saving time, and the
+// schedule must not depend on the host's local timezone or tzdata.
+var beijingZone = time.FixedZone("UTC+8", 8*60*60)
+
+// openDesignShareAt returns the OpenDesign share and named window for now in
+// Beijing time. Peak windows are [09:00, 11:00) and [14:00, 18:00).
+func (h *Hub) openDesignShareAt(now time.Time) (float64, string) {
+	peak := defaultOpenDesignPeakShare
+	if h != nil && h.OpenDesignPeakShare > 0 && h.OpenDesignPeakShare <= 1 {
+		peak = h.OpenDesignPeakShare
+	}
+	offPeak := defaultOpenDesignOffPeakShare
+	if h != nil && h.OpenDesignOffPeakShare > 0 && h.OpenDesignOffPeakShare <= 1 {
+		offPeak = h.OpenDesignOffPeakShare
+	}
+	local := now.In(beijingZone)
+	minutes := local.Hour()*60 + local.Minute()
+	if (minutes >= 9*60 && minutes < 11*60) || (minutes >= 14*60 && minutes < 18*60) {
+		return peak, placementWindowPeak
+	}
+	return offPeak, placementWindowOffPeak
+}
+
+func openDesignSharePct(share float64) int {
+	return int(math.Round(share * 100))
+}
+
+func openDesignRuleReason(share float64, window string) string {
+	return fmt.Sprintf("%s explicit open-design share=%d%% window=%s; ignores pace/headroom/weekly-full (consume weekly quota)",
+		placementRuleOpenDesign, openDesignSharePct(share), window)
+}
 
 // hubAccount is one independent placement account: either a legacy node-level
 // account (Provider == "") or one configured provider deployment on a node or
@@ -442,10 +480,10 @@ func pickWeightedHubAccount(accounts []hubAccount, target float64, now time.Time
 }
 
 // selectFallbackAccount chooses this hub's own account for a local fallback
-// after a peer failed, using the same availability and 90/10 selection rules as
-// normal placement. A legacy hub with no provider accounts keeps its single
-// account with an empty provider. It returns false when no own account is
-// usable, so a fallback never bypasses a block or stale/egress failure by
+// after a peer failed, using the same availability and time-share selection
+// rules as normal placement. A legacy hub with no provider accounts keeps its
+// single account with an empty provider. It returns false when no own account
+// is usable, so a fallback never bypasses a block or stale/egress failure by
 // letting the edge pick unguided.
 func (h *Hub) selectFallbackAccount(self statusEntry, now time.Time) (hubAccount, bool) {
 	accts := h.accountsForEntry("", self, now)
@@ -473,8 +511,9 @@ func (h *Hub) selectFallbackAccount(self statusEntry, now time.Time) (hubAccount
 		}
 	}
 	if len(odList) > 0 {
+		share, _ := h.openDesignShareAt(now)
 		roll := h.rnd()
-		if roll < openDesignNewSessionShare || len(nonOD) == 0 {
+		if roll < share || len(nonOD) == 0 {
 			chosen := odList[0]
 			if len(odList) > 1 {
 				idx := int(h.rnd() * float64(len(odList)))

@@ -502,7 +502,8 @@ func TestHubProbeDedupAndFiveHourLoopWithFakeClock(t *testing.T) {
 		t.Fatalf("recovered status = %+v", status)
 	}
 
-	// 90/10 placement resumes: with OpenDesign available the draw picks it ~90%.
+	// Time-share placement resumes: the recovery clock is 11:00 Beijing,
+	// the off-peak boundary, so the off-peak 50% share applies.
 	a.hub.Rnd = newSeededRnd(11)
 	od := 0
 	const draws = 2000
@@ -515,8 +516,8 @@ func TestHubProbeDedupAndFiveHourLoopWithFakeClock(t *testing.T) {
 			od++
 		}
 	}
-	if share := float64(od) / draws; share < 0.85 || share > 0.95 {
-		t.Fatalf("OpenDesign share after recovery = %.3f; want ~0.90", share)
+	if share := float64(od) / draws; share < 0.45 || share > 0.55 {
+		t.Fatalf("OpenDesign share after recovery = %.3f; want ~0.50 (off-peak)", share)
 	}
 
 	// No probe control message carried a credential.

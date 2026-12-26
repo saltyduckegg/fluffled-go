@@ -313,13 +313,17 @@ is stripped from client and upstream requests. The `open-design` provider name
 identifies OpenDesign.
 
 When at least one OpenDesign account is usable, a new session's first
-placement uses the explicit **90/10 branch**: 90% pick an OpenDesign account
-directly (its pace, headroom, target and weekly-full snapshot are ignored
-because its only goal is exhausting weekly quota), and 10% use the original
-pace-weighted draw over every non-OpenDesign account, including the laptop's
-`opencode-go` account. There is no separate numeric 10x weight; the explicit
-90/10 share wins. When no OpenDesign account is usable, placement is 100% the
-unchanged original non-OpenDesign pool.
+placement uses the explicit **time-share branch**: OpenDesign is drawn with
+`open_design_peak_share` (default **95%**) during Beijing time `[09:00, 11:00)`
+and `[14:00, 18:00)`, and with `open_design_offpeak_share` (default **50%**)
+during all other hours, ignoring its pace, headroom, target and weekly-full
+snapshot because its only goal is exhausting weekly quota. The remaining share
+uses the original pace-weighted draw over every non-OpenDesign account,
+including the laptop's `opencode-go` account. There is no separate numeric 10x
+weight; the explicit time share wins, using fixed UTC+8 so the host timezone
+cannot shift the windows. When no OpenDesign account is usable, placement is
+100% the unchanged original non-OpenDesign pool. Local fallback after a peer
+failure uses the same time-share rule.
 
 Any HTTP `429` from `open-design` (real traffic or probe) blocks that provider
 account (`node/open-design`) for five hours from detection
@@ -339,7 +343,7 @@ node performs one minimal OpenAI-compatible chat completion with OpenDesign's
 own base URL, path prefix, model, auth, extra headers and key file using an
 ephemeral probe session that does not touch client session stickiness. A 2xx
 from a probe claimed against the current block clears the block, records
-recovery and resumes 90/10 placement; a result from an older block generation is
+recovery and resumes time-share placement; a result from an older block generation is
 discarded so it cannot clear a newer 429 block. Any non-2xx, transport error or
 timeout keeps it blocked and schedules the next probe one block interval after
 the failed probe completes. `open_design_probe_timeout_seconds` bounds the
@@ -350,7 +354,8 @@ and on nodes (local edge state), a `placement` object on hubs with the last
 decision's `rule`, `branch`, `selected`, `providerAccount` and `providerHint`,
 and additive `providers[]` fields `blocked`, `blockedUntil`, `nextProbeAt`,
 `lastProbeResult`, `lastProbeError`, `lastProbeAt`, `probeAttempts` and
-`recoveredAt`. Logs record the 90/10 rule, branch, selected account and hint,
+`recoveredAt`. Logs record the time-share rule, share/window, branch, selected
+account and hint,
 the block, probe claims/results and recovery, never credentials.
 
 The client still points at the local Fluffle router (`http://127.0.0.1:<port>/v1`)

@@ -344,6 +344,15 @@ const DefaultOpenDesignBlockSeconds = 5 * 60 * 60
 // probe request upstream.
 const DefaultOpenDesignProbeTimeoutSeconds = 10
 
+// DefaultOpenDesignPeakShare and DefaultOpenDesignOffPeakShare bound the
+// probability of placing a new session on an OpenDesign account. During the
+// Beijing-time peak windows (09:00-11:00 and 14:00-18:00) the peak share is
+// used; all other hours use the off-peak share.
+const (
+	DefaultOpenDesignPeakShare    = 0.95
+	DefaultOpenDesignOffPeakShare = 0.50
+)
+
 // Provider describes the upstream an OpenAI-compatible client talks to. Every
 // upstream-specific value lives here, so the daemon itself names no vendor.
 // The legacy single-provider form uses Config.Provider and the top-level
@@ -500,6 +509,14 @@ type Config struct {
 	// OpenDesignProbeTimeoutSeconds bounds one minimal OpenDesign probe
 	// request. Zero means the default (10).
 	OpenDesignProbeTimeoutSeconds int `json:"open_design_probe_timeout_seconds,omitempty"`
+	// OpenDesignPeakShare is the OpenDesign share of new-session first
+	// placement during 09:00-11:00 and 14:00-18:00 Beijing time. Zero means the
+	// default (0.95); the value must be in (0, 1].
+	OpenDesignPeakShare float64 `json:"open_design_peak_share,omitempty"`
+	// OpenDesignOffPeakShare is the OpenDesign share of new-session first
+	// placement during all other hours. Zero means the default (0.50); the
+	// value must be in (0, 1].
+	OpenDesignOffPeakShare float64 `json:"open_design_offpeak_share,omitempty"`
 	// StayBonus is parsed for configuration compatibility. It no longer affects
 	// placement or moves: the weighted pace draw replaced the move policy.
 	StayBonus float64 `json:"stay_bonus"`
@@ -634,6 +651,24 @@ func (c *Config) OpenDesignProbeTimeoutDuration() time.Duration {
 		return secondsDuration(c.OpenDesignProbeTimeoutSeconds)
 	}
 	return DefaultOpenDesignProbeTimeoutSeconds * time.Second
+}
+
+// OpenDesignPeakShareValue returns the configured OpenDesign share for the
+// Beijing-time peak windows, defaulting to 0.95.
+func (c *Config) OpenDesignPeakShareValue() float64 {
+	if c != nil && c.OpenDesignPeakShare > 0 && c.OpenDesignPeakShare <= 1 {
+		return c.OpenDesignPeakShare
+	}
+	return DefaultOpenDesignPeakShare
+}
+
+// OpenDesignOffPeakShareValue returns the configured OpenDesign share outside
+// the Beijing-time peak windows, defaulting to 0.50.
+func (c *Config) OpenDesignOffPeakShareValue() float64 {
+	if c != nil && c.OpenDesignOffPeakShare > 0 && c.OpenDesignOffPeakShare <= 1 {
+		return c.OpenDesignOffPeakShare
+	}
+	return DefaultOpenDesignOffPeakShare
 }
 
 func secondsDuration(seconds int) time.Duration {
@@ -1029,6 +1064,12 @@ func (c *Config) validate() error {
 	}
 	if c.OpenDesignProbeTimeoutSeconds < 0 {
 		return fmt.Errorf("open_design_probe_timeout_seconds must not be negative, got %d", c.OpenDesignProbeTimeoutSeconds)
+	}
+	if c.OpenDesignPeakShare < 0 || c.OpenDesignPeakShare > 1 {
+		return fmt.Errorf("open_design_peak_share must be between 0 and 1, got %v", c.OpenDesignPeakShare)
+	}
+	if c.OpenDesignOffPeakShare < 0 || c.OpenDesignOffPeakShare > 1 {
+		return fmt.Errorf("open_design_offpeak_share must be between 0 and 1, got %v", c.OpenDesignOffPeakShare)
 	}
 	if err := validateLoopbackListen(c.Listen); err != nil {
 		return err

@@ -578,6 +578,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// only then report the failure as not served so the relay can move the
 		// session.
 		attemptCtx, cancelAttempt := context.WithCancel(r.Context())
+		defer cancelAttempt()
 		resp, wroteRequest, attempts, err := e.doUpstream(attemptCtx, req, outBody)
 		if err != nil {
 			cancelAttempt()
@@ -670,6 +671,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
+		// A transparent retry after an OpenDesign 429 must not repin the local
+		// conversation to the fallback provider: the hub-selected account is
+		// OpenDesign and is now blocked, so the next turn must be handed to the
+		// hub for placement instead of serving raw on another local provider.
+		odBlockFallback := pending != nil && pending.p.cfg.Name == OpenDesignProviderName && p.cfg.Name != OpenDesignProviderName
 		if pending != nil {
 			pending.close()
 			pending = nil
@@ -677,14 +683,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		if !quotaExhausted {
 			if fwd != nil {
-				if clearer, ok := fwd.(localProviderBlockClearer); ok {
-					clearer.ClearLocalProviderBlock(p.cfg.Name)
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					if clearer, ok := fwd.(localProviderBlockClearer); ok && e.localBlockClearable(p, e.nowTime()) {
+						clearer.ClearLocalProviderBlock(p.cfg.Name)
+					}
 				}
 				// Record the provider that actually served this locally
 				// handled conversation. A quota fallback can use a later
 				// attempt in this request; recording the first attempt would
 				// pin the next turn to the provider that just failed.
-				if e.HasProvidersList() {
+				if e.HasProvidersList() && !odBlockFallback {
 					if recorder, ok := fwd.(localProviderRecorder); ok {
 						recorder.RecordLocalProvider(sid, conversation, subagent, p.cfg.Name)
 					}
@@ -1003,6 +1011,8 @@ func providerReasonText(reason string) string {
 		return "egress failed (egress_failure)"
 	case reasonUnavailable:
 		return "unavailable"
+	case reasonHintUnavailable:
+		return "not tried: selected provider is unavailable (hint_unavailable)"
 	default:
 		if reason == "" {
 			return reasonUnavailable
