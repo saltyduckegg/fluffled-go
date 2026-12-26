@@ -46,6 +46,7 @@ func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cance
 	if resp == nil || resp.Body == nil || max <= 0 {
 		return nil
 	}
+	original := resp.Body
 	type readResult struct {
 		data []byte
 		err  error
@@ -53,14 +54,13 @@ func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cance
 	done := make(chan readResult, 1)
 	go func() {
 		buf := make([]byte, max)
-		n, err := io.ReadFull(resp.Body, buf)
+		n, err := io.ReadFull(original, buf)
 		done <- readResult{data: buf[:n], err: err}
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case r := <-done:
-		original := resp.Body
 		resp.Body = &prefixReadCloser{
 			Reader: io.MultiReader(bytes.NewReader(r.data), original),
 			Closer: original,
@@ -76,7 +76,7 @@ func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cance
 		case r := <-done:
 			prefix = r.data
 		case <-time.After(50 * time.Millisecond):
-			_ = resp.Body.Close()
+			_ = original.Close()
 			closed = true
 			select {
 			case r := <-done:
@@ -85,7 +85,7 @@ func peekResponseBody(resp *http.Response, max int, timeout time.Duration, cance
 			}
 		}
 		if !closed {
-			_ = resp.Body.Close()
+			_ = original.Close()
 		}
 		resp.Header.Del("Content-Length")
 		resp.Body = io.NopCloser(bytes.NewReader(prefix))
