@@ -1808,6 +1808,8 @@ func TestOpenDesignLimitLogsKeepLinesAfterQuotedValue(t *testing.T) {
 // Round-8 regression (C1): a folded plain quoted Digest/Cookie value whose
 // continuation line uses whitespace around '=', puts its value on the next
 // line, or starts at column 0 is still part of the value, so no tail leaks.
+// Round-9 extends the same shapes to a value that starts after one or more
+// blank lines (spaces, tabs, CRLF, trailing whitespace after '=').
 func TestOpenDesignLimitSanitizerRedactsFoldedContinuationTailLeaks(t *testing.T) {
 	e := &Edge{}
 	type shape struct {
@@ -1853,6 +1855,48 @@ func TestOpenDesignLimitSanitizerRedactsFoldedContinuationTailLeaks(t *testing.T
 			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
 			keep:    "Cookie=[redacted]",
 		},
+		{
+			name:    "blank line before quoted value digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\n \"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "blank line before unquoted value digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\n SECRETDIGESTVAL\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "blank line with tabs digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\t\n\t\t\n\t \"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "multiple blank lines digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\n\n\n\"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "trailing spaces and blank line digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response= \t \n\n \t \"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "blank line then further folded parameter digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\n \"SECRETDIGESTVAL\",\n nonce = \"abc123\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL", "abc123"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "blank line before quoted cookie value",
+			body:    "Cookie: \"session=abc123\"\ntoken=\n\n \"SECRETCOOKIEVAL\"\"",
+			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
+			keep:    "Cookie=[redacted]",
+		},
 	}
 	var cases []shape
 	for _, tc := range shapes {
@@ -1879,6 +1923,7 @@ func TestOpenDesignLimitSanitizerRedactsFoldedContinuationTailLeaks(t *testing.T
 
 // End-to-end log regression for the round-8 folded continuation shapes: the
 // real body=%q line shows the credential redacted with no secret tail.
+// Round-9 covers the same shapes when the value follows a blank line.
 func TestOpenDesignLimitLogsRedactFoldedContinuationTailLeaks(t *testing.T) {
 	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	type shape struct {
@@ -1921,6 +1966,48 @@ func TestOpenDesignLimitLogsRedactFoldedContinuationTailLeaks(t *testing.T) {
 		{
 			name:    "column zero quoted continuation cookie",
 			body:    "Cookie: \"session=abc123\"\ntoken=\"SECRETCOOKIEVAL\"\"",
+			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
+			keep:    "Cookie=[redacted]",
+		},
+		{
+			name:    "blank line before quoted value digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\n \"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "blank line before unquoted value digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\n SECRETDIGESTVAL\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "blank line with tabs digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\t\n\t\t\n\t \"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "multiple blank lines digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\n\n\n\"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "trailing spaces and blank line digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response= \t \n\n \t \"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "blank line then further folded parameter digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n\n \"SECRETDIGESTVAL\",\n nonce = \"abc123\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL", "abc123"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "blank line before quoted cookie value",
+			body:    "Cookie: \"session=abc123\"\ntoken=\n\n \"SECRETCOOKIEVAL\"\"",
 			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
 			keep:    "Cookie=[redacted]",
 		},

@@ -792,19 +792,9 @@ func openDesignPlainQuoteContinues(s string, q int) bool {
 		return false
 	}
 	i++
-	lineBreaks := 0
 	for i < len(s) {
 		switch s[i] {
-		case ' ', '\t':
-			i++
-		case '\r', '\n':
-			if lineBreaks > 0 {
-				return false
-			}
-			lineBreaks++
-			if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
-				i++
-			}
+		case ' ', '\t', '\r', '\n':
 			i++
 		default:
 			return true
