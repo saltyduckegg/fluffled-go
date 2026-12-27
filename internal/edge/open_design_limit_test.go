@@ -1689,6 +1689,122 @@ func TestOpenDesignLimitLogsRedactPlainQuotedTailLeaks(t *testing.T) {
 	}
 }
 
+// Round-7 regression (round-6 C2): a closed plain-text quoted credential value
+// ends at its own closing quote, so a following diagnostic line or header that
+// ends with a quote stays intact instead of being swallowed by the redaction.
+func TestOpenDesignLimitSanitizerKeepsLinesAfterQuotedValue(t *testing.T) {
+	e := &Edge{}
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    []string
+	}{
+		{
+			name:    "bearer value keeps quoted note line",
+			body:    "Authorization: \"Bearer bearertokensecret\"\nnote: window limit reached \"model_window_limit\"",
+			secrets: []string{"bearertokensecret"},
+			keep:    []string{"Authorization=[redacted]", "note: window limit reached \"model_window_limit\""},
+		},
+		{
+			name:    "basic value keeps quoted quota line",
+			body:    "Authorization: \"Basic dXNlcjpwYXNz\"\nquota exceeded: \"model_window_limit\"",
+			secrets: []string{"dXNlcjpwYXNz"},
+			keep:    []string{"Authorization=[redacted]", "quota exceeded: \"model_window_limit\""},
+		},
+		{
+			name:    "following quoted cookie header keeps its own redaction",
+			body:    "Authorization: \"Basic abc\"\nCookie: \"session=xyz\"",
+			secrets: []string{"abc", "session=xyz"},
+			keep:    []string{"Authorization=[redacted]", "Cookie=[redacted]"},
+		},
+		{
+			name:    "cookie value keeps quoted reason line",
+			body:    "Cookie: \"session=abc123\"\nreason: \"quota_exceeded\"\nmodel_window_limit diagnostic-keep",
+			secrets: []string{"abc123"},
+			keep:    []string{"Cookie=[redacted]", "reason: \"quota_exceeded\"", "model_window_limit diagnostic-keep"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := e.sanitizeLimitBody([]byte(tc.body))
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("sanitized body leaked %q: %s", secret, got)
+				}
+			}
+			for _, keep := range tc.keep {
+				if !strings.Contains(got, keep) {
+					t.Fatalf("sanitized body lost %q: %s", keep, got)
+				}
+			}
+		})
+	}
+}
+
+// End-to-end log regression for the round-6 C2 shapes: the following diagnostic
+// lines survive in the real body=%q log line while the credential stays redacted.
+func TestOpenDesignLimitLogsKeepLinesAfterQuotedValue(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    []string
+	}{
+		{
+			name:    "bearer value keeps quoted note line",
+			body:    "Authorization: \"Bearer bearertokensecret\"\nnote: window limit reached \"model_window_limit\"",
+			secrets: []string{"bearertokensecret"},
+			keep:    []string{"Authorization=[redacted]", "note: window limit reached", "model_window_limit"},
+		},
+		{
+			name:    "basic value keeps quoted quota line",
+			body:    "Authorization: \"Basic dXNlcjpwYXNz\"\nquota exceeded: \"model_window_limit\"",
+			secrets: []string{"dXNlcjpwYXNz"},
+			keep:    []string{"Authorization=[redacted]", "quota exceeded:", "model_window_limit"},
+		},
+		{
+			name:    "following quoted cookie header keeps its own redaction",
+			body:    "Authorization: \"Basic abc\"\nCookie: \"session=xyz\"",
+			secrets: []string{"abc", "session=xyz"},
+			keep:    []string{"Authorization=[redacted]", "Cookie=[redacted]"},
+		},
+		{
+			name:    "cookie value keeps quoted reason line",
+			body:    "Cookie: \"session=abc123\"\nreason: \"quota_exceeded\"\nmodel_window_limit diagnostic-keep",
+			secrets: []string{"abc123"},
+			keep:    []string{"Cookie=[redacted]", "reason:", "model_window_limit diagnostic-keep"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := newFakeUpstream(t, http.StatusTooManyRequests, tc.body)
+			p1.setRetryAfter("2")
+			p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+			e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+			e.SetNow(fixedNow(base))
+			logs := captureLogs(t)
+
+			rec := serveChat(e, chatRequest("sess-kept-lines-after-quoted", `{"model":"m"}`))
+			if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+				t.Fatalf("kept lines fallback = %d %q", rec.Code, rec.Body.String())
+			}
+			logText := logs.String()
+			for _, secret := range tc.secrets {
+				if strings.Contains(logText, secret) {
+					t.Fatalf("logs leaked %q: %s", secret, logText)
+				}
+			}
+			for _, keep := range tc.keep {
+				if !strings.Contains(logText, keep) {
+					t.Fatalf("logs missing %q: %s", keep, logText)
+				}
+			}
+		})
+	}
+}
+
 // End-to-end log regression: round-4 body shapes never leak a credential to
 // the real body=%q log line, and the C3 diagnostic line stays in the log.
 func TestOpenDesignLimitLogsRound4Regressions(t *testing.T) {

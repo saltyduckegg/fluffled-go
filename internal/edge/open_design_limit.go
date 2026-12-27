@@ -746,25 +746,75 @@ func openDesignPlainQuoteAtLineEnd(s string, q int, quote byte) bool {
 	return true
 }
 
-// openDesignLastPlainClosingQuote returns the index of the last matching quote
-// in s[start:] that sits at the end of a line, or -1 when the value has no
-// closing quote. Closing at the last line-end quote keeps a quoted value's
-// inner quotes, Digest parameters and Cookie pairs inside the redaction instead
-// of exposing a tail, across newlines too, while a following line that carries
-// no line-end quote stays for the next match.
-func openDesignLastPlainClosingQuote(s string, start int, quote byte) int {
-	last := -1
+// openDesignPlainQuoteContinues reports whether a matching quote at the end of
+// a line is followed by a continuation line that still belongs to the value: a
+// folded Digest or Cookie value resumes with a leading ',' or ';' separator or
+// with an indented name= parameter. Such a quote is an inner quote, not the
+// value's closing quote.
+func openDesignPlainQuoteContinues(s string, q int) bool {
+	k := q + 1
+	for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
+		k++
+	}
+	if k >= len(s) {
+		return false
+	}
+	if s[k] == '\r' && k+1 < len(s) && s[k+1] == '\n' {
+		k++
+	}
+	if s[k] != '\r' && s[k] != '\n' {
+		return false
+	}
+	k++
+	indented := false
+	for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
+		indented = true
+		k++
+	}
+	if k >= len(s) {
+		return false
+	}
+	if s[k] == ',' || s[k] == ';' {
+		return true
+	}
+	if !indented {
+		return false
+	}
+	i := k
+	for i < len(s) && (isOpenDesignWordByte(s[i]) || s[i] == '-' || s[i] == '.') {
+		i++
+	}
+	return i > k && i < len(s) && s[i] == '=' && i+1 < len(s) && s[i+1] != '\r' && s[i+1] != '\n'
+}
+
+// openDesignPlainClosingValueEnd returns the index just past a quoted plain-text
+// credential value: the first matching quote in s[start:] that sits at the end
+// of a line and does not start a continuation line of the value. A line-end
+// quote followed by a continuation line is an inner quote, so the value keeps
+// running past it; when no later acceptable line-end quote exists the value
+// runs to the end of the text so a Digest parameter or Cookie pair tail cannot
+// leak. ok is false when the value has no closing quote at all.
+func openDesignPlainClosingValueEnd(s string, start int, quote byte) (int, bool) {
+	continued := false
 	for k := start; k < len(s); k++ {
 		c := s[k]
 		if c == '\\' && k+1 < len(s) {
 			k++
 			continue
 		}
-		if c == quote && openDesignPlainQuoteAtLineEnd(s, k, quote) {
-			last = k
+		if c != quote || !openDesignPlainQuoteAtLineEnd(s, k, quote) {
+			continue
 		}
+		if openDesignPlainQuoteContinues(s, k) {
+			continued = true
+			continue
+		}
+		return k + 1, true
 	}
-	return last
+	if continued {
+		return len(s), true
+	}
+	return 0, false
 }
 
 // openDesignCredentialValueEnd returns the index just past a credential value
@@ -773,9 +823,10 @@ func openDesignLastPlainClosingQuote(s string, start int, quote byte) int {
 // '}' and ']' are ordinary string characters and do not end it. In a malformed
 // JSON-like excerpt trustedJSON is false and a closing quote must be followed
 // by a plausible JSON continuation. In a plain-text body a quoted value runs to
-// its last line-end closing quote (or the line end for a value that starts on
-// the header's line, the end of the text for a folded one), so inner quotes,
-// Digest parameters and Cookie pairs never expose a tail; an unquoted value
+// its first line-end closing quote that does not start a continuation line (or
+// the line end for a same-line value with no closing quote, the end of the text
+// for a folded one), so inner quotes, Digest parameters and Cookie pairs never
+// expose a tail while following diagnostic lines stay intact; an unquoted value
 // runs to the end of the line. A non-cookie value also ends before a ';'
 // followed by another credential header so the following Cookie name survives
 // for its own redaction.
@@ -803,8 +854,8 @@ func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, open
 		return j
 	}
 	if openingQuote != 0 {
-		if last := openDesignLastPlainClosingQuote(s, start, openingQuote); last >= 0 {
-			return last + 1
+		if end, ok := openDesignPlainClosingValueEnd(s, start, openingQuote); ok {
+			return end
 		}
 		if valueFolded {
 			// A value folded onto a following line with no closing quote runs
