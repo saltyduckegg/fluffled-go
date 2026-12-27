@@ -1508,6 +1508,187 @@ func TestOpenDesignLimitLogsRedactPlainQuotedInnerQuotes(t *testing.T) {
 	}
 }
 
+// Round-6 regression: a plain-text quoted credential value never ends at an
+// inner quote, separator or whitespace when its tail continues, whether the
+// value closes on the same line, never closes, or spans lines. Digest
+// parameters, later Cookie pairs and multiline tails stay redacted.
+func TestOpenDesignLimitSanitizerRedactsPlainQuotedTailLeaks(t *testing.T) {
+	e := &Edge{}
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    []string
+	}{
+		{
+			name:    "bracket digest unclosed inner quote",
+			body:    `[open-design] rejected: Authorization: "Digest username="alice", response=deadbeefsecret`,
+			secrets: []string{"alice", "response=", "deadbeefsecret"},
+			keep:    []string{"[open-design] rejected:", "Authorization=[redacted]"},
+		},
+		{
+			name:    "bracket cookie separator tail",
+			body:    `[open-design] rejected: Cookie: "session=abc123"; token=deadbeefsecret`,
+			secrets: []string{"abc123", "deadbeefsecret"},
+			keep:    []string{"[open-design] rejected:", "Cookie=[redacted]"},
+		},
+		{
+			name:    "digest inner quotes before separator",
+			body:    `Authorization: "Digest username="alice" nonce="abc", response="SECRETDIGESTVAL""`,
+			secrets: []string{"alice", "abc", "SECRETDIGESTVAL"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "cookie inner quote before whitespace",
+			body:    `Cookie: "session="abc" token="SECRETCOOKIEVAL""`,
+			secrets: []string{"abc", "SECRETCOOKIEVAL"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "cookie second pair with no closing quote",
+			body:    `Cookie: "session=abc123"; token=SECRETCONTROL`,
+			secrets: []string{"abc123", "SECRETCONTROL"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "cookie inner quote with no closing quote",
+			body:    `Cookie: "session="abc token=SECRETCONTROL`,
+			secrets: []string{"abc", "SECRETCONTROL"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "multiline digest inner quote at line end",
+			body:    "Authorization: \"Digest username=\"alice\"\n , response=\"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "multiline cookie inner quote at line end",
+			body:    "Cookie: \"session=abc123\"\n , token=\"SECRETCOOKIEVAL\"",
+			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "folded next-line quoted value keeps following line",
+			body:    "Authorization: \"\nBasic dXNlcjpwYXNz\"\nquota exceeded: model_window_limit",
+			secrets: []string{"dXNlcjpwYXNz"},
+			keep:    []string{"Authorization=[redacted]", "quota exceeded: model_window_limit"},
+		},
+		{
+			name:    "folded multiline quoted cookie",
+			body:    "Cookie: \"\nsession=abc123\n token=SECRETCOOKIEVAL\"",
+			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "folded next-line quoted value before cookie",
+			body:    "Authorization: \"\nBasic dXNlcjpwYXNz\"\nCookie: session=sessioncookievalue123",
+			secrets: []string{"dXNlcjpwYXNz", "sessioncookievalue123"},
+			keep:    []string{"Authorization=[redacted]", "Cookie=[redacted]"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := e.sanitizeLimitBody([]byte(tc.body))
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("sanitized body leaked %q: %s", secret, got)
+				}
+			}
+			for _, keep := range tc.keep {
+				if !strings.Contains(got, keep) {
+					t.Fatalf("sanitized body lost %q: %s", keep, got)
+				}
+			}
+		})
+	}
+}
+
+// End-to-end log regression: the round-6 plain quoted tail shapes reach the
+// real body=%q log line only redacted.
+func TestOpenDesignLimitLogsRedactPlainQuotedTailLeaks(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    string
+	}{
+		{
+			name:    "bracket cookie separator tail",
+			body:    `[open-design] rejected: Cookie: "session=abc123"; token=deadbeefsecret`,
+			secrets: []string{"abc123", "deadbeefsecret"},
+			keep:    "Cookie=[redacted]",
+		},
+		{
+			name:    "digest unclosed inner quote",
+			body:    `[open-design] rejected: Authorization: "Digest username="alice", response=deadbeefsecret`,
+			secrets: []string{"alice", "deadbeefsecret"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "digest inner quotes before separator",
+			body:    `Authorization: "Digest username="alice" nonce="abc", response="SECRETDIGESTVAL""`,
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "cookie inner quote before whitespace",
+			body:    `Cookie: "session="abc" token="SECRETCOOKIEVAL""`,
+			secrets: []string{"abc", "SECRETCOOKIEVAL"},
+			keep:    "Cookie=[redacted]",
+		},
+		{
+			name:    "cookie second pair with no closing quote",
+			body:    `Cookie: "session=abc123"; token=SECRETCONTROL`,
+			secrets: []string{"abc123", "SECRETCONTROL"},
+			keep:    "Cookie=[redacted]",
+		},
+		{
+			name:    "multiline digest inner quote at line end",
+			body:    "Authorization: \"Digest username=\"alice\"\n , response=\"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "folded multiline quoted cookie",
+			body:    "Cookie: \"\nsession=abc123\n token=SECRETCOOKIEVAL\"",
+			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
+			keep:    "Cookie=[redacted]",
+		},
+		{
+			name:    "folded next-line quoted value before cookie",
+			body:    "Authorization: \"\nBasic dXNlcjpwYXNz\"\nCookie: session=sessioncookievalue123",
+			secrets: []string{"dXNlcjpwYXNz", "sessioncookievalue123"},
+			keep:    "Authorization=[redacted]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := newFakeUpstream(t, http.StatusTooManyRequests, tc.body)
+			p1.setRetryAfter("2")
+			p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+			e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+			e.SetNow(fixedNow(base))
+			logs := captureLogs(t)
+
+			rec := serveChat(e, chatRequest("sess-plain-quoted-tail", `{"model":"m"}`))
+			if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+				t.Fatalf("plain quoted tail fallback = %d %q", rec.Code, rec.Body.String())
+			}
+			logText := logs.String()
+			for _, secret := range tc.secrets {
+				if strings.Contains(logText, secret) {
+					t.Fatalf("logs leaked %q: %s", secret, logText)
+				}
+			}
+			if !strings.Contains(logText, tc.keep) {
+				t.Fatalf("logs missing %q: %s", tc.keep, logText)
+			}
+		})
+	}
+}
+
 // End-to-end log regression: round-4 body shapes never leak a credential to
 // the real body=%q log line, and the C3 diagnostic line stays in the log.
 func TestOpenDesignLimitLogsRound4Regressions(t *testing.T) {

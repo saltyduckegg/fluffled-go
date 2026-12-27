@@ -361,6 +361,7 @@ type openDesignCredentialHeaderMatch struct {
 	nameLen      int
 	valueStart   int
 	openingQuote byte
+	valueFolded  bool
 	cookie       bool
 	quotedName   bool
 }
@@ -544,11 +545,15 @@ func matchOpenDesignCredentialHeader(s string, i int) (openDesignCredentialHeade
 		indented := afterBreak >= 0 && j > afterBreak
 		var opening byte
 		quotePos := -1
+		valueFolded := false
 		if j < len(s) && (s[j] == '"' || s[j] == '\'') {
 			opening = s[j]
 			quotePos = j
 			j++
 			for j < len(s) && isOpenDesignWhitespace(s[j]) {
+				if s[j] == '\r' || s[j] == '\n' {
+					valueFolded = true
+				}
 				j++
 			}
 		}
@@ -589,6 +594,7 @@ func matchOpenDesignCredentialHeader(s string, i int) (openDesignCredentialHeade
 			nameLen:      len(h.name),
 			valueStart:   j,
 			openingQuote: opening,
+			valueFolded:  valueFolded,
 			cookie:       h.cookie,
 			quotedName:   quotedName,
 		}, true
@@ -719,51 +725,46 @@ func openDesignJSONQuoteEndsValue(s string, j int) bool {
 	return openDesignJSONContinuationOK(s, j+1)
 }
 
-// openDesignHasLaterPlainClosingQuote reports whether another matching quote
-// that could close the value follows the candidate quote in s[start:]. A quote
-// followed by a punctuation separator may belong to an inner quoted token (for
-// example the quote after username in a Digest value) when the real closing
-// quote comes later.
-func openDesignHasLaterPlainClosingQuote(s string, start int, quote byte) bool {
+// openDesignPlainQuoteAtLineEnd reports whether the matching quote at s[q] can
+// close a plain-text credential value: only spaces or tabs separate it from a
+// line break or the end of the text. An inner quoted token (for example the
+// quote after username in a Digest value) is followed by more value text, so
+// it is not a closing match.
+func openDesignPlainQuoteAtLineEnd(s string, q int, quote byte) bool {
+	if q >= len(s) || s[q] != quote {
+		return false
+	}
+	for k := q + 1; k < len(s); k++ {
+		switch s[k] {
+		case ' ', '\t':
+			continue
+		case '\r', '\n':
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+// openDesignLastPlainClosingQuote returns the index of the last matching quote
+// in s[start:] that sits at the end of a line, or -1 when the value has no
+// closing quote. Closing at the last line-end quote keeps a quoted value's
+// inner quotes, Digest parameters and Cookie pairs inside the redaction instead
+// of exposing a tail, across newlines too, while a following line that carries
+// no line-end quote stays for the next match.
+func openDesignLastPlainClosingQuote(s string, start int, quote byte) int {
+	last := -1
 	for k := start; k < len(s); k++ {
 		c := s[k]
 		if c == '\\' && k+1 < len(s) {
 			k++
 			continue
 		}
-		if c != quote {
-			continue
-		}
-		if k+1 >= len(s) {
-			return true
-		}
-		switch s[k+1] {
-		case '\r', '\n', ' ', '\t', ',', ';', '}', ']':
-			return true
+		if c == quote && openDesignPlainQuoteAtLineEnd(s, k, quote) {
+			last = k
 		}
 	}
-	return false
-}
-
-// openDesignPlainQuoteEndsValue reports whether the matching quote at
-// quotePos closes a plain-text credential value that began with an opening
-// quote. Only a quote followed by a value terminator closes it: end of text, a
-// line break, horizontal whitespace, or a structural separator. A separator
-// followed later by another qualifying quote is treated as an inner quoted
-// token so a Digest parameter or doubled inner quote cannot expose the tail.
-func openDesignPlainQuoteEndsValue(s string, quotePos int, quote byte) bool {
-	next := quotePos + 1
-	if next >= len(s) {
-		return true
-	}
-	switch s[next] {
-	case '\r', '\n', ' ', '\t':
-		return true
-	case ',', ';', '}', ']':
-		return !openDesignHasLaterPlainClosingQuote(s, next, quote)
-	default:
-		return false
-	}
+	return last
 }
 
 // openDesignCredentialValueEnd returns the index just past a credential value
@@ -772,11 +773,13 @@ func openDesignPlainQuoteEndsValue(s string, quotePos int, quote byte) bool {
 // '}' and ']' are ordinary string characters and do not end it. In a malformed
 // JSON-like excerpt trustedJSON is false and a closing quote must be followed
 // by a plausible JSON continuation. In a plain-text body a quoted value runs to
-// its matching quote across lines (or the end if unclosed), while an unquoted
-// value runs to the end of the line. A non-cookie value also ends before a ';'
+// its last line-end closing quote (or the line end for a value that starts on
+// the header's line, the end of the text for a folded one), so inner quotes,
+// Digest parameters and Cookie pairs never expose a tail; an unquoted value
+// runs to the end of the line. A non-cookie value also ends before a ';'
 // followed by another credential header so the following Cookie name survives
 // for its own redaction.
-func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, openingQuote byte, trustedJSON bool) int {
+func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, openingQuote byte, valueFolded, trustedJSON bool) int {
 	j := start
 	if inJSON {
 		for j < len(s) {
@@ -800,19 +803,17 @@ func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, open
 		return j
 	}
 	if openingQuote != 0 {
-		for j < len(s) {
-			c := s[j]
-			if c == '\\' && j+1 < len(s) {
-				j += 2
-				continue
-			}
-			if c == openingQuote {
-				if openDesignPlainQuoteEndsValue(s, j, openingQuote) {
-					return j + 1
-				}
-				j++
-				continue
-			}
+		if last := openDesignLastPlainClosingQuote(s, start, openingQuote); last >= 0 {
+			return last + 1
+		}
+		if valueFolded {
+			// A value folded onto a following line with no closing quote runs
+			// to the end so its continuation cannot leak.
+			return len(s)
+		}
+		// A same-line quoted value with no closing quote follows the plain-text
+		// line boundary, keeping later diagnostic lines.
+		for j < len(s) && s[j] != '\r' && s[j] != '\n' {
 			j++
 		}
 		return j
@@ -930,7 +931,7 @@ func redactOpenDesignCredentialHeaders(s string) string {
 			continue
 		}
 		inJSON := openDesignCredentialInJSON(s, i, m, validJSON, jsonPrefix, jsonExcerpt)
-		end := openDesignCredentialValueEnd(s, m.valueStart, m.cookie, inJSON, m.openingQuote, inJSON && (validJSON || jsonPrefix))
+		end := openDesignCredentialValueEnd(s, m.valueStart, m.cookie, inJSON, m.openingQuote, m.valueFolded, inJSON && (validJSON || jsonPrefix))
 		b.WriteString(s[i : i+m.nameLen])
 		b.WriteString("=[redacted]")
 		i = end
