@@ -719,6 +719,53 @@ func openDesignJSONQuoteEndsValue(s string, j int) bool {
 	return openDesignJSONContinuationOK(s, j+1)
 }
 
+// openDesignHasLaterPlainClosingQuote reports whether another matching quote
+// that could close the value follows the candidate quote in s[start:]. A quote
+// followed by a punctuation separator may belong to an inner quoted token (for
+// example the quote after username in a Digest value) when the real closing
+// quote comes later.
+func openDesignHasLaterPlainClosingQuote(s string, start int, quote byte) bool {
+	for k := start; k < len(s); k++ {
+		c := s[k]
+		if c == '\\' && k+1 < len(s) {
+			k++
+			continue
+		}
+		if c != quote {
+			continue
+		}
+		if k+1 >= len(s) {
+			return true
+		}
+		switch s[k+1] {
+		case '\r', '\n', ' ', '\t', ',', ';', '}', ']':
+			return true
+		}
+	}
+	return false
+}
+
+// openDesignPlainQuoteEndsValue reports whether the matching quote at
+// quotePos closes a plain-text credential value that began with an opening
+// quote. Only a quote followed by a value terminator closes it: end of text, a
+// line break, horizontal whitespace, or a structural separator. A separator
+// followed later by another qualifying quote is treated as an inner quoted
+// token so a Digest parameter or doubled inner quote cannot expose the tail.
+func openDesignPlainQuoteEndsValue(s string, quotePos int, quote byte) bool {
+	next := quotePos + 1
+	if next >= len(s) {
+		return true
+	}
+	switch s[next] {
+	case '\r', '\n', ' ', '\t':
+		return true
+	case ',', ';', '}', ']':
+		return !openDesignHasLaterPlainClosingQuote(s, next, quote)
+	default:
+		return false
+	}
+}
+
 // openDesignCredentialValueEnd returns the index just past a credential value
 // starting at start. In a JSON body the value runs to the closing JSON string
 // quote, consuming backslash escapes so `\"` and `\\` stay inside the value;
@@ -760,7 +807,11 @@ func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, open
 				continue
 			}
 			if c == openingQuote {
-				return j + 1
+				if openDesignPlainQuoteEndsValue(s, j, openingQuote) {
+					return j + 1
+				}
+				j++
+				continue
 			}
 			j++
 		}

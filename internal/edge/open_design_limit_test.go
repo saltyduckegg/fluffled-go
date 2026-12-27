@@ -1406,6 +1406,108 @@ func TestOpenDesignLimitSanitizerRound4Regressions(t *testing.T) {
 	}
 }
 
+// Plain-text credential values whose opening quote is followed by inner
+// quoted tokens must redact to the real closing quote, not stop at the first
+// inner quote and expose the rest of the value.
+func TestOpenDesignLimitSanitizerRedactsPlainQuotedInnerQuotes(t *testing.T) {
+	e := &Edge{}
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    []string
+	}{
+		{
+			name:    "bearer inner quote",
+			body:    `Authorization: "Bearer "secret""`,
+			secrets: []string{"secret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "digest inner quoted parameters",
+			body:    `Authorization: "Digest username="alice", response="secret""`,
+			secrets: []string{"alice", "secret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "cookie inner quote",
+			body:    `Cookie: "session="cookieinnerquotes""`,
+			secrets: []string{"cookieinnerquotes", "session="},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := e.sanitizeLimitBody([]byte(tc.body))
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("sanitized body leaked %q: %s", secret, got)
+				}
+			}
+			for _, keep := range tc.keep {
+				if !strings.Contains(got, keep) {
+					t.Fatalf("sanitized body lost %q: %s", keep, got)
+				}
+			}
+		})
+	}
+}
+
+// End-to-end log regression: plain-text quoted credentials with inner quotes
+// never leak their tails to the real body=%q log line.
+func TestOpenDesignLimitLogsRedactPlainQuotedInnerQuotes(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    string
+	}{
+		{
+			name:    "bearer inner quote",
+			body:    `Authorization: "Bearer "secret""`,
+			secrets: []string{"secret"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "digest inner quoted parameters",
+			body:    `Authorization: "Digest username="alice", response="secret""`,
+			secrets: []string{"alice", "secret"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "cookie inner quote",
+			body:    `Cookie: "session="cookieinnerquotes""`,
+			secrets: []string{"cookieinnerquotes"},
+			keep:    "Cookie=[redacted]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := newFakeUpstream(t, http.StatusTooManyRequests, tc.body)
+			p1.setRetryAfter("2")
+			p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+			e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+			e.SetNow(fixedNow(base))
+			logs := captureLogs(t)
+
+			rec := serveChat(e, chatRequest("sess-plain-quoted-inner", `{"model":"m"}`))
+			if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+				t.Fatalf("plain quoted inner fallback = %d %q", rec.Code, rec.Body.String())
+			}
+			logText := logs.String()
+			for _, secret := range tc.secrets {
+				if strings.Contains(logText, secret) {
+					t.Fatalf("logs leaked %q: %s", secret, logText)
+				}
+			}
+			if !strings.Contains(logText, tc.keep) {
+				t.Fatalf("logs missing %q: %s", tc.keep, logText)
+			}
+		})
+	}
+}
+
 // End-to-end log regression: round-4 body shapes never leak a credential to
 // the real body=%q log line, and the C3 diagnostic line stays in the log.
 func TestOpenDesignLimitLogsRound4Regressions(t *testing.T) {
