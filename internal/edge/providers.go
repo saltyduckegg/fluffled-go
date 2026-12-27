@@ -315,10 +315,12 @@ func formatProviderSkips(skips []providerSkip) string {
 }
 
 // selectProvider chooses the provider for one attempt. A cold point or new
-// session selects the first usable provider in priority order; otherwise the
-// session sticks to its recorded provider while that provider is usable. Every
-// state change is logged with provider names and reasons, never credentials.
-func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold bool, tried map[string]bool, forced ...string) (*providerRuntime, selectionInfo) {
+// session selects the first usable provider in priority order, or the
+// strategy's preferred provider family when the request names an explicit
+// strategy; otherwise the session sticks to its recorded provider while that
+// provider is usable. Every state change is logged with provider names and
+// reasons, never credentials.
+func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold bool, tried map[string]bool, strategy ModelStrategy, forced ...string) (*providerRuntime, selectionInfo) {
 	hint := ""
 	if len(forced) > 0 {
 		hint = forced[0]
@@ -392,6 +394,23 @@ func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold 
 			if _, recIdx := e.providerByNameLocked(rec.provider); recIdx >= 0 && eff[recIdx] == "" {
 				chosenIdx = recIdx
 				info.mode = "sticky"
+			}
+		}
+		if chosenIdx < 0 {
+			// An explicit strategy prefers its provider family on a cold or
+			// new selection, before the configured priority order. A
+			// hub-provided hint always wins, and a warm session keeps its
+			// provider above. A preferred family with no usable provider falls
+			// through to the configured order.
+			if strategy != ModelStrategyDefault && (cold || rec == nil) && hint == "" {
+				if preferred := e.strategyProviderIndex(strategy, eff); preferred >= 0 {
+					chosenIdx = preferred
+					if cold {
+						info.mode = "cold"
+					} else {
+						info.mode = "new"
+					}
+				}
 			}
 		}
 		if chosenIdx < 0 {
@@ -540,6 +559,9 @@ func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold 
 
 	sessionLabel := sessionKeyOrDash(sessionKey)
 	line := fmt.Sprintf("provider: session=%s selected=%s order=%d mode=%s", sessionLabel, chosen.cfg.Name, info.order, info.mode)
+	if strategy != ModelStrategyDefault {
+		line += " rule=" + string(strategy)
+	}
 	if info.coldReason != "" {
 		line += " cold=" + info.coldReason
 	}
@@ -557,6 +579,28 @@ func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold 
 		log.Printf("provider: recovery session=%s provider=%s reason=%s", sessionLabel, chosen.cfg.Name, providerRecoveryReason(info))
 	}
 	return chosen, info
+}
+
+// strategyProviderIndex returns the index of the strategy's preferred provider
+// family (first configured provider of that name) when it is currently usable,
+// or -1. Only the exact configured provider names count: open-design and
+// opencode-go.
+func (e *Edge) strategyProviderIndex(strategy ModelStrategy, eff []string) int {
+	preferred := ""
+	switch strategy {
+	case ModelStrategyOpenDesign:
+		preferred = OpenDesignProviderName
+	case ModelStrategyOpencode:
+		preferred = OpencodeProviderName
+	default:
+		return -1
+	}
+	for i, p := range e.providers {
+		if p.cfg.Name == preferred && eff[i] == "" {
+			return i
+		}
+	}
+	return -1
 }
 
 func providerRecoveryReason(info selectionInfo) string {
@@ -855,15 +899,27 @@ func (e *Edge) ActiveProvider() (string, string) {
 }
 
 // rewriteRequestModel replaces the top-level "model" field of a JSON object
-// body when model is non-empty. Non-JSON and non-object bodies pass through
-// unchanged.
+// body. A provider's configured model wins verbatim. Without one, a recognized
+// strategy model id is normalized to the base model so no -opendesign/-opencode
+// suffix reaches an upstream; the base model and unknown client models pass
+// through unchanged. Non-JSON and non-object bodies pass through unchanged.
 func rewriteRequestModel(body []byte, model string) []byte {
-	if model == "" || len(body) == 0 {
+	if len(body) == 0 {
 		return body
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
 		return body
+	}
+	if model == "" {
+		clientModel, ok := requestModel(body)
+		if !ok {
+			return body
+		}
+		model = NormalizedModel(clientModel)
+		if model == clientModel {
+			return body
+		}
 	}
 	raw, err := json.Marshal(model)
 	if err != nil {
