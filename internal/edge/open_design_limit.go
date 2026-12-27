@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -361,6 +362,7 @@ type openDesignCredentialHeaderMatch struct {
 	valueStart   int
 	openingQuote byte
 	cookie       bool
+	quotedName   bool
 }
 
 func isOpenDesignWordByte(b byte) bool {
@@ -371,13 +373,124 @@ func isOpenDesignWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
+// openDesignQuotedTokenIsJSONKey reports whether the quoted token that opens at
+// s[quotePos] is followed by ':', as a JSON object key is, rather than being a
+// string value. A next-line match must not consume a following key as the
+// value of an empty credential header.
+func openDesignQuotedTokenIsJSONKey(s string, quotePos int, quote byte) bool {
+	j := quotePos + 1
+	closed := false
+	for j < len(s) {
+		c := s[j]
+		if c == '\\' && j+1 < len(s) {
+			j += 2
+			continue
+		}
+		if c == quote {
+			j++
+			closed = true
+			break
+		}
+		if c == '\r' || c == '\n' {
+			return false
+		}
+		j++
+	}
+	if !closed {
+		return false
+	}
+	for j < len(s) && isOpenDesignWhitespace(s[j]) {
+		j++
+	}
+	return j < len(s) && s[j] == ':'
+}
+
+// looksLikeOpenDesignCredentialHeaderAt reports whether s[i:] starts a
+// credential header name followed by ':' or '='. A leading quote is accepted
+// only with its closing quote before the separator, so a quoted JSON key like
+// `"Cookie":` counts while a quoted value whose text happens to start with
+// `Cookie:` does not.
+func looksLikeOpenDesignCredentialHeaderAt(s string, i int) bool {
+	var quoted byte
+	if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+		quoted = s[i]
+		i++
+	}
+	if i > 0 && isOpenDesignWordByte(s[i-1]) {
+		return false
+	}
+	for _, h := range openDesignCredentialHeaderNames {
+		end := i + len(h.name)
+		if end > len(s) || !strings.EqualFold(s[i:end], h.name) {
+			continue
+		}
+		if end < len(s) && isOpenDesignWordByte(s[end]) {
+			continue
+		}
+		j := end
+		for j < len(s) && isOpenDesignWhitespace(s[j]) {
+			j++
+		}
+		if quoted != 0 {
+			if j >= len(s) || s[j] != quoted {
+				continue
+			}
+			j++
+			for j < len(s) && isOpenDesignWhitespace(s[j]) {
+				j++
+			}
+		} else if j < len(s) && (s[j] == '"' || s[j] == '\'') {
+			j++
+			for j < len(s) && isOpenDesignWhitespace(s[j]) {
+				j++
+			}
+		}
+		if j < len(s) && (s[j] == ':' || s[j] == '=') {
+			return true
+		}
+	}
+	return false
+}
+
+// looksLikeOpenDesignCredentialValueLine reports whether an unindented
+// next-line value looks like a folded credential continuation rather than a
+// diagnostic prose line.
+func looksLikeOpenDesignCredentialValueLine(s string, i int) bool {
+	end := i
+	for end < len(s) && s[end] != '\r' && s[end] != '\n' {
+		end++
+	}
+	line := strings.TrimSpace(s[i:end])
+	if line == "" {
+		return false
+	}
+	lower := strings.ToLower(line)
+	for _, scheme := range []string{
+		"basic ", "bearer ", "digest ", "token ", "negotiate ",
+		"aws4-hmac-sha256 ", "apikey ", "api-key ",
+	} {
+		if strings.HasPrefix(lower, scheme) {
+			return true
+		}
+	}
+	firstField := line
+	if idx := strings.IndexAny(firstField, " \t;,"); idx >= 0 {
+		firstField = firstField[:idx]
+	}
+	eq := strings.IndexByte(firstField, '=')
+	return eq > 0 && eq < len(firstField)-1
+}
+
 // matchOpenDesignCredentialHeader reports whether s[i:] starts a credential
 // header: a word-bounded name, an optional quote, ':' or '=', then an optional
-// quote opening the value. Any whitespace, including a line break, may separate
-// those parts, so a header whose value is folded onto the next line and a
-// pretty-printed JSON field whose value follows a newline are still matched.
+// quote opening the value. Any whitespace, including a single line break, may
+// separate those parts, so a header whose value is folded onto the next line
+// and a pretty-printed JSON field whose value follows a newline are still
+// matched. A blank line, a column-0 prose line or another credential header is
+// not consumed as an empty header's value, and whitespace after an opening
+// quote is skipped so a quoted value folded onto the next line is redacted.
 // valueStart is just past the opening quote, which openingQuote records for
-// plain-text quote tracking.
+// value boundary handling.
 func matchOpenDesignCredentialHeader(s string, i int) (openDesignCredentialHeaderMatch, bool) {
 	if i > 0 && isOpenDesignWordByte(s[i-1]) {
 		return openDesignCredentialHeaderMatch{}, false
@@ -394,7 +507,11 @@ func matchOpenDesignCredentialHeader(s string, i int) (openDesignCredentialHeade
 		for j < len(s) && isOpenDesignWhitespace(s[j]) {
 			j++
 		}
-		if j < len(s) && (s[j] == '"' || s[j] == '\'') {
+		var quotedName bool
+		if j < len(s) && s[j] == '"' {
+			quotedName = true
+			j++
+		} else if j < len(s) && s[j] == '\'' {
 			j++
 		}
 		for j < len(s) && isOpenDesignWhitespace(s[j]) {
@@ -404,22 +521,77 @@ func matchOpenDesignCredentialHeader(s string, i int) (openDesignCredentialHeade
 			return openDesignCredentialHeaderMatch{}, false
 		}
 		j++
+		lineBreaks := 0
+		lastWasCR := false
+		afterBreak := -1
 		for j < len(s) && isOpenDesignWhitespace(s[j]) {
+			c := s[j]
+			if c == '\r' {
+				lineBreaks++
+				afterBreak = j + 1
+			} else if c == '\n' {
+				if !lastWasCR {
+					lineBreaks++
+				}
+				afterBreak = j + 1
+			}
+			lastWasCR = c == '\r'
 			j++
 		}
+		if lineBreaks > 1 {
+			return openDesignCredentialHeaderMatch{}, false
+		}
+		indented := afterBreak >= 0 && j > afterBreak
 		var opening byte
+		quotePos := -1
 		if j < len(s) && (s[j] == '"' || s[j] == '\'') {
 			opening = s[j]
+			quotePos = j
 			j++
+			for j < len(s) && isOpenDesignWhitespace(s[j]) {
+				j++
+			}
+		}
+		if lineBreaks == 1 {
+			if opening != 0 && quotePos >= 0 && openDesignQuotedTokenIsJSONKey(s, quotePos, opening) {
+				return openDesignCredentialHeaderMatch{}, false
+			}
+			tokenStart := j
+			if opening != 0 {
+				tokenStart = quotePos
+			}
+			if looksLikeOpenDesignCredentialHeaderAt(s, tokenStart) {
+				return openDesignCredentialHeaderMatch{}, false
+			}
+			if opening == 0 && !indented && !looksLikeOpenDesignCredentialValueLine(s, j) {
+				return openDesignCredentialHeaderMatch{}, false
+			}
 		}
 		if opening != 0 {
 			if j >= len(s) || s[j] == opening {
 				return openDesignCredentialHeaderMatch{}, false
 			}
-		} else if j >= len(s) || s[j] == '}' || s[j] == ']' || s[j] == ',' || s[j] == ';' {
-			return openDesignCredentialHeaderMatch{}, false
+		} else {
+			if j >= len(s) {
+				return openDesignCredentialHeaderMatch{}, false
+			}
+			if s[j] == '}' || s[j] == ']' || s[j] == ',' || s[j] == ';' {
+				k := j
+				for k < len(s) && (isOpenDesignWhitespace(s[k]) || s[k] == ',' || s[k] == ';') {
+					k++
+				}
+				if k >= len(s) || s[k] == '}' || s[k] == ']' {
+					return openDesignCredentialHeaderMatch{}, false
+				}
+			}
 		}
-		return openDesignCredentialHeaderMatch{nameLen: len(h.name), valueStart: j, openingQuote: opening, cookie: h.cookie}, true
+		return openDesignCredentialHeaderMatch{
+			nameLen:      len(h.name),
+			valueStart:   j,
+			openingQuote: opening,
+			cookie:       h.cookie,
+			quotedName:   quotedName,
+		}, true
 	}
 	return openDesignCredentialHeaderMatch{}, false
 }
@@ -431,38 +603,176 @@ func startsOpenDesignCredentialHeader(s string, i int) bool {
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 		i++
 	}
-	_, ok := matchOpenDesignCredentialHeader(s, i)
-	return ok
+	return looksLikeOpenDesignCredentialHeaderAt(s, i)
+}
+
+// openDesignQuotedJSONMemberOK reports whether the JSON string starting at
+// s[pos] can be a following object key or array value in a malformed JSON-like
+// excerpt.
+func openDesignQuotedJSONMemberOK(s string, pos int) bool {
+	if pos >= len(s) || s[pos] != '"' {
+		return false
+	}
+	j := pos + 1
+	closed := false
+	for j < len(s) {
+		c := s[j]
+		if c == '\\' && j+1 < len(s) {
+			j += 2
+			continue
+		}
+		if c == '"' {
+			j++
+			closed = true
+			break
+		}
+		if c == '\r' || c == '\n' {
+			return false
+		}
+		j++
+	}
+	if !closed {
+		return true
+	}
+	for j < len(s) && isOpenDesignWhitespace(s[j]) {
+		j++
+	}
+	if j >= len(s) {
+		return true
+	}
+	switch s[j] {
+	case ':', ',', '}', ']':
+		return true
+	default:
+		return false
+	}
+}
+
+// openDesignStartsJSONValue reports whether s[pos:] begins a JSON value rather
+// than an unquoted word like a Digest parameter name.
+func openDesignStartsJSONValue(s string, pos int) bool {
+	if pos >= len(s) {
+		return false
+	}
+	c := s[pos]
+	switch {
+	case c == '"' || c == '{' || c == '[' || c == '-' || (c >= '0' && c <= '9'):
+		return true
+	}
+	for _, lit := range []string{"true", "false", "null"} {
+		if strings.HasPrefix(s[pos:], lit) {
+			end := pos + len(lit)
+			if end >= len(s) || !isOpenDesignWordByte(s[end]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// openDesignJSONContinuationOK reports whether s[pos:], the text after a quote
+// that may close a credential string in a malformed JSON-like excerpt, starts
+// a plausible JSON continuation (closing brackets, a comma and next member, or
+// another member). It keeps a quote inside an unescaped credential value from
+// ending redaction early and exposing the value's tail.
+func openDesignJSONContinuationOK(s string, pos int) bool {
+	skip := func() {
+		for pos < len(s) && isOpenDesignWhitespace(s[pos]) {
+			pos++
+		}
+	}
+	skip()
+	for pos < len(s) {
+		switch s[pos] {
+		case '}', ']':
+			pos++
+			skip()
+		case ',':
+			pos++
+			skip()
+			if pos >= len(s) {
+				return true
+			}
+			switch s[pos] {
+			case '}', ']':
+				pos++
+				skip()
+			case '"':
+				return openDesignQuotedJSONMemberOK(s, pos)
+			default:
+				return openDesignStartsJSONValue(s, pos)
+			}
+		case '"':
+			return openDesignQuotedJSONMemberOK(s, pos)
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// openDesignJSONQuoteEndsValue reports whether the quote at s[j] closes the
+// credential's JSON string in a malformed JSON-like excerpt. Only a quote
+// followed by a plausible JSON continuation ends the value; a doubled or
+// unescaped quote inside the credential text is skipped past.
+func openDesignJSONQuoteEndsValue(s string, j int) bool {
+	return openDesignJSONContinuationOK(s, j+1)
 }
 
 // openDesignCredentialValueEnd returns the index just past a credential value
 // starting at start. In a JSON body the value runs to the closing JSON string
 // quote, consuming backslash escapes so `\"` and `\\` stay inside the value;
-// '}' and ']' are ordinary string characters and do not end it. In a
-// plain-text body quotes are part of the value and it runs to the end of the
-// line. A non-cookie value also ends before a ';' followed by another
-// credential header so the following Cookie name survives for its own
-// redaction.
-func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, openingQuote byte) int {
+// '}' and ']' are ordinary string characters and do not end it. In a malformed
+// JSON-like excerpt trustedJSON is false and a closing quote must be followed
+// by a plausible JSON continuation. In a plain-text body a quoted value runs to
+// its matching quote across lines (or the end if unclosed), while an unquoted
+// value runs to the end of the line. A non-cookie value also ends before a ';'
+// followed by another credential header so the following Cookie name survives
+// for its own redaction.
+func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, openingQuote byte, trustedJSON bool) int {
 	j := start
-	quote := byte(0)
-	if !inJSON {
-		quote = openingQuote
-	}
-	for j < len(s) {
-		c := s[j]
-		if c == '\r' || c == '\n' {
-			break
-		}
-		if inJSON {
+	if inJSON {
+		for j < len(s) {
+			c := s[j]
 			if c == '\\' && j+1 < len(s) {
 				j += 2
 				continue
 			}
 			if c == '"' {
+				if trustedJSON || openDesignJSONQuoteEndsValue(s, j) {
+					break
+				}
+				j++
+				continue
+			}
+			if !cookie && c == ';' && startsOpenDesignCredentialHeader(s, j+1) {
 				break
 			}
-		} else if c == '"' || c == '\'' {
+			j++
+		}
+		return j
+	}
+	if openingQuote != 0 {
+		for j < len(s) {
+			c := s[j]
+			if c == '\\' && j+1 < len(s) {
+				j += 2
+				continue
+			}
+			if c == openingQuote {
+				return j + 1
+			}
+			j++
+		}
+		return j
+	}
+	quote := byte(0)
+	for j < len(s) {
+		c := s[j]
+		if c == '\r' || c == '\n' {
+			break
+		}
+		if c == '"' || c == '\'' {
 			if quote == 0 {
 				quote = c
 			} else if quote == c {
@@ -480,22 +790,85 @@ func openDesignCredentialValueEnd(s string, start int, cookie, inJSON bool, open
 }
 
 // looksLikeJSONExcerpt reports whether s starts, after optional whitespace, as
-// a JSON object or array. A JSON body cut to the log cap is no longer valid
-// JSON but must keep JSON value boundaries so fields after a credential value
-// survive instead of the plain-text rule consuming the rest of the line.
+// a JSON object or array with a JSON-looking next token. A JSON body cut to the
+// log cap is no longer valid JSON but must keep JSON value boundaries so fields
+// after a credential value survive instead of the plain-text rule consuming the
+// rest of the line. Plain-text bracket or brace prefixes such as `[warn]`,
+// `[redacted]` or `{gateway}` are not JSON excerpts.
 func looksLikeJSONExcerpt(s string) bool {
 	i := 0
 	for i < len(s) && isOpenDesignWhitespace(s[i]) {
 		i++
 	}
-	return i < len(s) && (s[i] == '{' || s[i] == '[')
+	if i >= len(s) || (s[i] != '{' && s[i] != '[') {
+		return false
+	}
+	opener := s[i]
+	i++
+	for i < len(s) && isOpenDesignWhitespace(s[i]) {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	c := s[i]
+	if opener == '{' {
+		return c == '"' || c == '}'
+	}
+	switch {
+	case c == '"' || c == '{' || c == '[' || c == ']':
+		return true
+	case c == '-' || (c >= '0' && c <= '9'):
+		return true
+	case c == 't' || c == 'f' || c == 'n':
+		return true
+	default:
+		return false
+	}
+}
+
+// isOpenDesignJSONPrefix reports whether s is a prefix of valid JSON (possibly
+// cut off mid-token or mid-string at the log cap). A malformed JSON-like body
+// with a syntax error before its end returns false, so its credential values
+// fall back to safer boundary rules.
+func isOpenDesignJSONPrefix(s string) bool {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	for {
+		_, err := dec.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return errors.Is(err, io.ErrUnexpectedEOF)
+		}
+	}
+}
+
+// openDesignCredentialInJSON reports whether the credential match at s[i:]
+// sits in JSON text, so its value ends at a JSON string quote instead of the
+// line end. Valid JSON and a truncated JSON prefix use JSON boundaries
+// throughout. A malformed JSON-like excerpt only trusts a quoted JSON field
+// name (preceded by a quote and followed by its closing quote before ':'), so a
+// plain-text header echo after a bracket or brace prefix, or an unescaped quote
+// inside a malformed JSON message, keeps the safe plain-text rule.
+func openDesignCredentialInJSON(s string, i int, m openDesignCredentialHeaderMatch, validJSON, jsonPrefix, jsonExcerpt bool) bool {
+	if validJSON || jsonPrefix {
+		return true
+	}
+	if !jsonExcerpt {
+		return false
+	}
+	return i > 0 && s[i-1] == '"' && m.quotedName
 }
 
 // redactOpenDesignCredentialHeaders replaces each complete Authorization,
 // X-Api-Key/Api-Key and Cookie-style value with [redacted], keeping the header
 // name, surrounding diagnostic text and following JSON fields.
 func redactOpenDesignCredentialHeaders(s string) string {
-	inJSON := json.Valid([]byte(s)) || looksLikeJSONExcerpt(s)
+	validJSON := json.Valid([]byte(s))
+	jsonExcerpt := !validJSON && looksLikeJSONExcerpt(s)
+	jsonPrefix := jsonExcerpt && isOpenDesignJSONPrefix(s)
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {
@@ -505,7 +878,8 @@ func redactOpenDesignCredentialHeaders(s string) string {
 			i++
 			continue
 		}
-		end := openDesignCredentialValueEnd(s, m.valueStart, m.cookie, inJSON, m.openingQuote)
+		inJSON := openDesignCredentialInJSON(s, i, m, validJSON, jsonPrefix, jsonExcerpt)
+		end := openDesignCredentialValueEnd(s, m.valueStart, m.cookie, inJSON, m.openingQuote, inJSON && (validJSON || jsonPrefix))
 		b.WriteString(s[i : i+m.nameLen])
 		b.WriteString("=[redacted]")
 		i = end

@@ -1243,6 +1243,284 @@ func TestOpenDesignLimitSanitizerLeavesMissingCredentialValues(t *testing.T) {
 	}
 }
 
+// Round-4 regressions: bracket/brace plain-text prefixes, leading-separator
+// values, diagnostic lines after empty headers, unescaped quotes in malformed
+// JSON-like bodies, empty headers before another credential header, and quoted
+// values starting on the next line are all redacted or preserved correctly.
+func TestOpenDesignLimitSanitizerRound4Regressions(t *testing.T) {
+	e := &Edge{}
+	cases := []struct {
+		name       string
+		body       string
+		secrets    []string
+		keep       []string
+		noRedacted bool
+	}{
+		{
+			name:    "C1 bracket plain digest",
+			body:    `[open-design] request rejected: Authorization: Digest username="alice", response="deadbeefsecret", nonce="abc123"`,
+			secrets: []string{"deadbeefsecret", "alice", "abc123"},
+			keep:    []string{"[open-design] request rejected:", "Authorization=[redacted]"},
+		},
+		{
+			name:    "C1 brace plain bearer",
+			body:    `{gateway} rejected: Authorization: Bearer "bearertokensecret"`,
+			secrets: []string{"bearertokensecret"},
+			keep:    []string{"{gateway} rejected:", "Authorization=[redacted]"},
+		},
+		{
+			name:    "C1 bracket plain quoted cookie",
+			body:    `[warn] Cookie: session="firstsecret"; token="secondsecret"`,
+			secrets: []string{"firstsecret", "secondsecret"},
+			keep:    []string{"[warn]", "Cookie=[redacted]"},
+		},
+		{
+			name:    "C1 redacted prefix plain digest",
+			body:    "[redacted]/v1/inference rejected\nAuthorization: Digest username=\"alice\", response=\"deadbeefsecret\"",
+			secrets: []string{"deadbeefsecret", "alice"},
+			keep:    []string{"[redacted]/v1/inference rejected", "Authorization=[redacted]"},
+		},
+		{
+			name:    "C2 leading semicolon cookie",
+			body:    `Cookie: ; session=sessioncookievalue123`,
+			secrets: []string{"sessioncookievalue123"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "C2 leading semicolon set-cookie",
+			body:    `Set-Cookie: ; session=sessioncookievalue123`,
+			secrets: []string{"sessioncookievalue123"},
+			keep:    []string{"Set-Cookie=[redacted]"},
+		},
+		{
+			name:    "C2 leading semicolon authorization",
+			body:    `Authorization: ; Basic dXNlcjpwYXNz`,
+			secrets: []string{"dXNlcjpwYXNz"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:       "C3 empty authorization preserves prose",
+			body:       "upstream status=429\nAuthorization:\nmissing entitlement on this plan\nRetry-After: 2",
+			keep:       []string{"Authorization:", "missing entitlement on this plan", "Retry-After: 2"},
+			noRedacted: true,
+		},
+		{
+			name:       "C3 empty cookie across blank line preserves diagnostic",
+			body:       "Cookie:\n\nquota exceeded: model_window_limit",
+			keep:       []string{"Cookie:", "quota exceeded: model_window_limit"},
+			noRedacted: true,
+		},
+		{
+			name:       "C3 empty authorization across blank line preserves diagnostic",
+			body:       "Authorization:\n\nwindow exhausted: diagnostic-keep",
+			keep:       []string{"Authorization:", "window exhausted: diagnostic-keep"},
+			noRedacted: true,
+		},
+		{
+			name:       "C3 empty json authorization does not consume next key",
+			body:       "{\"Authorization\":\n  \"message\": \"diagnostic-keep\"}",
+			keep:       []string{"\"message\": \"diagnostic-keep\""},
+			noRedacted: true,
+		},
+		{
+			name:    "C4 doubled quote in malformed json message",
+			body:    `{"error":{"message":"Authorization: Bearer ""ZZSECRETZZ""}}`,
+			secrets: []string{"ZZSECRETZZ"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "C4 unescaped digest in malformed json message",
+			body:    `{"error":{"message":"Authorization: Digest username="alice", response="deadbeefsecret"}}`,
+			secrets: []string{"deadbeefsecret", "alice"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "C4 doubled quote in malformed json field",
+			body:    `{"Authorization": "Bearer ""ZZSECRETZZ""", "detail":"diagnostic-keep"}`,
+			secrets: []string{"ZZSECRETZZ"},
+			keep:    []string{"Authorization=[redacted]", "diagnostic-keep"},
+		},
+		{
+			name:    "C5 empty authorization before folded cookie",
+			body:    "Authorization:\nCookie:\n session=sessioncookievalue123",
+			secrets: []string{"sessioncookievalue123"},
+			keep:    []string{"Authorization:", "Cookie=[redacted]"},
+		},
+		{
+			name:    "C5 empty cookie before folded authorization",
+			body:    "Cookie:\nAuthorization:\n Digest username=\"alice\", response=\"deadbeefsecret\"",
+			secrets: []string{"deadbeefsecret"},
+			keep:    []string{"Cookie:", "Authorization=[redacted]"},
+		},
+		{
+			name:    "C5 empty json authorization before folded cookie",
+			body:    "{\"Authorization\":\n\"Cookie\":\n\"session=sessioncookievalue123\"}",
+			secrets: []string{"sessioncookievalue123"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "C6 quote then newline plain authorization",
+			body:    "Authorization: \"\nBasic dXNlcjpwYXNz\"",
+			secrets: []string{"dXNlcjpwYXNz"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "C6 quote then newline json-like authorization",
+			body:    "{\"Authorization\": \"\nBasic dXNlcjpwYXNz\"}",
+			secrets: []string{"dXNlcjpwYXNz"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "C6 quote then newline unclosed authorization",
+			body:    "Authorization: \"\nBasic dXNlcjpwYXNz",
+			secrets: []string{"dXNlcjpwYXNz"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := e.sanitizeLimitBody([]byte(tc.body))
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("sanitized body leaked %q: %s", secret, got)
+				}
+			}
+			for _, keep := range tc.keep {
+				if !strings.Contains(got, keep) {
+					t.Fatalf("sanitized body lost %q: %s", keep, got)
+				}
+			}
+			if tc.noRedacted && strings.Contains(got, "[redacted]") {
+				t.Fatalf("sanitized body unexpectedly redacted: %s", got)
+			}
+			if !tc.noRedacted && !strings.Contains(got, "[redacted]") {
+				t.Fatalf("sanitized body missing redaction marker: %s", got)
+			}
+		})
+	}
+	for _, body := range []string{"Authorization: ;", "Authorization: ;}", "Cookie: ,", `{"Authorization": ""}`} {
+		got := e.sanitizeLimitBody([]byte(body))
+		if strings.Contains(got, "[redacted]") {
+			t.Fatalf("truly empty credential value %q was redacted: %s", body, got)
+		}
+	}
+}
+
+// End-to-end log regression: round-4 body shapes never leak a credential to
+// the real body=%q log line, and the C3 diagnostic line stays in the log.
+func TestOpenDesignLimitLogsRound4Regressions(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		body    string
+		secrets []string
+		keep    []string
+	}{
+		{
+			name:    "C1 bracket plain digest",
+			body:    `[open-design] request rejected: Authorization: Digest username="alice", response="deadbeefsecret", nonce="abc123"`,
+			secrets: []string{"deadbeefsecret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "C1 brace plain bearer",
+			body:    `{gateway} rejected: Authorization: Bearer "bearertokensecret"`,
+			secrets: []string{"bearertokensecret"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "C1 bracket plain quoted cookie",
+			body:    `[warn] Cookie: session="firstsecret"; token="secondsecret"`,
+			secrets: []string{"firstsecret", "secondsecret"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "C2 leading semicolon cookie",
+			body:    `Cookie: ; session=sessioncookievalue123`,
+			secrets: []string{"sessioncookievalue123"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name: "C3 empty authorization preserves prose",
+			body: "upstream status=429\nAuthorization:\nmissing entitlement on this plan\nRetry-After: 2",
+			keep: []string{"missing entitlement on this plan"},
+		},
+		{
+			name:    "C4 doubled quote in malformed json message",
+			body:    `{"error":{"message":"Authorization: Bearer ""ZZSECRETZZ""}}`,
+			secrets: []string{"ZZSECRETZZ"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "C5 empty authorization before folded cookie",
+			body:    "Authorization:\nCookie:\n session=sessioncookievalue123",
+			secrets: []string{"sessioncookievalue123"},
+			keep:    []string{"Cookie=[redacted]"},
+		},
+		{
+			name:    "C6 quote then newline plain authorization",
+			body:    "Authorization: \"\nBasic dXNlcjpwYXNz\"",
+			secrets: []string{"dXNlcjpwYXNz"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+		{
+			name:    "C6 quote then newline json-like authorization",
+			body:    "{\"Authorization\": \"\nBasic dXNlcjpwYXNz\"}",
+			secrets: []string{"dXNlcjpwYXNz"},
+			keep:    []string{"Authorization=[redacted]"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := newFakeUpstream(t, http.StatusTooManyRequests, tc.body)
+			p1.setRetryAfter("2")
+			p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+			e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+			e.SetNow(fixedNow(base))
+			logs := captureLogs(t)
+
+			rec := serveChat(e, chatRequest("sess-round4-redact", `{"model":"m"}`))
+			if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+				t.Fatalf("round4 fallback = %d %q", rec.Code, rec.Body.String())
+			}
+			logText := logs.String()
+			for _, secret := range tc.secrets {
+				if strings.Contains(logText, secret) {
+					t.Fatalf("logs leaked %q: %s", secret, logText)
+				}
+			}
+			for _, keep := range tc.keep {
+				if !strings.Contains(logText, keep) {
+					t.Fatalf("logs missing %q: %s", keep, logText)
+				}
+			}
+		})
+	}
+
+	t.Run("C1 configured base url replacement prefix", func(t *testing.T) {
+		p1 := newFakeUpstream(t, http.StatusTooManyRequests, "")
+		p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+		e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+		e.SetNow(fixedNow(base))
+		body := p1.srv.URL + "/v1/inference rejected\nAuthorization: Digest username=\"alice\", response=\"deadbeefsecret\""
+		p1.set(http.StatusTooManyRequests, body)
+		logs := captureLogs(t)
+		rec := serveChat(e, chatRequest("sess-round4-base", `{"model":"m"}`))
+		if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+			t.Fatalf("base-url prefix fallback = %d %q", rec.Code, rec.Body.String())
+		}
+		logText := logs.String()
+		for _, leaked := range []string{"deadbeefsecret", p1.srv.URL} {
+			if strings.Contains(logText, leaked) {
+				t.Fatalf("logs leaked %q: %s", leaked, logText)
+			}
+		}
+		if !strings.Contains(logText, "Authorization=[redacted]") {
+			t.Fatalf("logs missing redaction marker: %s", logText)
+		}
+	})
+}
+
 // End-to-end log regression: folded plain-text and pretty-printed JSON
 // credentials in a 429 body never reach the body=%q log line.
 func TestOpenDesignLimitLogsRedactNextLineCredentials(t *testing.T) {
