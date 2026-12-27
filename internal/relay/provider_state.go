@@ -136,9 +136,9 @@ func (h *Hub) stateByAccountLocked(account string) *openDesignAccountState {
 	return st
 }
 
-// RecordOpenDesignBlock records a detected OpenDesign 429 for one account at
-// detectedAt. The block lasts the configured interval (five hours by default);
-// Retry-After never changes it. The change is broadcast promptly to peer hubs.
+// RecordOpenDesignBlock records a window-exhaustion block for one account at
+// detectedAt using the configured default interval (five hours by default).
+// The change is broadcast promptly to peer hubs.
 func (h *Hub) RecordOpenDesignBlock(account string, detectedAt time.Time) {
 	if h == nil || account == "" {
 		return
@@ -146,12 +146,30 @@ func (h *Hub) RecordOpenDesignBlock(account string, detectedAt time.Time) {
 	if detectedAt.IsZero() {
 		detectedAt = h.now()
 	}
+	h.RecordOpenDesignBlockUntil(account, detectedAt, detectedAt.Add(h.openDesignBlockDurationValue()))
+}
+
+// RecordOpenDesignBlockUntil records a window-exhaustion block for one account
+// with the effective upstream-derived deadline (Retry-After/retryAt) or the
+// configured default when blockedUntil is missing. The change is broadcast
+// promptly to peer hubs; an active block only extends and a delayed older event
+// never shortens it.
+func (h *Hub) RecordOpenDesignBlockUntil(account string, detectedAt, blockedUntil time.Time) {
+	if h == nil || account == "" {
+		return
+	}
+	if detectedAt.IsZero() {
+		detectedAt = h.now()
+	}
+	if blockedUntil.IsZero() || !blockedUntil.After(detectedAt) {
+		blockedUntil = detectedAt.Add(h.openDesignBlockDurationValue())
+	}
 	now := h.now()
-	until := detectedAt.Add(h.openDesignBlockDurationValue())
+	until := blockedUntil
 	h.providerMu.Lock()
 	st := h.stateByAccountLocked(account)
 	if st.Blocked && !detectedAt.After(st.LastBlockedAt) {
-		// A delayed 429 older than (or equal to) the event that started the
+		// A delayed event older than (or equal to) the event that started the
 		// active block must not shorten its deadlines or regress its revision.
 		last := st.LastBlockedAt
 		blockedUntil := st.BlockedUntil
@@ -163,9 +181,9 @@ func (h *Hub) RecordOpenDesignBlock(account string, detectedAt time.Time) {
 		return
 	}
 	if st.Blocked {
-		// An active block only extends: a newer 429 keeps the later of the
-		// current deadline and the new event's block interval, and a failed
-		// probe's later NextProbeAt is never pulled back.
+		// An active block only extends: a newer event keeps the later of the
+		// current deadline and the new event's deadline, and a failed probe's
+		// later NextProbeAt is never pulled back.
 		if st.BlockedUntil.After(until) {
 			until = st.BlockedUntil
 		}
@@ -189,7 +207,7 @@ func (h *Hub) RecordOpenDesignBlock(account string, detectedAt time.Time) {
 	h.broadcastProviderState()
 }
 
-// RecordOpenDesignBlockForNode records a 429 detected on a node or this hub.
+// RecordOpenDesignBlockForNode records a block detected on a node or this hub.
 func (h *Hub) RecordOpenDesignBlockForNode(nodeRaw, provider string, detectedAt time.Time) {
 	node := nodeRaw
 	if node == "" {
@@ -580,11 +598,15 @@ func (h *Hub) handleProviderStateSync(w http.ResponseWriter, r *http.Request, so
 }
 
 type providerEvent struct {
-	Provider   string    `json:"provider"`
-	DetectedAt time.Time `json:"detectedAt"`
+	Provider     string     `json:"provider"`
+	DetectedAt   time.Time  `json:"detectedAt"`
+	BlockedUntil *time.Time `json:"blockedUntil,omitempty"`
 }
 
-// handleProviderEvent receives a prompt 429 report from a node over its tunnel.
+// handleProviderEvent receives a prompt window-exhaustion report from a node
+// over its tunnel. The optional blockedUntil is the effective deadline derived
+// from upstream Retry-After/retryAt; an older node omits it and the configured
+// default interval applies.
 func (h *Hub) handleProviderEvent(w http.ResponseWriter, r *http.Request, source string) {
 	var ev providerEvent
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&ev); err != nil {
@@ -605,7 +627,11 @@ func (h *Hub) handleProviderEvent(w http.ResponseWriter, r *http.Request, source
 	h.mu.Lock()
 	delete(h.cached, source)
 	h.mu.Unlock()
-	h.RecordOpenDesignBlock(account, at)
+	if ev.BlockedUntil != nil && !ev.BlockedUntil.IsZero() {
+		h.RecordOpenDesignBlockUntil(account, at, *ev.BlockedUntil)
+	} else {
+		h.RecordOpenDesignBlock(account, at)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"ok":true,"event":true}`)
 }

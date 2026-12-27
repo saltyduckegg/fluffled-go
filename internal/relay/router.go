@@ -1634,15 +1634,28 @@ func (r *NodeRouter) Forward(w http.ResponseWriter, req *http.Request, body []by
 }
 
 // ReportOpenDesignBlock promptly tells every connected hub over its tunnel that
-// this node observed an OpenDesign 429, so hub placement stops assigning
-// OpenDesign without waiting for the peer status cache to expire. The event
-// carries only the provider name and detection time, never a key or payload.
+// this node observed an OpenDesign window-exhaustion block, using the
+// configured default deadline. The event carries only the provider name,
+// detection time and effective deadline, never a key or payload.
 func (r *NodeRouter) ReportOpenDesignBlock(provider string, at time.Time) {
-	if r == nil || provider != edge.OpenDesignProviderName {
-		return
-	}
 	if at.IsZero() {
 		at = time.Now()
+	}
+	r.reportOpenDesignBlock(provider, at, time.Time{})
+}
+
+// ReportOpenDesignBlockUntil reports a block with the effective deadline
+// derived from upstream Retry-After/retryAt so shared hub state follows it.
+func (r *NodeRouter) ReportOpenDesignBlockUntil(provider string, at, until time.Time) {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	r.reportOpenDesignBlock(provider, at, until)
+}
+
+func (r *NodeRouter) reportOpenDesignBlock(provider string, at, until time.Time) {
+	if r == nil || provider != edge.OpenDesignProviderName {
+		return
 	}
 	if r.Local != "" {
 		// Remember locally that this node's provider account is blocked so a
@@ -1662,10 +1675,14 @@ func (r *NodeRouter) ReportOpenDesignBlock(provider string, at time.Time) {
 		}
 	}
 	r.mu.Unlock()
-	body, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"provider":   provider,
 		"detectedAt": at.UTC().Format(time.RFC3339Nano),
-	})
+	}
+	if !until.IsZero() {
+		payload["blockedUntil"] = until.UTC().Format(time.RFC3339Nano)
+	}
+	body, _ := json.Marshal(payload)
 	for _, l := range links {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost,

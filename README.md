@@ -256,6 +256,30 @@ peer's terminal egress), it picks among this process's own configured providers:
    cooldown.
   The request also falls to the next provider after a pre-connect transport
   failure when another provider is usable.
+- **OpenDesign limit classification.** For `open-design`, 429/400 responses on
+  real inference traffic are classified from the inference status, headers and a
+  bounded prefix of the body only (no console/session API calls and no local
+  7-day quota calculation).
+  Short-term/concurrency limits (`rate_limit_error`, burst/concurrency wording,
+  or a missing/unknown/non-JSON body) only cool the provider (valid
+  `Retry-After` else `cooldown_seconds`) and fall back; they never start the
+  long block, even with a long `Retry-After`. Explicit window/quota-exhaustion
+  signals (`model_window_limit`, `model_limit_exceeded`, `quota_exceeded`, or
+  explicit window/quota-exhausted wording) start the long block and also record
+  a provider cooldown. On HTTP `400` the window error code is the signal and
+  `Retry-After` is optional; a `400 + Retry-After` without a window signal stays
+  a normal bad request, and ordinary 400 invalid-request fallback/pass-through
+  is unchanged. The long block duration is a valid `Retry-After` header
+  (delta-seconds or HTTP-date), else a body `retryAt`/`retry_at` RFC3339
+  timestamp (top-level or inside `error`), else `open_design_block_seconds`
+  (default five hours); a positive upstream wait is used exactly even when
+  shorter than five hours, and missing/invalid/past values fall back to the
+  default. A last/only provider's 400 window response passes its upstream 400
+  body and headers through after recording the block and cooldown. OpenDesign
+  429/400 logs include the provider, upstream status, decision branch, a
+  sanitized truncated error-body excerpt, the `Retry-After` value/state, and the
+  effective block/cooldown durations and deadlines; configured keys, base URLs
+  and credential tokens are redacted.
 - When no provider is usable before sending (all weekly full, cooling or
   unavailable), the edge returns a readable HTTP `503` naming every provider and
   its reason, and dials no upstream.
@@ -325,10 +349,19 @@ cannot shift the windows. When no OpenDesign account is usable, placement is
 100% the unchanged original non-OpenDesign pool. Local fallback after a peer
 failure uses the same time-share rule.
 
-Any HTTP `429` from `open-design` (real traffic or probe) blocks that provider
-account (`node/open-design`) for five hours from detection
-(`open_design_block_seconds`, default 18000), ignoring `Retry-After`, while the
-same buffered request still retries the next provider transparently. Other
+A window/quota-exhaustion `429` or `400` from `open-design` on real inference
+traffic blocks that provider account (`node/open-design`) until the effective
+deadline: a valid `Retry-After` header (delta-seconds or HTTP-date), else a body
+`retryAt`/`retry_at` RFC3339 timestamp, else `open_design_block_seconds`
+(default 18000 / five hours). A positive upstream wait is honored exactly even
+when shorter than five hours; the same buffered request still retries the next
+provider transparently, and the last/only provider's 400 window response is
+passed through as upstream 400 after recording the block. A short-term or
+concurrency `429` on real inference traffic (for example `rate_limit_error`,
+burst/concurrency wording, or an unknown/empty body) only cools the provider and
+does not block it. A probe response body and its `Retry-After` are not
+classified: any non-2xx probe result keeps the block and reschedules the next
+probe one configured block interval later. Other
 OpenDesign accounts on other nodes or the hub stay independent and usable
 according to their own state. A later turn of a locally served OpenDesign
 session whose local account is blocked is sent to a hub for the normal not-kept
@@ -336,18 +369,20 @@ and summarize/move-or-refuse handling instead of continuing raw on another
 local provider. The block and probe state (blocked, blockedUntil, nextProbeAt,
 last probe result/attempt, revision, update time) is shared between peer hubs
 over the peer tunnel, reconciled on change, reconnect and periodic sync, and is
-in memory only. The requesting node reports its 429 promptly over the tunnel.
-After the block expires a hub sends a probe control message to the OpenDesign
-host node (deduplicated across communicating hubs with a shared claim); the
-node performs one minimal OpenAI-compatible chat completion with OpenDesign's
-own base URL, path prefix, model, auth, extra headers and key file using an
-ephemeral probe session that does not touch client session stickiness. A 2xx
-from a probe claimed against the current block clears the block, records
-recovery and resumes time-share placement; a result from an older block generation is
-discarded so it cannot clear a newer 429 block. Any non-2xx, transport error or
-timeout keeps it blocked and schedules the next probe one block interval after
-the failed probe completes. `open_design_probe_timeout_seconds` bounds the
-probe request (default 10).
+in memory only. The requesting node reports its window-exhaustion block
+promptly over the tunnel with the effective deadline, so hub placement follows
+the same `Retry-After`/`retryAt`-derived or default deadline; a short-term 429
+sends no block event. After the block expires a hub sends a probe control
+message to the OpenDesign host node (deduplicated across communicating hubs
+with a shared claim); the node performs one minimal OpenAI-compatible chat
+completion with OpenDesign's own base URL, path prefix, model, auth, extra
+headers and key file using an ephemeral probe session that does not touch
+client session stickiness. A 2xx from a probe claimed against the current block
+clears the block, records recovery and resumes time-share placement; a result
+from an older block generation is discarded so it cannot clear a newer block.
+Any non-2xx, transport error or timeout keeps it blocked and schedules the next
+probe one block interval after the failed probe completes.
+`open_design_probe_timeout_seconds` bounds the probe request (default 10).
 
 `/status` adds an `openDesign` object on hubs (shared block state per account)
 and on nodes (local edge state), a `placement` object on hubs with the last
@@ -362,9 +397,10 @@ The client still points at the local Fluffle router (`http://127.0.0.1:<port>/v1
 and uses a placeholder key; Open Design Go and OpenCode Go are simply ordered
 upstream providers behind that node. No CC Switch is needed because the client
 never talks to the vendor endpoints directly. Open Design Go has no documented
-public usage JSON endpoint, so its weekly-limit fallback triggers on the upstream
-`429`; provider entries that expose `usage_url` with weekly windows (such as
-OpenCode Go) are also skipped before sending when the fresh snapshot reports
+public usage JSON endpoint, so its window/quota-exhaustion block triggers on
+explicit upstream `429`/`400` exhaustion signals (short-term 429s only cool and
+fall back); provider entries that expose `usage_url` with weekly windows (such
+as OpenCode Go) are also skipped before sending when the fresh snapshot reports
 weekly full.
 
 ## Client identity
