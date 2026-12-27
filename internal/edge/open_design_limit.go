@@ -749,8 +749,9 @@ func openDesignPlainQuoteAtLineEnd(s string, q int, quote byte) bool {
 // openDesignPlainQuoteContinues reports whether a matching quote at the end of
 // a line is followed by a continuation line that still belongs to the value: a
 // folded Digest or Cookie value resumes with a leading ',' or ';' separator or
-// with an indented name= parameter. Such a quote is an inner quote, not the
-// value's closing quote.
+// with a name= parameter (indented or at column 0, with optional whitespace
+// around the '=' and a value that may continue on the next line). Such a quote
+// is an inner quote, not the value's closing quote.
 func openDesignPlainQuoteContinues(s string, q int) bool {
 	k := q + 1
 	for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
@@ -766,9 +767,7 @@ func openDesignPlainQuoteContinues(s string, q int) bool {
 		return false
 	}
 	k++
-	indented := false
 	for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
-		indented = true
 		k++
 	}
 	if k >= len(s) {
@@ -777,14 +776,41 @@ func openDesignPlainQuoteContinues(s string, q int) bool {
 	if s[k] == ',' || s[k] == ';' {
 		return true
 	}
-	if !indented {
-		return false
-	}
+	// A Digest or Cookie parameter line continues the value whether or not
+	// it is indented, and RFC 7616 allows optional whitespace around '='.
 	i := k
 	for i < len(s) && (isOpenDesignWordByte(s[i]) || s[i] == '-' || s[i] == '.') {
 		i++
 	}
-	return i > k && i < len(s) && s[i] == '=' && i+1 < len(s) && s[i+1] != '\r' && s[i+1] != '\n'
+	if i == k {
+		return false
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i >= len(s) || s[i] != '=' {
+		return false
+	}
+	i++
+	lineBreaks := 0
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t':
+			i++
+		case '\r', '\n':
+			if lineBreaks > 0 {
+				return false
+			}
+			lineBreaks++
+			if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
+			i++
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // openDesignPlainClosingValueEnd returns the index just past a quoted plain-text

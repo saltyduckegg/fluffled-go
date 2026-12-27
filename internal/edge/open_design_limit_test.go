@@ -1805,6 +1805,160 @@ func TestOpenDesignLimitLogsKeepLinesAfterQuotedValue(t *testing.T) {
 	}
 }
 
+// Round-8 regression (C1): a folded plain quoted Digest/Cookie value whose
+// continuation line uses whitespace around '=', puts its value on the next
+// line, or starts at column 0 is still part of the value, so no tail leaks.
+func TestOpenDesignLimitSanitizerRedactsFoldedContinuationTailLeaks(t *testing.T) {
+	e := &Edge{}
+	type shape struct {
+		name    string
+		body    string
+		secrets []string
+		keep    string
+	}
+	shapes := []shape{
+		{
+			name:    "space around equals digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n nonce = \"abc\", response = \"SECRETDIGESTVAL\"",
+			secrets: []string{"alice", "abc", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "value on next line digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n \"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "column zero continuation digest",
+			body:    "Authorization: \"Digest username=\"alice\"\nresponse=\"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "full column zero fold digest",
+			body:    "Authorization: \"Digest username=\"alice\"\nresponse=\"deadbeefsecret\", nonce=\"abc123\"\"",
+			secrets: []string{"alice", "deadbeefsecret", "abc123"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "column zero continuation cookie",
+			body:    "Cookie: \"session=abc123\"\ntoken=SECRETCOOKIEVAL\"",
+			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
+			keep:    "Cookie=[redacted]",
+		},
+		{
+			name:    "column zero quoted continuation cookie",
+			body:    "Cookie: \"session=abc123\"\ntoken=\"SECRETCOOKIEVAL\"\"",
+			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
+			keep:    "Cookie=[redacted]",
+		},
+	}
+	var cases []shape
+	for _, tc := range shapes {
+		cases = append(cases, tc)
+		crlf := tc
+		crlf.name = tc.name + " crlf"
+		crlf.body = strings.ReplaceAll(tc.body, "\n", "\r\n")
+		cases = append(cases, crlf)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := e.sanitizeLimitBody([]byte(tc.body))
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("sanitized body leaked %q: %s", secret, got)
+				}
+			}
+			if !strings.Contains(got, tc.keep) {
+				t.Fatalf("sanitized body lost %q: %s", tc.keep, got)
+			}
+		})
+	}
+}
+
+// End-to-end log regression for the round-8 folded continuation shapes: the
+// real body=%q line shows the credential redacted with no secret tail.
+func TestOpenDesignLimitLogsRedactFoldedContinuationTailLeaks(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	type shape struct {
+		name    string
+		body    string
+		secrets []string
+		keep    string
+	}
+	shapes := []shape{
+		{
+			name:    "space around equals digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n nonce = \"abc\", response = \"SECRETDIGESTVAL\"",
+			secrets: []string{"alice", "abc", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "value on next line digest",
+			body:    "Authorization: \"Digest username=\"alice\"\n response=\n \"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "column zero continuation digest",
+			body:    "Authorization: \"Digest username=\"alice\"\nresponse=\"SECRETDIGESTVAL\"\"",
+			secrets: []string{"alice", "SECRETDIGESTVAL"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "full column zero fold digest",
+			body:    "Authorization: \"Digest username=\"alice\"\nresponse=\"deadbeefsecret\", nonce=\"abc123\"\"",
+			secrets: []string{"alice", "deadbeefsecret", "abc123"},
+			keep:    "Authorization=[redacted]",
+		},
+		{
+			name:    "column zero continuation cookie",
+			body:    "Cookie: \"session=abc123\"\ntoken=SECRETCOOKIEVAL\"",
+			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
+			keep:    "Cookie=[redacted]",
+		},
+		{
+			name:    "column zero quoted continuation cookie",
+			body:    "Cookie: \"session=abc123\"\ntoken=\"SECRETCOOKIEVAL\"\"",
+			secrets: []string{"abc123", "SECRETCOOKIEVAL"},
+			keep:    "Cookie=[redacted]",
+		},
+	}
+	var cases []shape
+	for _, tc := range shapes {
+		cases = append(cases, tc)
+		crlf := tc
+		crlf.name = tc.name + " crlf"
+		crlf.body = strings.ReplaceAll(tc.body, "\n", "\r\n")
+		cases = append(cases, crlf)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := newFakeUpstream(t, http.StatusTooManyRequests, tc.body)
+			p1.setRetryAfter("2")
+			p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+			e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+			e.SetNow(fixedNow(base))
+			logs := captureLogs(t)
+
+			rec := serveChat(e, chatRequest("sess-folded-continuation", `{"model":"m"}`))
+			if rec.Code != http.StatusOK || rec.Body.String() != `{"provider":"opencode-go"}` {
+				t.Fatalf("folded continuation fallback = %d %q", rec.Code, rec.Body.String())
+			}
+			logText := logs.String()
+			for _, secret := range tc.secrets {
+				if strings.Contains(logText, secret) {
+					t.Fatalf("logs leaked %q: %s", secret, logText)
+				}
+			}
+			if !strings.Contains(logText, tc.keep) {
+				t.Fatalf("logs missing %q: %s", tc.keep, logText)
+			}
+		})
+	}
+}
+
 // End-to-end log regression: round-4 body shapes never leak a credential to
 // the real body=%q log line, and the C3 diagnostic line stays in the log.
 func TestOpenDesignLimitLogsRound4Regressions(t *testing.T) {
