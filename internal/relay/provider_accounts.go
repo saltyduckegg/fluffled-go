@@ -30,10 +30,17 @@ const (
 	defaultOpenDesignOffPeakShare = 0.50
 	placementRuleOpenDesign       = "time-share"
 	placementRuleOriginal         = "original"
-	placementBranchOpenDesign     = "open-design"
-	placementBranchNonOpenDesign  = "non-open-design"
-	placementWindowPeak           = "peak"
-	placementWindowOffPeak        = "off-peak"
+	// placementRuleOpenDesignPriority and placementRuleOpencodePriority are the
+	// time-independent strategies a request's top-level model selects. They
+	// never use the Beijing share or window.
+	placementRuleOpenDesignPriority = string(edge.ModelStrategyOpenDesign)
+	placementRuleOpencodePriority   = string(edge.ModelStrategyOpencode)
+	placementBranchOpenDesign       = "open-design"
+	placementBranchNonOpenDesign    = "non-open-design"
+	placementBranchOpencode         = "opencode-go"
+	placementBranchFallback         = "fallback"
+	placementWindowPeak             = "peak"
+	placementWindowOffPeak          = "off-peak"
 )
 
 // beijingZone is fixed UTC+8: China has no daylight saving time, and the
@@ -66,6 +73,19 @@ func openDesignSharePct(share float64) int {
 func openDesignRuleReason(share float64, window string) string {
 	return fmt.Sprintf("%s explicit open-design share=%d%% window=%s; ignores pace/headroom/weekly-full (consume weekly quota)",
 		placementRuleOpenDesign, openDesignSharePct(share), window)
+}
+
+// openDesignPriorityReason is the selection reason of an explicit, time-
+// independent OpenDesign priority placement.
+func openDesignPriorityReason(branch string) string {
+	return fmt.Sprintf("rule=%s branch=%s; time-independent open-design priority; ignores pace/headroom/weekly-full (consume weekly quota)",
+		placementRuleOpenDesignPriority, branch)
+}
+
+// strategyReasonSuffix names the explicit strategy and its branch at the end of
+// a weighted selection reason.
+func strategyReasonSuffix(strategy edge.ModelStrategy, branch string) string {
+	return fmt.Sprintf("; rule=%s branch=%s", string(strategy), branch)
 }
 
 // hubAccount is one independent placement account: either a legacy node-level
@@ -465,32 +485,143 @@ func legacyAccountReason(e statusEntry) string {
 // with the same pace weighting as selectNode's original pool. rnd is one draw
 // value in [0,1).
 func pickWeightedHubAccount(accounts []hubAccount, target float64, now time.Time, rnd float64) hubAccount {
+	return pickWeightedAccount(accounts, target, now, rnd).account
+}
+
+// weightedAccountPick is one weighted placement draw: the chosen account, the
+// drawn candidate's weight and share of the pool, and the account's pace.
+type weightedAccountPick struct {
+	account hubAccount
+	weight  float64
+	share   float64
+	pace    float64
+}
+
+// pickWeightedAccount draws one account from a usable pool by the original
+// pace weights used for non-OpenDesign placement.
+func pickWeightedAccount(accounts []hubAccount, target float64, now time.Time, rnd float64) weightedAccountPick {
 	cands := placementCandidatesFor(accounts)
 	assignPlacementWeights(cands, target, now)
 	idx := pickPlacement(cands, rnd)
 	if idx < 0 {
-		return accounts[0]
+		acct := accounts[0]
+		return weightedAccountPick{account: acct, weight: 1, share: 1, pace: accountPace(acct, target, now)}
 	}
+	chosen := accounts[0]
 	for _, a := range accounts {
 		if a.AccountID == cands[idx].ID {
-			return a
+			chosen = a
+			break
 		}
 	}
-	return accounts[0]
+	total := 0.0
+	for _, c := range cands {
+		total += c.Weight
+	}
+	share := 0.0
+	if total > 0 {
+		share = cands[idx].Weight / total
+	}
+	return weightedAccountPick{
+		account: chosen,
+		weight:  cands[idx].Weight,
+		share:   share,
+		pace:    accountPace(chosen, target, now),
+	}
+}
+
+// accountIsOpencodeGo reports whether a placement account belongs to the
+// OpenCode Go family: a configured "opencode-go" provider account, or a
+// provider-less legacy node/hub account (this deployment's own OpenCode Go
+// key). OpenDesign, MiniMax and other named providers do not count.
+func accountIsOpencodeGo(acct hubAccount) bool {
+	if acct.provider {
+		return acct.Provider == edge.OpencodeProviderName
+	}
+	return true
+}
+
+// explicitStrategyPlacement applies a time-independent strategy to a usable
+// account list. OpenDesign priority draws uniformly among usable OpenDesign
+// accounts, ignoring pace, headroom, target and weekly-full; OpenCode priority
+// uses the pace-weighted draw among usable OpenCode Go accounts. When the
+// preferred family is unavailable both fall back to the original pace-weighted
+// pool over every remaining usable account. It reports the chosen account and
+// the branch the strategy took, and false for the default strategy (or an
+// empty pool).
+func (h *Hub) explicitStrategyPlacement(usable []hubAccount, strategy edge.ModelStrategy, now time.Time) (weightedAccountPick, string, bool) {
+	if len(usable) == 0 {
+		return weightedAccountPick{}, "", false
+	}
+	switch strategy {
+	case edge.ModelStrategyOpenDesign:
+		var preferred []hubAccount
+		for _, a := range usable {
+			if a.IsOpenDesign {
+				preferred = append(preferred, a)
+			}
+		}
+		if len(preferred) == 0 {
+			return pickWeightedAccount(usable, h.targetPct, now, h.rnd()), placementBranchFallback, true
+		}
+		chosen := preferred[0]
+		if len(preferred) > 1 {
+			idx := int(h.rnd() * float64(len(preferred)))
+			if idx >= len(preferred) {
+				idx = len(preferred) - 1
+			}
+			chosen = preferred[idx]
+		}
+		return weightedAccountPick{
+			account: chosen,
+			weight:  1,
+			share:   1,
+			pace:    accountPace(chosen, h.targetPct, now),
+		}, placementBranchOpenDesign, true
+	case edge.ModelStrategyOpencode:
+		var preferred []hubAccount
+		for _, a := range usable {
+			if accountIsOpencodeGo(a) {
+				preferred = append(preferred, a)
+			}
+		}
+		if len(preferred) == 0 {
+			return pickWeightedAccount(usable, h.targetPct, now, h.rnd()), placementBranchFallback, true
+		}
+		return pickWeightedAccount(preferred, h.targetPct, now, h.rnd()), placementBranchOpencode, true
+	default:
+		return weightedAccountPick{}, "", false
+	}
 }
 
 // selectFallbackAccount chooses this hub's own account for a local fallback
-// after a peer failed, using the same availability and time-share selection
-// rules as normal placement. A legacy hub with no provider accounts keeps its
-// single account with an empty provider. It returns false when no own account
-// is usable, so a fallback never bypasses a block or stale/egress failure by
-// letting the edge pick unguided.
+// after a peer failed, using the default availability and time-share selection
+// rules. It returns false when no own account is usable, so a fallback never
+// bypasses a block or stale/egress failure by letting the edge pick unguided.
 func (h *Hub) selectFallbackAccount(self statusEntry, now time.Time) (hubAccount, bool) {
+	acct, _, _, ok := h.selectFallbackAccountStrategy(self, now, edge.ModelStrategyDefault)
+	return acct, ok
+}
+
+// selectFallbackAccountStrategy is selectFallbackAccount with the request's
+// explicit strategy: the strategy's preferred family first, then the original
+// pace-weighted pool. It also reports the rule and branch for the fallback
+// summary and log. A legacy hub with no provider accounts keeps its single
+// account with an empty provider.
+func (h *Hub) selectFallbackAccountStrategy(self statusEntry, now time.Time, strategy edge.ModelStrategy) (hubAccount, string, string, bool) {
 	accts := h.accountsForEntry("", self, now)
 	if len(accts) == 1 && !accts[0].provider {
 		// Legacy single-account hubs keep their existing unguided local
-		// fallback behavior.
-		return accts[0], true
+		// fallback behavior. An explicit strategy still names its rule in the
+		// log; the only account is a provider-less OpenCode Go account.
+		if strategy == edge.ModelStrategyDefault {
+			return accts[0], placementRuleOriginal, placementBranchNonOpenDesign, true
+		}
+		branch := placementBranchFallback
+		if strategy == edge.ModelStrategyOpencode {
+			branch = placementBranchOpencode
+		}
+		return accts[0], string(strategy), branch, true
 	}
 	usable := make([]hubAccount, 0, len(accts))
 	for _, acct := range accts {
@@ -500,7 +631,10 @@ func (h *Hub) selectFallbackAccount(self statusEntry, now time.Time) (hubAccount
 		usable = append(usable, acct)
 	}
 	if len(usable) == 0 {
-		return hubAccount{}, false
+		return hubAccount{}, "", "", false
+	}
+	if pick, branch, ok := h.explicitStrategyPlacement(usable, strategy, now); ok {
+		return pick.account, string(strategy), branch, true
 	}
 	var odList, nonOD []hubAccount
 	for _, a := range usable {
@@ -522,11 +656,11 @@ func (h *Hub) selectFallbackAccount(self statusEntry, now time.Time) (hubAccount
 				}
 				chosen = odList[idx]
 			}
-			return chosen, true
+			return chosen, placementRuleOpenDesign, placementBranchOpenDesign, true
 		}
-		return pickWeightedHubAccount(nonOD, h.targetPct, now, h.rnd()), true
+		return pickWeightedHubAccount(nonOD, h.targetPct, now, h.rnd()), placementRuleOpenDesign, placementBranchNonOpenDesign, true
 	}
-	return pickWeightedHubAccount(nonOD, h.targetPct, now, h.rnd()), true
+	return pickWeightedHubAccount(nonOD, h.targetPct, now, h.rnd()), placementRuleOriginal, placementBranchNonOpenDesign, true
 }
 
 // lookupAccount returns the account for a raw node id and provider name

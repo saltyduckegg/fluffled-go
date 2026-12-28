@@ -388,7 +388,11 @@ How selection behaves:
   provider if usable.
 - **Model.** A provider with `model` set rewrites the top-level `model` of
   outbound JSON request bodies (non-JSON bodies are passed through); without it
-  the client's model is forwarded unchanged.
+  the client's model is forwarded with one normalization: a recognized strategy
+  id (`deepseek-v4.1-flash-opendesign` or `deepseek-v4.1-flash-opencode`)
+  becomes the base `deepseek-v4.1-flash`, while the base and unknown models stay
+  unchanged. The three model ids select the placement strategy described under
+  hub placement.
 - **Session headers.** Routing affinity still uses the primary/first provider's
   `session_header` cluster-wide; the selected provider's own `session_header` is
   written on its outbound request so a fallback with a different header still
@@ -428,6 +432,21 @@ all non-OpenDesign accounts including `laptop/opencode-go`. No separate numeric
 shares can be set in the hub configuration (values in `(0, 1]`). When
 OpenDesign is blocked or absent, placement is 100% the original non-OpenDesign
 pool. Local fallback after a peer failure uses the same time-share rule.
+
+Two time-independent strategies are selected by the request's top-level model
+and apply to every placement decision the request makes (first placement,
+re-placement/failover, the hub's own fallback, and a node's cold/new local
+selection). `deepseek-v4.1-flash-opendesign` prefers any usable `open-design`
+account at every hour; `deepseek-v4.1-flash-opencode` prefers any usable
+`opencode-go` account or provider-less legacy node/hub account. Neither draws
+from the Beijing share: OpenDesign priority keeps the uniform OpenDesign draw,
+OpenCode priority keeps the pace-weighted draw over that family, and each falls
+back to the remaining usable accounts by the original pace weights when its
+family is unusable. The base `deepseek-v4.1-flash` keeps the default behavior.
+The strategy travels in the request body, so it reaches a hub through a node or
+peer hub without an extra header; a warm sticky session stays put, and a model
+switch alone is not a move. Roll nodes and hubs, and merge the local client
+configuration, after the change is merged.
 
 An OpenDesign window/quota-exhaustion `429` or `400` on real inference traffic
 blocks that provider account (`node/open-design`) until the effective deadline:
@@ -474,10 +493,12 @@ fallback provider, `fallbackReason`. OpenDesign providers add `blocked`,
 `lastProbeAt`, `probeAttempts` and `recoveredAt`. `/status` also adds
 `openDesign` (shared account block/probe state on hubs, local state on nodes)
 and, on hubs, `placement` with the last decision's `rule`, `branch`,
-`selected`, `providerAccount` and `providerHint`. Logs name provider
+`selected`, `providerAccount` and `providerHint` (`rule` is `time-share`,
+`original`, `open-design-priority` or `opencode-priority`). Logs name provider
 selection, every fallback/skip reason (`weekly_full`, `rate_limited`,
-`open_design_blocked`, `egress_failure`/`unavailable`), the time-share placement
-rule/share/window/target/hint, probe claims/results and recovery, never credentials.
+`open_design_blocked`, `egress_failure`/`unavailable`), the placement
+rule/branch/target/hint (with the Beijing share/window only for `time-share`),
+probe claims/results and recovery, never credentials.
 
 The client keeps pointing at the local Fluffle router
 (`http://127.0.0.1:8787/v1`, or the node's own port) with a placeholder key, so
@@ -684,14 +705,20 @@ the node replaces with its own key.
     "fluffle": {
       "npm": "@ai-sdk/openai-compatible",
       "options": { "baseURL": "http://127.0.0.1:8787/v1", "apiKey": "local" },
-      "models": { "deepseek-v4.1-flash": {} }
+      "models": {
+        "deepseek-v4.1-flash": {},
+        "deepseek-v4.1-flash-opendesign": {},
+        "deepseek-v4.1-flash-opencode": {}
+      }
     }
   }
 }
 ```
 
 `apiKey` is a placeholder: the node replaces it with its own key. The provider
-key is a local label, so an existing client using `trinity` keeps working.
+key is a local label, so an existing client using `trinity` keeps working. All
+three model ids share the same upstream parameters; the suffix ones only select
+the time-independent OpenDesign or OpenCode Go placement strategy.
 
 ## 4. Check it
 

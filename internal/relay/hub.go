@@ -455,6 +455,10 @@ type placement struct {
 	Account  string
 	Rule     string
 	Branch   string
+	// Strategy is the explicit placement strategy the request's top-level
+	// model selected, or "" for the default routing. It lets placement logs
+	// name the strategy even when the selected account is a legacy one.
+	Strategy edge.ModelStrategy
 	Entry    statusEntry
 	Pace     float64
 	// UsageUnknown is true when the selected provider account has no usage
@@ -525,14 +529,24 @@ func (h *Hub) bestNodeExcept(ctx context.Context, skip, session, conversation st
 // bestNodePlacementExcept is bestNodeExcept with the selection, including this
 // hub's own status read for the candidate list, so a later fallback can reuse
 // that read instead of asking for it again.
-func (h *Hub) bestNodePlacementExcept(ctx context.Context, skip, session, conversation string) (placement, bool) {
-	return h.selectNode(ctx, skip, session, conversation)
+func (h *Hub) bestNodePlacementExcept(ctx context.Context, skip, session, conversation string, strategy edge.ModelStrategy) (placement, bool) {
+	return h.selectNodeFor(ctx, skip, session, conversation, strategy)
 }
 
 // selectNode logs one line per candidate and one line for the chosen node,
 // then returns it. It runs only on placement, a move or a failover; a sticky
 // session never reaches it, so the candidate list is not dumped per request.
+// It applies the default routing.
 func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string, exclude ...string) (placement, bool) {
+	return h.selectNodeFor(ctx, skip, session, conversation, edge.ModelStrategyDefault, exclude...)
+}
+
+// selectNodeFor is selectNode with the request's explicit placement strategy.
+// An explicit strategy never uses the Beijing time share: OpenDesign priority
+// prefers any usable OpenDesign account and OpenCode priority any usable
+// OpenCode Go account at every hour, each falling back to the original
+// pace-weighted pool when its preferred family is unavailable.
+func (h *Hub) selectNodeFor(ctx context.Context, skip, session, conversation string, strategy edge.ModelStrategy, exclude ...string) (placement, bool) {
 	now := h.now()
 	best := placement{Skip: skip}
 	var self statusEntry
@@ -659,7 +673,27 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 	reason := ""
 	openDesignShare := 0.0
 	window := ""
-	if len(odList) > 0 {
+	switch {
+	case strategy != edge.ModelStrategyDefault:
+		// An explicit strategy is time-independent: it never draws from the
+		// Beijing share, so it reports no share or window. OpenDesign priority
+		// prefers a usable OpenDesign account and OpenCode priority a usable
+		// OpenCode Go account; either falls back to the original pace-weighted
+		// pool over the remaining usable accounts.
+		pick, pickBranch, _ := h.explicitStrategyPlacement(usable, strategy, now)
+		chosen = pick.account
+		chosenWeight = pick.weight
+		chosenShare = pick.share
+		chosenPace = pick.pace
+		rule = string(strategy)
+		branch = pickBranch
+		if branch == placementBranchOpenDesign {
+			reason = openDesignPriorityReason(branch)
+		} else {
+			reason = selectionReason(chosen.usageUnknown, chosenPace, chosenWeight, chosenShare,
+				strategyReasonSuffix(strategy, branch))
+		}
+	case len(odList) > 0:
 		// Explicit time-share branch: the explicit share wins over any separate
 		// numeric 10x weight. OpenDesign ignores pace, headroom, target and
 		// weekly-full usage; its sole goal is exhausting weekly quota. The
@@ -702,7 +736,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 			reason = selectionReason(chosen.usageUnknown, chosenPace, chosenWeight, chosenShare,
 				fmt.Sprintf("; rule=%s branch=%s share=%d%% window=%s", placementRuleOpenDesign, placementBranchNonOpenDesign, openDesignSharePct(odShare), window))
 		}
-	} else {
+	default:
 		cands := placementCandidatesFor(nonOD)
 		assignPlacementWeights(cands, h.targetPct, now)
 		idx := pickPlacement(cands, h.rnd())
@@ -724,6 +758,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		Account:         chosen.AccountID,
 		Rule:            rule,
 		Branch:          branch,
+		Strategy:        strategy,
 		Entry:           chosen.Entry,
 		Pace:            chosenPace,
 		UsageUnknown:    chosen.usageUnknown,
@@ -743,7 +778,7 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 	}
 	best.Reason = reason
 	extra := ""
-	if chosen.provider || rule == placementRuleOpenDesign {
+	if chosen.provider || rule == placementRuleOpenDesign || strategy != edge.ModelStrategyDefault {
 		if chosen.Provider != "" {
 			extra = fmt.Sprintf(" provider=%s", chosen.Provider)
 		}
@@ -758,6 +793,10 @@ func (h *Hub) selectNode(ctx context.Context, skip, session, conversation string
 		log.Printf("hub: place rule=%s branch=%s account=%s provider=%s hint=%s explicit open-design share=%d%% window=%s non-open-design pool=%d%% %s",
 			placementRuleOpenDesign, branch, chosen.AccountID, chosen.Provider, chosen.Provider,
 			openDesignSharePct(openDesignShare), window, 100-openDesignSharePct(openDesignShare), fields)
+	}
+	if strategy != edge.ModelStrategyDefault {
+		log.Printf("hub: place rule=%s branch=%s account=%s provider=%s hint=%s time-independent %s %s",
+			rule, branch, chosen.AccountID, chosen.Provider, chosen.Provider, strategy, fields)
 	}
 	h.recordPlacementStatus(rule, branch, chosen.AccountID, chosen.AccountID, chosen.Provider, reason)
 	return best, true
@@ -1063,8 +1102,16 @@ func (h *Hub) targetFor(ctx context.Context, session, conversation, skip string)
 // targetPlacementFor is targetFor with the placement, so a caller that may fall
 // back can reuse the hub's own status instead of reading it again. placement is
 // the affinity key (a subagent has its own) and session/conversation are the
-// values to log.
+// values to log. It applies the default routing to any new selection.
 func (h *Hub) targetPlacementFor(ctx context.Context, affinityKey, session, conversation, skip string) (placement, bool) {
+	return h.targetPlacementForStrategy(ctx, affinityKey, session, conversation, skip, edge.ModelStrategyDefault)
+}
+
+// targetPlacementForStrategy is targetPlacementFor with the request's explicit
+// placement strategy for the selection it may make. A known session that can
+// stay on its current account is kept before any strategy applies: only a
+// placement decision the strategy guides changes which account it prefers.
+func (h *Hub) targetPlacementForStrategy(ctx context.Context, affinityKey, session, conversation, skip string, strategy edge.ModelStrategy) (placement, bool) {
 	h.mu.Lock()
 	cur, known := h.affinity[affinityKey]
 	h.mu.Unlock()
@@ -1118,7 +1165,7 @@ func (h *Hub) targetPlacementFor(ctx context.Context, affinityKey, session, conv
 		}
 	}
 
-	p, ok := h.selectNode(ctx, skip, session, conversation)
+	p, ok := h.selectNodeFor(ctx, skip, session, conversation, strategy)
 	if !ok {
 		// Keep the selection's diagnostics: route needs SawStale/SawEgress to
 		// answer a readable 503 instead of a false headroom 429.
@@ -1555,6 +1602,10 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// Routing and compaction work on plain JSON. A node normally sends plain
 	// bytes already, but an older or direct sender may gzip them.
 	body = edge.DecodeRequestBody(r.Header, body)
+	// The request's top-level model selects a placement strategy. The hub
+	// derives it from the body itself, so it reaches every placement decision
+	// this request makes without a new wire header and cannot be forged.
+	strategy := edge.ModelStrategyFromBody(body)
 	r.Header.Del("Authorization")
 	r.Header.Del(legacyRelay)
 	// A node cannot ask for a provider hint directly; only this hub sets it
@@ -1833,7 +1884,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		if excludedHint != "" {
 			exclude = append(exclude, excludedHint)
 		}
-		h.placeMoved(w, r, session, conversation, body, source, hintCanon, true, oldPace, hintAllowance || explicitDirect, exclude...)
+		h.placeMovedFor(w, r, session, conversation, body, source, hintCanon, true, oldPace, hintAllowance || explicitDirect, strategy, exclude...)
 		return
 	}
 
@@ -1863,7 +1914,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		if previouslyMoved || (home != "" && home != h.SelfID()) {
 			h.forget(affinityKey)
 		}
-		h.placeMoved(w, r, session, conversation, body, source, old, oldKnown, -1, explicitDirect)
+		h.placeMovedFor(w, r, session, conversation, body, source, old, oldKnown, -1, explicitDirect, strategy)
 		return
 	}
 
@@ -1874,13 +1925,13 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		moved = true
 	}
 	if known {
-		p, ok := h.targetPlacementFor(r.Context(), affinityKey, session, conversation, source)
+		p, ok := h.targetPlacementForStrategy(r.Context(), affinityKey, session, conversation, source, strategy)
 		if !ok || p.Node == source {
 			if !ok {
 				refuseUnavailable(w, p)
 				return
 			}
-			p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation)
+			p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation, strategy)
 			if !ok {
 				refuseUnavailable(w, p)
 				return
@@ -1916,7 +1967,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 	// includes its source. The node then serves it locally instead of the hub
 	// relaying it back. A moved request never reaches this block; placeMoved
 	// skips the source there.
-	p, ok := h.bestNodePlacementExcept(r.Context(), "", session, conversation)
+	p, ok := h.bestNodePlacementExcept(r.Context(), "", session, conversation, strategy)
 	if !ok {
 		refuseUnavailable(w, p)
 		return
@@ -1934,7 +1985,7 @@ func (h *Hub) route(w http.ResponseWriter, r *http.Request, sess *tunnel.Session
 		// out of the draw, as before, so a rolling upgrade stays compatible.
 		// The same redraw applies when the source may not have this
 		// conversation and another account already may.
-		p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation)
+		p, ok = h.bestNodePlacementExcept(r.Context(), source, session, conversation, strategy)
 		if !ok {
 			// The source is usable but may not have this conversation, and no
 			// other account can serve it. A headroom 429 would be false here
@@ -1962,7 +2013,7 @@ func (h *Hub) grantPlacementLocal(w http.ResponseWriter, r *http.Request, sessio
 	name := p.accountDisplay(h.SelfID())
 	reason := "source node; serving locally"
 	extra := ""
-	if p.Provider != "" || p.Rule == placementRuleOpenDesign {
+	if p.Provider != "" || p.Rule == placementRuleOpenDesign || p.Strategy != edge.ModelStrategyDefault {
 		reason += fmt.Sprintf("; rule=%s branch=%s provider=%s hint=%s", p.Rule, p.Branch, p.Provider, p.Provider)
 		if p.Rule == placementRuleOpenDesign {
 			reason += fmt.Sprintf(" share=%d%% window=%s", openDesignSharePct(p.OpenDesignShare), p.Window)
@@ -1998,11 +2049,18 @@ func (h *Hub) grantPlacementLocal(w http.ResponseWriter, r *http.Request, sessio
 // signal. exclude names accounts that must not be drawn (an account that just
 // failed to serve).
 func (h *Hub) placeMoved(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source, old string, oldKnown bool, oldPace float64, allowance bool, exclude ...string) {
+	h.placeMovedFor(w, r, session, conversation, body, source, old, oldKnown, oldPace, allowance, edge.ModelStrategyDefault, exclude...)
+}
+
+// placeMovedFor is placeMoved with the current request's explicit placement
+// strategy, so a re-placement or failover caused by this request is placed by
+// its top-level model rather than the default time share.
+func (h *Hub) placeMovedFor(w http.ResponseWriter, r *http.Request, session, conversation string, body []byte, source, old string, oldKnown bool, oldPace float64, allowance bool, strategy edge.ModelStrategy, exclude ...string) {
 	if r.Context().Err() != nil {
 		// The caller is gone; do not record a move it did not ask for.
 		return
 	}
-	p, ok := h.selectNode(r.Context(), source, session, conversation, exclude...)
+	p, ok := h.selectNodeFor(r.Context(), source, session, conversation, strategy, exclude...)
 	if !ok {
 		refuseUnavailable(w, p)
 		return
@@ -2123,6 +2181,8 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	fallback := h.fallbackSummaryFor(target, discardedPace, summaryCandidates(summary), self, selfOK, reason)
 	fallbackProvider := ""
 	fallbackAccount := ""
+	fallbackRule := ""
+	fallbackBranch := ""
 	var fallbackChosen hubAccount
 	fallbackCanSelect := selfOK
 	if !fallbackCanSelect && h.edge != nil && h.edge.HasProvidersList() {
@@ -2138,13 +2198,22 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 		fallbackCanSelect = true
 	}
 	if fallbackCanSelect {
-		chosen, ok := h.selectFallbackAccount(self, h.now())
+		strategy := edge.ModelStrategyFromBody(body)
+		chosen, rule, branch, ok := h.selectFallbackAccountStrategy(self, h.now(), strategy)
 		if !ok {
 			w.Header().Set(edge.HeaderNotServed, "1")
 			http.Error(w, "no usable account on this hub for fallback", http.StatusServiceUnavailable)
 			log.Printf("hub: place %s not served %s from=%s old_pace=%s reason=unusable",
 				sessionFields(session, conversation), h.SelfID(), target, paceValue(discardedPace))
 			return
+		}
+		if strategy != edge.ModelStrategyDefault {
+			// The fallback summary and log name the strategy that chose this
+			// hub's own account.
+			suffix := strategyReasonSuffix(strategy, branch)
+			fallback.Reason += suffix
+			fallback.MoveReason += suffix
+			fallbackRule, fallbackBranch = rule, branch
 		}
 		fallbackChosen = chosen
 		fallbackProvider = chosen.Provider
@@ -2210,6 +2279,10 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 	if fallbackProvider != "" {
 		fallbackDest = fallbackChosen.AccountID
 	}
+	strategySuffix := ""
+	if fallbackRule != "" {
+		strategySuffix = fmt.Sprintf(" rule=%s branch=%s", fallbackRule, fallbackBranch)
+	}
 	if selfOK || fallbackProvider != "" {
 		st := self.s
 		fallbackPace := health.Pace(st, h.targetPct, h.now())
@@ -2217,13 +2290,13 @@ func (h *Hub) serveTarget(w http.ResponseWriter, r *http.Request, session, conve
 			st = fallbackChosen.Status
 			fallbackPace = accountPace(fallbackChosen, h.targetPct, h.now())
 		}
-		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=%s month=%.0f%% reset=%s headroom=%.2f reason=%s",
+		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=%s month=%.0f%% reset=%s headroom=%.2f reason=%s%s",
 			sessionFields(session, conversation), target, fallbackDest, paceValue(discardedPace),
 			paceValue(fallbackPace), st.MonthlyPct*100,
-			st.ResetAt.Format("2006-01-02"), st.Headroom, reason)
+			st.ResetAt.Format("2006-01-02"), st.Headroom, reason, strategySuffix)
 	} else {
-		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=unknown reason=%s",
-			sessionFields(session, conversation), target, fallbackDest, paceValue(discardedPace), reason)
+		log.Printf("hub: place %s fallback %s -> %s old_pace=%s new_pace=unknown reason=%s%s",
+			sessionFields(session, conversation), target, fallbackDest, paceValue(discardedPace), reason, strategySuffix)
 	}
 }
 

@@ -10,7 +10,7 @@ before changing anything.
 | | |
 | --- | --- |
 | Provider ID | `lizzrabbit` |
-| Model ID | `lizzrabbit/deepseek-v4.1-flash` |
+| Model IDs | `lizzrabbit/deepseek-v4.1-flash`, `lizzrabbit/deepseek-v4.1-flash-opendesign`, `lizzrabbit/deepseek-v4.1-flash-opencode` |
 | Upstream model | `deepseek-v4.1-flash` (sent as the `model` field) |
 | Official build | DeepSeek V4.1 Flash **1017** (`deepseek-v4.1-flash-1017`) |
 | Endpoint | `http://127.0.0.1:8787/v1` (OpenAI-compatible) |
@@ -18,7 +18,31 @@ before changing anything.
 
 The model parameters match the upstream entry: 1,000,000 context, 384,000
 output, tools, reasoning effort `low|high|max`, text and image input, and the
-same prices. Reasoning is read from `reasoning_content`.
+same prices. Reasoning is read from `reasoning_content`. All three model ids
+share those parameters; only the routing strategy differs.
+
+## Model ids and routing
+
+| Model ID | Routing strategy |
+| --- | --- |
+| `deepseek-v4.1-flash` | Default. Unchanged: a node keeps its configured provider order, and a hub places a new session with the Beijing-time OpenDesign share — 95% OpenDesign during `[09:00, 11:00)` and `[14:00, 18:00)`, 50% otherwise, with the remaining share going to the pace-weighted pool. |
+| `deepseek-v4.1-flash-opendesign` | OpenDesign priority at any hour: whenever a usable OpenDesign account exists, the hub (or the node serving locally) prefers it, ignoring the Beijing share. |
+| `deepseek-v4.1-flash-opencode` | OpenCode Go priority at any hour: whenever a usable OpenCode Go account exists, placement prefers it, ignoring the Beijing share. |
+
+When the preferred family has no usable account, both explicit strategies fall
+back to the remaining usable accounts by the original pace weights. A warm
+session stays on its current account; the model id only chooses the strategy at
+the next placement decision. With no usable account at all, the router keeps its
+readable `503`.
+
+The upstream always receives the base model `deepseek-v4.1-flash`: the
+`-opendesign` and `-opencode` suffixes are normalized away on every outbound
+request. A provider that sets its own `model` keeps that exact value instead.
+
+Rollout: prepare the client file here, then merge the real local
+`~/.config/opencode/opencode.json` and restart OpenCode, and roll the
+nodes/hubs, only after the change's pull request is merged. Nothing in this
+folder changes a running deployment by itself.
 
 ## Before you start
 
@@ -81,7 +105,10 @@ curl -s -m 5 http://127.0.0.1:8787/healthz
 
    ```text
    /models
-   # choose "LizzRabbit" then "DeepSeek V4.1 Flash 1017"
+   # choose "LizzRabbit" then one of:
+   #   "DeepSeek V4.1 Flash 1017"                  (default time-share)
+   #   "DeepSeek V4.1 Flash 1017 (OpenDesign priority)"
+   #   "DeepSeek V4.1 Flash 1017 (OpenCode Go priority)"
    ```
 
    Optionally set it as the default by adding to `opencode.json`:

@@ -434,6 +434,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// hub's summary all see the request, whatever the client sent. A body that
 	// cannot be decoded is passed through untouched instead of failing.
 	body = DecodeRequestBody(r.Header, body)
+	// The top-level model selects this request's placement strategy. It is
+	// read from the body itself, so no client-supplied header can steer it.
+	strategy := ModelStrategyFromBody(body)
 
 	// Only traffic relayed from another node is re-identified. A session this
 	// node started keeps the id the client sent. The tunnel mark is
@@ -535,7 +538,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if attempt == 0 {
 			hint = forcedHint
 		}
-		p, info := e.selectProvider(sessionKey, conversation, tokens, cold, tried, hint)
+		p, info := e.selectProvider(sessionKey, conversation, tokens, cold, tried, strategy, hint)
 		if p == nil {
 			if pending != nil {
 				if egressAttemptFailed && e.egress != nil {

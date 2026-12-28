@@ -207,6 +207,16 @@ usage endpoint/key, and optional model and cooldown:
 }
 ```
 
+A client may send one of three model ids to select how a request is placed.
+`deepseek-v4.1-flash` is the default and keeps today's routing (configured
+provider order on a node, the Beijing time share on a hub);
+`deepseek-v4.1-flash-opendesign` always prefers a usable OpenDesign account and
+`deepseek-v4.1-flash-opencode` always prefers a usable OpenCode Go account, both
+independent of the time of day, with a pace-weighted fallback to the remaining
+usable accounts. Placement reason, logs and `/status.placement` record the
+selected `rule` and `branch`, and outbound requests always carry the base
+`deepseek-v4.1-flash` unless the provider entry sets its own `model`.
+
 `config.multi-provider.example.json` is the complete node example (OpenDesign /
 Open Design Go first, OpenCode Go fallback); `config.example.json` remains the legacy
 single-provider form. `config.hub.example.json` shows the hub chain, where MiniMax
@@ -238,7 +248,12 @@ peer's terminal egress), it picks among this process's own configured providers:
 
 - A new session/conversation, or a cold point, picks the first usable provider in
   priority order; lower-priority providers are not contacted while a higher one
-  is usable.
+  is usable. A request whose top-level `model` is `deepseek-v4.1-flash-opendesign`
+  or `deepseek-v4.1-flash-opencode` instead prefers the configured `open-design`
+  or `opencode-go` provider on a cold/new selection, falling back to the
+  configured order when that provider is unusable. The base
+  `deepseek-v4.1-flash`, a missing model and any other model keep the configured
+  order.
 - A provider is skipped when it is **weekly full** — a fresh usage snapshot with
   `weekly.percent >= 100`, or a weekly window marked exhausted/depleted or with
   zero remaining allowance — or when it is **cooling** after an upstream HTTP
@@ -305,7 +320,11 @@ re-evaluated and the session returns to the preferred provider if it is usable.
 **Model rewrite and session headers.** When a provider entry sets `model`, the
 top-level `model` field of outbound JSON request bodies sent to that provider is
 replaced with it (other fields are preserved; non-JSON bodies are untouched).
-When omitted, the client's model is forwarded unchanged. The node's routing
+When it does not, the client's model is forwarded with one normalization: a
+recognized strategy id (`deepseek-v4.1-flash-opendesign` or
+`deepseek-v4.1-flash-opencode`) becomes the base `deepseek-v4.1-flash`, so no
+strategy suffix ever reaches an upstream; the base model and any unknown model
+id pass through unchanged. The node's routing
 affinity still reads the primary/first provider's `session_header` across the
 cluster, while the selected provider's own `session_header` is used on the
 outbound request so a fallback provider with a different header still receives
@@ -349,6 +368,22 @@ cannot shift the windows. When no OpenDesign account is usable, placement is
 100% the unchanged original non-OpenDesign pool. Local fallback after a peer
 failure uses the same time-share rule.
 
+Two further top-level model ids select a time-independent strategy for every
+placement decision the request makes (first placement, re-placement/failover,
+the hub's local fallback after a peer failure, and a node's local cold/new
+selection). `deepseek-v4.1-flash-opendesign` prefers any usable `open-design`
+account at every hour; `deepseek-v4.1-flash-opencode` prefers any usable
+`opencode-go` account plus provider-less legacy node/hub accounts, which are
+this deployment's OpenCode Go account. They never draw from the Beijing share:
+within the OpenDesign family the existing uniform OpenDesign draw applies, and
+within the OpenCode Go family the existing pace-weighted draw applies. When the
+preferred family has no usable account, placement falls back to the remaining
+usable accounts by the original pace weights (never to the time share). The
+strategy is read from the request body's top-level `model`, so it reaches a hub
+through a node or a peer hub with no extra header; a warm sticky session stays
+on its current account, and a manual model switch is not a move. A request that
+carries neither of these ids keeps the default behavior above.
+
 A window/quota-exhaustion `429` or `400` from `open-design` on real inference
 traffic blocks that provider account (`node/open-design`) until the effective
 deadline: a valid `Retry-After` header (delta-seconds or HTTP-date), else a body
@@ -389,8 +424,9 @@ and on nodes (local edge state), a `placement` object on hubs with the last
 decision's `rule`, `branch`, `selected`, `providerAccount` and `providerHint`,
 and additive `providers[]` fields `blocked`, `blockedUntil`, `nextProbeAt`,
 `lastProbeResult`, `lastProbeError`, `lastProbeAt`, `probeAttempts` and
-`recoveredAt`. Logs record the time-share rule, share/window, branch, selected
-account and hint,
+`recoveredAt`. Logs record the placement rule (`time-share`, `original`,
+`open-design-priority` or `opencode-priority`), branch, selected account and
+hint, with the Beijing share/window only for the time-share rule,
 the block, probe claims/results and recovery, never credentials.
 
 The client still points at the local Fluffle router (`http://127.0.0.1:<port>/v1`)
