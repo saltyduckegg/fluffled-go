@@ -222,8 +222,9 @@ func TestRetryableEgressClassification(t *testing.T) {
 	}
 }
 
-// While the tracker is cooling the edge refuses before dialing and marks the
-// relayed response.
+// While the tracker is cooling the edge attempts exactly one half-open probe.
+// A failed probe is marked so the relay can move the session; a success clears
+// the cooldown without waiting for its expiry.
 func TestCooldownSkipsTheUpstream(t *testing.T) {
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	e, tr := newEgressEdge(t, "http://"+closedLoopback(t))
@@ -235,30 +236,33 @@ func TestCooldownSkipsTheUpstream(t *testing.T) {
 	var calls int
 	e.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		calls++
+		if calls == 1 {
+			return nil, errors.New("dial tcp: network is unreachable")
+		}
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
 
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, relayedRequest())
 	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d; want 503 while cooling", rec.Code)
+		t.Fatalf("status = %d; want 503 after a failed half-open probe", rec.Code)
 	}
-	if calls != 0 {
-		t.Fatalf("upstream was dialed %d times while cooling", calls)
+	if calls != 1 {
+		t.Fatalf("upstream was dialed %d times during cooldown; want one half-open probe", calls)
 	}
 	if rec.Header().Get(HeaderEgressFailed) != "1" || rec.Header().Get(HeaderNotServed) != "1" {
-		t.Fatalf("cooldown refusal was not marked: %v", rec.Header())
+		t.Fatalf("cooldown failure was not marked: %v", rec.Header())
 	}
 
-	// Cooldown expiry is the half-open attempt; a success clears the count and
-	// the account is usable again.
+	// Once the re-entered cooldown expires, a success clears the count and the
+	// account is usable again.
 	now = now.Add(2 * time.Minute)
 	rec = httptest.NewRecorder()
 	e.ServeHTTP(rec, relayedRequest())
 	if rec.Code != http.StatusOK {
 		t.Fatalf("half-open status = %d; want 200", rec.Code)
 	}
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatalf("upstream calls = %d; want the one half-open attempt", calls)
 	}
 	if s := tr.Snapshot(); !s.OK || s.ConsecutiveFailures != 0 {
@@ -507,6 +511,71 @@ func TestPending429PassThroughRecordsEgressFailure(t *testing.T) {
 			t.Fatalf("tracker = %+v; want one recorded failure with a timestamp", s)
 		}
 	})
+}
+
+// A process-wide egress cooldown must not turn every provider on the node into
+// an immediate 503. Each request gets one half-open probe: success clears the
+// cooldown and serves the request normally.
+func TestEgressCooldownHalfOpenProbeRecovers(t *testing.T) {
+	p1 := newFakeUpstream(t, http.StatusOK, `{"provider":"open-design"}`)
+	p2 := newFakeUpstream(t, http.StatusOK, `{"provider":"opencode-go"}`)
+	e := newMultiProviderEdge(t, p1.srv.URL, p2.srv.URL, multiEdgeOptions{})
+	e.retryWindow = 40 * time.Millisecond
+	e.retryBackoff = 5 * time.Millisecond
+	tr := egress.New(2, time.Minute)
+	e.SetEgress(tr)
+	tr.Failure()
+	tr.Failure()
+	if tr.ServeLocal() {
+		t.Fatal("tracker did not cool down")
+	}
+
+	rec := serveChat(e, chatRequest("sess-half-open-ok", `{"model":"m"}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("half-open probe status = %d %q; want 200", rec.Code, rec.Body.String())
+	}
+	if p1.count() != 1 || p2.count() != 0 {
+		t.Fatalf("requests = p1:%d p2:%d; want one half-open probe", p1.count(), p2.count())
+	}
+	if !tr.ServeLocal() {
+		t.Fatal("a successful half-open probe did not clear the cooldown")
+	}
+}
+
+// If the half-open probe still fails, do not retry for the full 45s window and
+// do not hammer the other provider: report the marked 503 immediately so the
+// relay can move this session to another node.
+func TestEgressCooldownHalfOpenProbeFailsFast(t *testing.T) {
+	e, tr := newEgressEdge(t, "http://"+closedLoopback(t))
+	for i := 0; i < 3; i++ {
+		tr.Failure()
+	}
+	if tr.ServeLocal() {
+		t.Fatal("tracker did not cool down")
+	}
+	var calls int
+	e.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("dial tcp: network is unreachable")
+	})}
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, relayedRequest())
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d %q; want 503", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get(HeaderEgressFailed) != "1" || rec.Header().Get(HeaderNotServed) != "1" {
+		t.Fatalf("half-open failure markers missing: %v", rec.Header())
+	}
+	if calls != 1 {
+		t.Fatalf("upstream calls = %d; want a single half-open probe", calls)
+	}
+	if elapsed > 30*time.Millisecond {
+		t.Fatalf("half-open probe took %s; must fail fast during cooldown", elapsed)
+	}
 }
 
 // Production retries the same account for the documented window; the test

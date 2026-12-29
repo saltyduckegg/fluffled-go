@@ -442,7 +442,14 @@ func TestKnownAffinityFailedServeIsNotRemembered(t *testing.T) {
 	tracker := egress.New(1, time.Minute)
 	tracker.Now = func() time.Time { return now }
 	e.SetEgress(tracker)
-	tracker.Failure() // cooling: the hub's serveHere refuses before dialing
+	var calls int32
+	e.SetHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return nil, errors.New("dial tcp: network is unreachable")
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	})})
+	tracker.Failure() // cooling: only a failed half-open probe fails this serve
 
 	h := NewHub(e, []config.Peer{{ID: "laptop", Token: "la"}}, 0.15,
 		hubStatus(0.50, 0.50), 0.90, nil)
@@ -513,6 +520,13 @@ func TestKnownAffinityFailedPeerIsNotRemembered(t *testing.T) {
 	tracker := egress.New(1, time.Minute)
 	tracker.Now = func() time.Time { return now }
 	e.SetEgress(tracker)
+	var selfCalls int32
+	e.SetHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if atomic.AddInt32(&selfCalls, 1) == 1 {
+			return nil, errors.New("dial tcp: network is unreachable")
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	})})
 	tracker.Failure() // the fallback self serve starts cooling
 
 	var peerCalls int32

@@ -366,6 +366,10 @@ func (e *Edge) AccountFingerprint() string {
 // the path healthy, which is what tests and single-purpose edges use.
 func (e *Edge) SetEgress(t *egress.Tracker) { e.egress = t }
 
+// SetHTTPClient replaces the upstream transport. Tests use it to inject
+// transport failures without opening or closing sockets.
+func (e *Edge) SetHTTPClient(c *http.Client) { e.client = c }
+
 func New(cfg *config.Config, key string) (*Edge, error) {
 	salt, err := session.ParseSalt(cfg.SessionSalt)
 	if err != nil {
@@ -560,6 +564,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.writeNoProvider(w, forwarded, info.unavailable)
 			return
 		}
+		// When the process-wide egress tracker is cooling, allow exactly one
+		// half-open probe on the first provider of this request. A success
+		// clears the cooldown; a failure reports the egress failure immediately
+		// so the relay can move the session without hammering other providers.
+		halfOpen := e.egress != nil && !e.egress.ServeLocal() && len(tried) == 0
 		tried[p.cfg.Name] = true
 
 		req, outBody, err := e.buildProviderRequest(r, body, p, forwarded, sid, conversation, sessionHeader)
@@ -569,9 +578,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// A cooldown means this account's upstream path just failed repeatedly.
-		// Refuse before dialing so the failure costs nothing; the response stays
-		// readable and, when relayed, tells the caller another hub may retry.
-		if e.egress != nil && !e.egress.ServeLocal() {
+		// Refuse before dialing once the request's half-open probe is spent; the
+		// response stays readable and, when relayed, tells the caller another
+		// hub may retry.
+		if e.egress != nil && !e.egress.ServeLocal() && !halfOpen {
 			if pending != nil {
 				prev := pending
 				pending = nil
@@ -587,10 +597,15 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the same account cannot duplicate the request and avoids a summary and
 		// a move to another account. Keep trying until the retry window ends;
 		// only then report the failure as not served so the relay can move the
-		// session.
+		// session. A half-open probe uses a single attempt so a dead path is
+		// not retried for the full window on every request.
+		window := e.retryWindowValue()
+		if halfOpen {
+			window = 0
+		}
 		attemptCtx, cancelAttempt := context.WithCancel(r.Context())
 		defer cancelAttempt()
-		resp, wroteRequest, attempts, err := e.doUpstream(attemptCtx, req, outBody)
+		resp, wroteRequest, attempts, err := e.doUpstream(attemptCtx, req, outBody, window)
 		if err != nil {
 			cancelAttempt()
 			log.Printf("upstream: %v", err)
@@ -1382,8 +1397,8 @@ func retryableEgress(wroteRequest bool) bool { return !wroteRequest }
 // after a pre-connect failure until the retry window ends. wrote reports the
 // last attempt's write state: a post-write failure may have reached the
 // upstream and is never retried. attempts is the number of tries made.
-func (e *Edge) doUpstream(ctx context.Context, tmpl *http.Request, body []byte) (resp *http.Response, wrote bool, attempts int, err error) {
-	deadline := time.Now().Add(e.retryWindowValue())
+func (e *Edge) doUpstream(ctx context.Context, tmpl *http.Request, body []byte, window time.Duration) (resp *http.Response, wrote bool, attempts int, err error) {
+	deadline := time.Now().Add(window)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
