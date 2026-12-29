@@ -327,7 +327,11 @@ func (e *Edge) selectProvider(sessionKey, conversation string, tokens int, cold 
 	}
 	now := e.nowTime()
 	e.provMu.Lock()
-	egressOK := e.egress == nil || e.egress.ServeLocal()
+	// A process-wide egress cooldown still allows one half-open probe per
+	// request, before any provider has been tried. Without this, a transient
+	// network blip marks every provider on the node unusable and returns 503
+	// without ever dialing an upstream.
+	egressOK := e.egress == nil || e.egress.ServeLocal() || len(tried) == 0
 	var rec *providerSession
 	if sessionKey != "" {
 		rec = e.provSessions[sessionKey]
